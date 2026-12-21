@@ -1,0 +1,442 @@
+"use strict";
+
+const $ = id => document.getElementById(id);
+const config = document.documentElement.dataset;
+const tools = config.tools === "yes";
+const clips = new Map();
+let key = "", busy = false, track = null, buffer = null, bars = [];
+let duration = 30, start = 0, context, playing, playTime = 0, automaticStart = true;
+
+async function api(route, data, headers = {}) {
+  const binary = data instanceof Blob || ArrayBuffer.isView(data);
+  const response = await fetch(route, {
+    method: "POST", headers: {"X-Session": config.session, ...headers},
+    body: binary ? data : JSON.stringify(data)
+  }).catch(() => { throw Error("Connection lost. Check that the launcher is still open."); });
+  if (!response.headers.get("Content-Type")?.includes("application/json")) {
+    throw Error("The local service stopped responding. Restart the launcher.");
+  }
+  const result = await response.json();
+  if (!response.ok) throw Error(result.error);
+  return result;
+}
+
+function notice(message = "", pending = false) {
+  $("notice").hidden = !message;
+  $("notice").classList.toggle("busy", pending);
+  $("dismiss").hidden = pending;
+  $("message").textContent = message;
+}
+$("dismiss").onclick = () => notice();
+
+async function task(label, run) {
+  if (busy) return;
+  busy = true;
+  document.querySelector("main").inert = true;
+  $("sourceBtn").disabled = true;
+  notice(label, true);
+  try {
+    await run();
+    notice();
+  } catch (error) {
+    notice(error.message);
+  } finally {
+    busy = false;
+    document.querySelector("main").inert = false;
+    $("sourceBtn").disabled = false;
+    update();
+  }
+}
+
+function time(seconds) {
+  const s = Math.floor(seconds);
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+}
+
+function update() {
+  const selected = [...clips.values()].filter(c => c.selected);
+  const frames = selected.reduce((sum, c) => sum + Math.floor(c.seconds * 24 + 1e-6), 0);
+  $("count").textContent = selected.length;
+  $("empty").hidden = clips.size > 0 || !$("results").hidden;
+  $("seconds").textContent = `${duration} s`;
+  $("total").textContent = `${Math.floor(frames / 2.4 + 1e-6) / 10} / ${duration} s`;
+  $("meter").max = duration;
+  $("meter").value = frames / 24;
+  $("start").disabled = !track;
+  $("start").max = Math.max(0, Math.floor(((track?.length ?? 0) - duration) * 100) / 100);
+  $("start").value = start;
+  $("listen").disabled = $("suggest").disabled = !track;
+  $("interval").textContent = `${time(start)} – ${time(start + duration)}`;
+  $("duration").max = Math.floor(Math.min(60, track?.length ?? 60));
+  $("duration").disabled = Number($("duration").max) === 15;
+  $("duration").value = duration;
+  for (const btn of $("presets").children) {
+    btn.setAttribute("aria-pressed", parseInt(btn.textContent) === duration);
+    btn.disabled = !!track && parseInt(btn.textContent) > track.length;
+  }
+  $("effectNote").textContent = {
+    xml: "Quick zooms on strong beats. Check motion after import.",
+    off: "Change shots with the rhythm, without zooms.",
+    bake: "Render accented shots separately. Originals are kept."
+  }[$("effects").value];
+  $("ready").textContent = !track ? "Choose a song to get started." :
+    frames < duration * 24 ? `Add ${Math.ceil(duration - frames / 24)}s more footage or shorten the edit.` :
+    "Ready to build an editable timeline.";
+  $("generate").disabled = !track || frames < duration * 24;
+  draw();
+}
+
+function draw() {
+  const canvas = $("waveform"), ctx = canvas.getContext("2d");
+  const w = canvas.clientWidth, h = canvas.clientHeight;
+  const scale = window.devicePixelRatio || 1;
+  canvas.width = w * scale;
+  canvas.height = h * scale;
+  ctx.scale(scale, scale);
+  const left = track ? start / track.length * w : 0;
+  const right = track ? (start + duration) / track.length * w : w;
+  if (track) {
+    ctx.fillStyle = "#9e90ff22";
+    ctx.fillRect(left, 0, right - left, h);
+    ctx.fillStyle = "#bbb0ff";
+    ctx.fillRect(left, 0, 2, h);
+    ctx.fillRect(right - 2, 0, 2, h);
+    ctx.fillStyle = "#90efd3";
+    for (const [beat, , strength] of track.beats) {
+      if (strength > .7 && beat >= start && beat < start + duration) {
+        ctx.fillRect(w * beat / track.length, h - 5, 2, 5);
+      }
+    }
+  }
+  for (let x = 1; x < w; x += 4) {
+    const placeholder = .05 + .45 * Math.abs(Math.sin(x * .035) * Math.cos(x * .12) * Math.sin(x * .93));
+    const level = track ? bars[Math.floor(x / w * bars.length)] : placeholder;
+    const height = Math.max(2, level * (h - 18));
+    ctx.fillStyle = !track ? "#8477cf77" : x < left || x > right ? "#66688b" : "#c1b8ff";
+    ctx.fillRect(x, (h - height) / 2, 2.5, height);
+  }
+  if (playing) {
+    ctx.fillStyle = "white";
+    ctx.fillRect((start + context.currentTime - playTime) / track.length * w, 0, 2, h);
+  }
+}
+
+function stop() {
+  if (playing) {
+    playing.onended = null;
+    playing.stop();
+    playing.disconnect();
+    playing = null;
+  }
+  $("listen").querySelector("use").setAttribute("href", "#play");
+  $("listen").setAttribute("aria-label", "Play selected section");
+  draw();
+}
+
+function position(value, automatic = false) {
+  stop();
+  automaticStart = automatic;
+  const limit = track ? Math.floor((track.length - duration) * 100) / 100 : 0;
+  start = Math.max(0, Math.min(limit, Math.round(value * 100) / 100));
+  update();
+}
+
+function setDuration(value) {
+  duration = Math.min(value, Math.floor(track?.length ?? 60));
+  position(track && automaticStart ? track.starts[duration] : start, automaticStart);
+}
+$("duration").oninput = e => setDuration(Number(e.target.value));
+for (const btn of $("presets").children) btn.onclick = () => setDuration(parseInt(btn.textContent));
+$("start").onchange = e => position(Number(e.target.value) || 0);
+$("suggest").onclick = () => position(track.starts[duration], true);
+$("effects").querySelector('[value="bake"]').disabled = !tools;
+$("effects").onchange = update;
+new ResizeObserver(draw).observe($("waveform"));
+const wave = $("waveform");
+let grab = 0;
+function pointerTime(e) {
+  const rect = wave.getBoundingClientRect();
+  return (e.clientX - rect.left) / rect.width * track.length;
+}
+wave.onpointerdown = e => {
+  if (!track) return;
+  wave.setPointerCapture(e.pointerId);
+  const at = pointerTime(e);
+  grab = at >= start && at <= start + duration ? at - start : duration / 2;
+  position(at - grab);
+};
+wave.onpointermove = e => {
+  if (wave.hasPointerCapture(e.pointerId)) position(pointerTime(e) - grab);
+};
+
+$("listen").onclick = async () => {
+  if (playing) return stop();
+  await context.resume();
+  playing = context.createBufferSource();
+  playing.buffer = buffer;
+  playing.connect(context.destination);
+  playing.onended = stop;
+  playTime = context.currentTime;
+  playing.start(0, start, duration);
+  $("listen").querySelector("use").setAttribute("href", "#stop");
+  $("listen").setAttribute("aria-label", "Stop playback");
+  function tick() {
+    if (playing) { draw(); requestAnimationFrame(tick); }
+  }
+  tick();
+};
+
+async function selectSong(file) {
+  if (!file) return;
+  stop();
+  await task("Finding beats and highlights…", async () => {
+    if (file.size > 250 * 1024 ** 2) throw Error("Choose a song smaller than 250 MB.");
+    context ??= new AudioContext({sampleRate: 48000});
+    const decoded = await context.decodeAudioData(await file.arrayBuffer())
+      .catch(() => { throw Error("Could not decode the song. Try an MP3 or WAV file."); });
+    if (decoded.duration < 15 || decoded.duration > 1200) throw Error("Choose a song between 15 seconds and 20 minutes.");
+    const left = decoded.getChannelData(0);
+    const right = decoded.getChannelData(decoded.numberOfChannels > 1 ? 1 : 0);
+    const mono = new Float32Array(Math.floor(left.length / 4));
+    const waveform = Array(1300).fill(0);
+    for (let i = 0; i < mono.length; i++) {
+      let sum = 0;
+      for (let j = i * 4; j < i * 4 + 4; j++) sum += left[j] + right[j];
+      mono[i] = sum / 8;
+      const bin = Math.floor(i / mono.length * waveform.length);
+      waveform[bin] = Math.max(waveform[bin], Math.abs(mono[i]));
+    }
+    const result = await api("/analyze", mono);
+    track = result;
+    buffer = decoded;
+    const peak = Math.max(.001, ...waveform);
+    bars = waveform.map(x => Math.sqrt(x / peak));
+    $("trackName").textContent = file.name;
+    $("trackInfo").textContent = `${time(track.length)}  ·  ${track.bpm} BPM  ·  ${track.beats.length} beats`;
+    $("songBtn").textContent = "Replace";
+    $("wave").classList.add("active");
+    duration = Math.min(duration, Math.floor(track.length));
+    position(track.starts[duration], true);
+  });
+}
+
+function pcmSection() {
+  const channels = [buffer.getChannelData(0), buffer.getChannelData(buffer.numberOfChannels > 1 ? 1 : 0)];
+  const output = new Int16Array(duration * 48000 * 2);
+  const first = Math.round(start * 48000);
+  for (let i = 0; i < output.length; i++) {
+    const sample = channels[i % 2][first + (i >> 1)];
+    output[i] = Math.round(Math.max(-1, Math.min(1, sample)) * 32767);
+  }
+  return output;
+}
+
+function eventOnce(video, type) {
+  return new Promise((resolve, reject) => {
+    const cleanup = () => {
+      clearTimeout(timer);
+      video.removeEventListener(type, done);
+      video.removeEventListener("error", fail);
+    };
+    const done = () => { cleanup(); resolve(); };
+    const fail = () => { cleanup(); reject(Error("Video preview unavailable.")); };
+    const timer = setTimeout(fail, 5000);
+    video.addEventListener(type, done);
+    video.addEventListener("error", fail);
+  });
+}
+
+async function measure(clip) {
+  const video = document.createElement("video");
+  video.muted = true;
+  const canvas = document.createElement("canvas");
+  canvas.width = 160; canvas.height = 90;
+  const ctx = canvas.getContext("2d", {willReadFrequently: true});
+  let last, delta = 0;
+  try {
+    video.src = `/media/${clip.id}`;
+    await eventOnce(video, "loadeddata");
+    for (let i = 0; i < 8; i++) {
+      const at = (Math.floor(i / 2) + .35) * clip.seconds / 4 + (i % 2) * Math.min(.12, clip.seconds / 10);
+      const ready = eventOnce(video, "seeked");
+      video.currentTime = at;
+      await ready;
+      ctx.drawImage(video, 0, 0, 160, 90);
+      if (i === 2) clip.thumbnail = canvas.toDataURL("image/jpeg", .78);
+      const pixels = ctx.getImageData(0, 0, 160, 90).data;
+      if (i % 2) {
+        for (let j = 1; j < pixels.length; j += 16) delta += Math.abs(pixels[j] - last[j]);
+      }
+      last = pixels;
+    }
+    clip.motion = delta / (160 * 90);
+  } catch {
+    clip.motion = 0;
+    clip.unavailable = true;
+  } finally {
+    video.removeAttribute("src");
+    video.load();
+  }
+}
+
+function element(type, text) {
+  const el = document.createElement(type);
+  if (text !== undefined) el.textContent = text;
+  return el;
+}
+
+function preview(name, src) {
+  stop();
+  $("videoTitle").textContent = name;
+  $("videoMessage").textContent = "";
+  $("video").src = src;
+  $("player").showModal();
+}
+$("video").onerror = () => {
+  $("videoMessage").textContent = "This preview is unavailable. Try a different clip.";
+};
+$("player").onclose = () => {
+  $("video").removeAttribute("src");
+  $("video").load();
+};
+
+function clipRow(clip, online) {
+  const row = element("div"), label = element("label"), info = element("div");
+  row.className = "clip";
+  const check = element("input");
+  check.type = "checkbox";
+  check.checked = !online && clip.selected;
+  check.value = clip.id;
+  check.onchange = () => {
+    if (online) refreshApproval();
+    else { clip.selected = check.checked; update(); }
+  };
+  label.append(check);
+  if (clip.thumbnail) {
+    const img = element("img");
+    img.src = clip.thumbnail; img.alt = "";
+    label.append(img);
+  }
+  const details = online ? clip.details :
+    `${clip.seconds.toFixed(1)}s · ${clip.width}×${clip.height} · ${clip.fps} fps${clip.unavailable ? " · No preview" : ""}`;
+  info.append(element("strong", clip.name), element("p", details));
+  info.title = `${clip.name}\n${details}`;
+  label.append(info);
+  const play = element("button", "Preview");
+  play.disabled = !!clip.unavailable;
+  play.onclick = () => {
+    if (!online) return preview(clip.name, `/media/${clip.id}`);
+    task("Requesting signed preview…", async () => {
+      const result = await api("/preview", {key, id: clip.id});
+      preview(clip.name, result.url);
+    });
+  };
+  row.append(label, play);
+  return row;
+}
+
+function refreshApproval() {
+  const count = $("hits").querySelectorAll("input:checked").length;
+  $("approve").disabled = !count;
+  $("approve").textContent = `Approve & download${count ? ` (${count})` : ""}`;
+}
+
+async function importClips(items, online = false) {
+  await task("Preparing clips…", async () => {
+    if (online) await api("/approve", {ids: items.map(input => input.value)});
+    for (const [i, item] of items.entries()) {
+      const name = online ? item.closest("label").querySelector("strong").textContent : item.name;
+      const progress = `${i + 1} of ${items.length}`;
+      try {
+        notice(`${online ? "Downloading" : "Checking"} clip ${progress}…`, true);
+        if (!online && item.size > 2 * 1024 ** 3) throw Error("Clip exceeds 2 GB.");
+        const clip = online ? await api("/download", {key, id: item.value}) :
+          await api("/clip", item, {"X-Name": encodeURIComponent(name)});
+        notice(`Measuring motion · ${progress}…`, true);
+        await measure(clip);
+        // A readable container alone doesn't guarantee the frames can be decoded.
+        // Keep unpreviewable footage opt-in so it cannot silently spoil the edit.
+        clip.selected = !clip.unavailable;
+        clips.set(clip.id, clip);
+        $("clips").append(clipRow(clip, false));
+        if (online) item.closest(".clip").remove();
+        update();
+      } catch (error) {
+        $("issues").parentElement.hidden = false;
+        $("issues").append(element("li", `${name}: ${error.message}`));
+      }
+    }
+    if (online) {
+      refreshApproval();
+      $("results").hidden = !$("hits").childElementCount;
+      $("matches").textContent = `${$("hits").childElementCount} results remaining`;
+    }
+  });
+}
+
+$("songBtn").onclick = () => $("song").click();
+$("song").onchange = e => { selectSong(e.target.files[0]); e.target.value = ""; };
+$("localBtn").onclick = () => $("local").click();
+$("local").onchange = e => { importClips([...e.target.files]); e.target.value = ""; };
+$("clearIssues").onclick = () => {
+  $("issues").replaceChildren();
+  $("issues").parentElement.hidden = true;
+};
+for (const zone of [$("sound"), document.querySelector(".library")]) {
+  zone.ondragover = e => { e.preventDefault(); zone.classList.add("drag"); };
+  zone.ondragleave = () => zone.classList.remove("drag");
+  zone.ondrop = e => {
+    e.preventDefault();
+    zone.classList.remove("drag");
+    const files = [...e.dataTransfer.files];
+    if (!busy && files.length) zone === $("sound") ? selectSong(files[0]) : importClips(files);
+  };
+}
+window.ondragover = window.ondrop = e => e.preventDefault();
+
+$("sourceBtn").onclick = () => {
+  $("keyInput").value = key;
+  $("settings").showModal();
+};
+$("cancelKey").onclick = () => $("settings").close();
+$("saveKey").onclick = () => {
+  key = $("keyInput").value.trim();
+  $("settings").close();
+  $("sourceBtn").lastChild.textContent = key ? "Tsukyio" : "Clip source";
+};
+$("settings").onclose = () => { $("keyInput").value = ""; };
+$("helpBtn").onclick = () => $("help").showModal();
+$("searchForm").onsubmit = e => {
+  e.preventDefault();
+  if (!key) return $("sourceBtn").click();
+  task("Searching Tsukyio…", async () => {
+    const results = await api("/search", {key, title: $("query").value.trim()});
+    $("results").hidden = false;
+    $("matches").textContent = results.length ? `${results.length} results` : "No matches. Try another title or local clips.";
+    $("hits").replaceChildren(...results.map(clip => clipRow(clip, true)));
+    refreshApproval();
+  });
+};
+$("approve").onclick = () => importClips([...$("hits").querySelectorAll("input:checked")], true);
+$("closeResults").onclick = () => { $("results").hidden = true; update(); };
+$("generate").onclick = () => {
+  stop();
+  task("Building timeline and writing stereo audio…", async () => {
+    const selected = [...clips.values()].filter(c => c.selected);
+    const options = {duration, start, mode: $("effects").value, track: track.id,
+                     clips: Object.fromEntries(selected.map(c => [c.id, c.motion]))};
+    const result = await api("/export", pcmSection(), {"X-Edit": JSON.stringify(options)});
+    $("done").hidden = false;
+    $("stats").textContent = `${duration}s · ${result.shots} shots · ${result.punches} punch-ins`;
+    $("filePath").textContent = result.path;
+    $("done").scrollIntoView({block: "nearest"});
+  });
+};
+$("openFolder").onclick = () => task("Opening folder…", () => api("/folder", {}));
+window.addEventListener("beforeunload", event => {
+  if (busy || ((track || clips.size) && $("done").hidden)) {
+    event.preventDefault();
+    event.returnValue = true;
+  }
+});
+update();

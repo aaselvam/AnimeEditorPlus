@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="en" data-session="__TOKEN__" data-tools="__TOOLS__">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AnimeEditor+ · New edit</title>
+  <link rel="stylesheet" href="/style.css">
+  <script defer src="/app.js"></script>
+</head>
+<body>
+  <svg class="sprites" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+    <symbol id="music" viewBox="0 0 24 24"><path d="M9 18V5l12-2v13M9 9l12-2"/><ellipse cx="6" cy="18" rx="3" ry="2.5"/><ellipse cx="18" cy="16" rx="3" ry="2.5"/></symbol>
+    <symbol id="folder" viewBox="0 0 24 24"><path d="M2 7V5a1 1 0 0 1 1-1h6l3 3h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2zM2 10h20"/></symbol>
+    <symbol id="search" viewBox="0 0 24 24"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></symbol>
+    <symbol id="play" viewBox="0 0 24 24"><path d="M6 4v16l14-8z" fill="currentColor"/></symbol>
+    <symbol id="stop" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="1" fill="currentColor"/></symbol>
+    <symbol id="key" viewBox="0 0 24 24"><circle cx="16" cy="8" r="5.5"/><path d="m12 12-9 9m2-2 3 3m0-6 2 2M17 7h.1"/></symbol>
+    <symbol id="guide" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.5"/><path d="M9 9c0-4 6-4 6 0 0 2-3 2-3 4m0 3v.3"/></symbol>
+    <symbol id="film" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="M6 4v16M18 4v16M2 9h4m12 0h4M2 15h4m12 0h4M6 12h12"/></symbol>
+    <symbol id="arrow" viewBox="0 0 24 24"><path d="M3 12h17m-7-7 7 7-7 7"/></symbol>
+    <symbol id="spark" viewBox="0 0 24 24"><path d="m10 4 2.5 7 6.5 2-6.5 2-2.5 7-2.5-7L1 13l6.5-2zM19 2v6m-3-3h6"/></symbol>
+  </svg>
+  <header><div class="wrap row">
+    <div class="brand"><svg viewBox="0 0 36 36" aria-hidden="true"><rect width="36" height="36" rx="10" fill="#5846df"/><path fill="white" d="M5 26 15 8h6L11 26zm10 0 8-14 8 14z"/><path fill="#85f5c6" d="m15 26 8-14-1 14z"/></svg>AnimeEditor<span>+</span></div>
+    <nav><button id="sourceBtn" class="ghost"><svg><use href="#key"/></svg>Clip source</button>
+      <button id="helpBtn" class="ghost"><svg><use href="#guide"/></svg>Import guide</button></nav>
+  </div></header>
+  <main class="wrap">
+    <div class="intro row"><h1>New edit</h1><span class="destination">DaVinci Resolve <b>18.6</b></span></div>
+    <div class="workspace">
+      <div class="column">
+        <section class="sound" id="sound">
+          <div class="row">
+            <div class="track"><div class="tile"><svg><use href="#music"/></svg></div>
+              <div><h2 id="trackName">Soundtrack</h2><p id="trackInfo">Choose a song to detect its rhythm</p></div>
+            </div>
+            <button id="songBtn">Choose song</button>
+            <input type="file" id="song" accept="audio/*" hidden>
+          </div>
+          <div class="wave" id="wave"><canvas id="waveform" aria-label="Song waveform and selected interval"></canvas></div>
+          <div class="row transport">
+            <div class="inline"><button id="listen" disabled aria-label="Play selected section"><svg><use href="#play"/></svg></button>
+              <output id="interval">0:00 – 0:30</output></div>
+            <button class="ghost" id="suggest" disabled><svg><use href="#spark"/></svg>Find highlight</button>
+          </div>
+        </section>
+        <section class="panel library">
+          <div class="row"><h2>Footage <span id="count">0</span></h2>
+            <button id="localBtn"><svg><use href="#folder"/></svg>Add local clips</button>
+            <input type="file" id="local" accept="video/*,.mkv" multiple hidden>
+          </div>
+          <form id="searchForm">
+            <label class="input"><svg><use href="#search"/></svg><input id="query" type="search" aria-label="Anime title" placeholder="Search by anime title" maxlength="120" required></label>
+            <button class="soft" id="searchBtn">Search</button>
+          </form>
+          <p class="credit">Online clips by <a href="https://tsukyio.com" target="_blank" rel="noopener noreferrer">Tsukyio</a> · Review before downloading</p>
+          <div id="results" hidden>
+            <div class="row"><strong id="matches"></strong><button class="ghost" id="closeResults">Close results</button></div>
+            <div id="hits"></div><button id="approve" class="primary" disabled>Approve &amp; download</button>
+          </div>
+          <div id="empty"><svg><use href="#film"/></svg><strong>Add footage to your edit</strong>
+            <p>Drop videos here or search above.<br>720p minimum · 1080p preferred</p></div>
+          <div id="clips"></div>
+          <div class="issues" hidden><div class="row"><strong>Skipped files</strong><button class="ghost" id="clearIssues">Dismiss</button></div><ul id="issues"></ul></div>
+        </section>
+      </div>
+      <aside class="panel">
+        <h2>Timeline settings</h2>
+        <div class="row field"><label for="duration">Duration</label><output id="seconds">30 s</output></div>
+        <input type="range" id="duration" min="15" max="60" value="30" step="1">
+        <div class="presets" id="presets">
+          <button>15s</button><button>30s</button><button>45s</button><button>60s</button>
+        </div>
+        <div class="field row"><label for="start">Start <small>in seconds</small></label><input type="number" id="start" value="0" min="0" step="0.01" disabled></div>
+        <div class="field"><label for="effects">Beat accents</label>
+          <select id="effects"><option value="xml">Punch-ins · editable</option><option value="bake">Punch-ins · rendered</option><option value="off">Cuts only</option></select>
+          <p id="effectNote"></p>
+        </div>
+        <hr>
+        <div class="row"><strong>Output</strong><small>FCP 7 XML</small></div>
+        <p class="spec">1920 × 1080 &nbsp; / &nbsp; 24 fps &nbsp; / &nbsp; Stereo</p>
+        <div class="row meterLabel"><span>Selected footage</span><output id="total">0 / 30 s</output></div>
+        <progress id="meter" max="30" value="0"></progress>
+        <p id="ready"></p>
+        <button class="primary" id="generate" disabled>Build timeline <svg><use href="#arrow"/></svg></button>
+        <div id="done" hidden>
+          <strong>Timeline ready</strong><p id="stats"></p><p id="filePath"></p>
+          <button id="openFolder"><svg><use href="#folder"/></svg>Show XML in folder</button>
+        </div>
+      </aside>
+    </div>
+    <footer>Session files stay in <b>projects/</b>. Keep this tab open while editing.</footer>
+  </main>
+  <dialog id="settings">
+    <h2>Clip source</h2>
+    <p>Online search uses <a href="https://tsukyio.com/developers" target="_blank" rel="noopener noreferrer">Tsukyio’s personal API</a>. Your song and local footage stay on this computer.</p>
+    <label for="keyInput">Personal API key</label>
+    <input id="keyInput" type="password" autocomplete="off" placeholder="Paste your key">
+    <p>Kept in this tab only. Select clips you have permission to use. No key is needed for local footage.</p>
+    <div class="row"><button id="cancelKey">Cancel</button><button class="primary" id="saveKey">Use for session</button></div>
+  </dialog>
+  <dialog id="help">
+    <h2>Import into Resolve Free</h2>
+    <ol><li>Build a timeline, then choose <b>Show XML in folder</b>.</li>
+      <li>In a new 24 fps Resolve project, choose <b>File → Import → Timeline</b> and select <b>AnimeEditorPlus.xml</b>.</li>
+      <li>Enable automatic source clip import and sizing information if available. Use “Scale entire image to fit” for mixed resolutions.</li>
+      <li>Check sync and zooms. If motion is missing, rebuild with rendered punch-ins using the optional FFmpeg tools.</li></ol>
+    <p>Keep the project folder in place. XML links to the media; it doesn’t contain it.</p>
+    <form method="dialog"><button class="primary">Got it</button></form>
+  </dialog>
+  <dialog id="player"><div class="row"><h2 id="videoTitle"></h2><form method="dialog"><button>Close</button></form></div>
+    <video id="video" controls playsinline preload="metadata"></video><p id="videoMessage"></p></dialog>
+  <div id="notice" role="status" hidden><span id="message"></span><button id="dismiss">Dismiss</button></div>
+</body>
+</html>
