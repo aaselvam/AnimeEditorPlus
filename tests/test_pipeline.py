@@ -1,5 +1,4 @@
 """Offline contract tests. MP4 fixtures model metadata; they are not playable video."""
-import io
 import json
 import struct
 import tempfile
@@ -12,8 +11,9 @@ from xml.etree import ElementTree as ET
 
 from run import Project, ROOT
 from src.editor import audio, media
-from src.editor.edit import Clip, assemble
-from src.providers import tsukyio
+from src.editor.edit import Clip, Shot, assemble
+from src.editor.library import summarize
+from src.resolve.xml import export
 
 
 def clicks(seconds, bpm=120):
@@ -48,6 +48,9 @@ class ProjectTest(unittest.TestCase):
         disabled = patch.object(media, "converters", return_value=False)
         disabled.start()
         self.addCleanup(disabled.stop)
+        offline = patch.object(media, "can_render", return_value=False)
+        offline.start()
+        self.addCleanup(offline.stop)
 
     def test_song_to_xml(self):
         track = self.project.analyze(clicks(60).tobytes())
@@ -133,30 +136,54 @@ class ProjectTest(unittest.TestCase):
         self.assertGreater(len(loud), len(quiet))
         self.assertGreater(min(loud), max(quiet))
 
-    @patch.object(tsukyio, "open_request")
-    def test_approval_is_per_result_and_single_use(self, request):
-        results = {"results": [{"id": i, "name": f"{i}.mp4"} for i in ("one", "two")]}
-        signed = {"downloadUrl": "/api/stream?id=one"}
-        response = io.BytesIO(mp4())
-        response.headers = {}
-        request.side_effect = [io.BytesIO(json.dumps(results).encode()),
-                               io.BytesIO(json.dumps(signed).encode()), response]
-        action = self.project.action
-        self.assertEqual(len(action("/search", {"title": "A title", "key": "sample"})), 2)
-        action("/approve", {"ids": ["one"]})
-        with self.assertRaisesRegex(ValueError, "Approve"):
-            action("/download", {"key": "sample", "id": "two"})
-        self.assertEqual(request.call_count, 1)
-        clip = action("/download", {"key": "sample", "id": "one"})
-        self.assertEqual(clip["width"], 1920)
-        self.assertFalse(request.call_args.args[0].has_header("Authorization"))
-        with self.assertRaisesRegex(ValueError, "Approve"):
-            action("/download", {"key": "sample", "id": "one"})
-        self.assertEqual(request.call_count, 3)
+    def test_folder_scan_and_low_res_toggle(self):
+        clips = self.folder / "clips"
+        clips.mkdir()
+        (clips / "sd.mp4").write_bytes(mp4(854, 480))
+        (clips / "notes.txt").write_text("ignored")
+        strict = self.project.scan(clips)
+        self.assertEqual(strict["clips"], [])
+        self.assertIn("Turn on low-res", strict["issues"][0])
+        loose = self.project.scan(clips, allow_low=True)
+        self.assertEqual([c["height"] for c in loose["clips"]], [480])
+        self.assertTrue(loose["clips"][0]["description"])
+        catalog = self.folder / "_library" / "catalog.json"
+        self.assertTrue(catalog.is_file())
+        again = self.project.scan(clips, allow_low=True)
+        self.assertEqual(again["clips"], [])
+        self.assertEqual(next(iter(self.project.clips.values())).path, clips / "sd.mp4")
+        cached = json.loads(catalog.read_text(encoding="utf-8"))
+        self.assertEqual(len(cached["clips"]), 1)
+        with self.assertRaisesRegex(ValueError, "existing folder"):
+            self.project.scan(self.folder / "missing")
 
-    def test_offline_and_invalid_sources(self):
-        with self.assertRaisesRegex(ValueError, "personal"):
+    def test_action_description(self):
+        clip = Clip(self.folder / "a.mp4", 852, 480, 48, 24)
+        look = {"r": 80, "g": 70, "b": 60, "y": 72, "cx": 0.5, "cy": 0.5, "contrast": 44}
+        samples = [
+            {"t": 0.1, "look": look, "move": {"dx": 0, "dy": 0, "mag": 0, "sad": 0}},
+            {"t": 0.8, "look": look, "move": {"dx": 2, "dy": 0, "mag": 20, "sad": 4}},
+            {"t": 1.5, "look": look, "move": {"dx": 2, "dy": 0, "mag": 22, "sad": 4}},
+        ]
+        info = summarize(clip, samples)
+        self.assertEqual(info["enter"], "left-to-right")
+        self.assertEqual(info["exit"], "left-to-right")
+        self.assertEqual(info["shot"], "close-up")
+        self.assertIn("enters left-to-right", info["text"])
+        self.assertNotIn("warm", info["text"])
+
+    def test_xml_transitions(self):
+        clip = Clip(self.folder / "a.mp4", 1920, 1080, 960, 24)
+        shots = [Shot(clip, 0, 48, 0, 48), Shot(clip, 48, 96, 200, 248, False, "dissolve", 8),
+                 Shot(clip, 96, 144, 400, 448, False, "swoosh_left", 5),
+                 Shot(clip, 144, 192, 0, 48, False, "flash", 4)]
+        path = self.folder / "t.xml"
+        export(path, shots, self.folder / "song.wav", "t")
+        items = ET.parse(path).getroot().findall("sequence/media/video/track/transitionitem")
+        self.assertEqual([i.findtext("effect/name") for i in items], ["Cross Dissolve", "Edge Wipe"])
+        self.assertEqual([(i.findtext("start"), i.findtext("end")) for i in items], [("44", "52"), ("94", "99")])
+
+    def test_local_clips_only(self):
+        with self.assertRaisesRegex(ValueError, "Unknown"):
             self.project.action("/search", {"title": "Series"})
-        with self.assertRaisesRegex(ValueError, "Unexpected"):
-            tsukyio.media_url("https://not-tsukyio.com/video")
         self.assertEqual(self.project.add("local", lambda p: p.write_bytes(mp4()))["height"], 1080)

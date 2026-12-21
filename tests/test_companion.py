@@ -6,7 +6,10 @@ import tempfile
 import unittest
 from types import SimpleNamespace
 
+from unittest.mock import patch
+
 from run import Handler, Project, ROOT
+from src.editor import media
 from test_pipeline import clicks, mp4
 
 
@@ -16,6 +19,9 @@ class CompanionTest(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.server = SimpleNamespace(address="127.0.0.1:9000", token="test-session",
                                       project=Project(ROOT / tmp.name))
+        offline = patch.object(media, "can_render", return_value=False)
+        offline.start()
+        self.addCleanup(offline.stop)
 
     def request(self, route, data=None, headers=None, expected=200):
         method = "GET" if data is None else "POST"
@@ -34,6 +40,7 @@ class CompanionTest(unittest.TestCase):
     def test_interface_assets(self):
         page = self.request("/").decode()
         self.assertIn('data-session="test-session"', page)
+        self.assertNotIn("Clip source", page)
         ids = re.findall(r'\bid="([^"]+)"', page)
         self.assertEqual(len(ids), len(set(ids)))
         script = self.request("/app.js").decode()

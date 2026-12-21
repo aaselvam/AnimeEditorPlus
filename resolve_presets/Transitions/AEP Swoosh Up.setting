@@ -1,0 +1,37 @@
+{
+	Tools = ordered() {
+		AEP_SwooshUp = GroupOperator {
+			Inputs = ordered() {
+				MainInput1 = InstanceInput { SourceOp = "OutgoingMove", Source = "Input", },
+				MainInput2 = InstanceInput { SourceOp = "IncomingMove", Source = "Input", },
+			},
+			Outputs = { MainOutput1 = InstanceOutput { SourceOp = "SwooshBlur", Source = "Output", } },
+			ViewInfo = GroupInfo { Pos = { 0, 0 } },
+			Tools = ordered() {
+				OutgoingMove = Transform { Inputs = { Center = Input { SourceOp = "OutgoingPath", Source = "Value", }, }, ViewInfo = OperatorInfo { Pos = { 0, 0 } }, },
+				OutgoingPath = XYPath { ShowKeyPoints = false, DrawMode = "ModifyOnly", Inputs = {
+					X = Input { Value = 0.5, },
+					Y = Input { SourceOp = "OutgoingPathY", Source = "Value", },
+				}, },
+				OutgoingPathY = LUTLookup { Inputs = { Scale = Input { Value = 1.0, }, Offset = Input { Value = 0.5, }, }, },
+				IncomingMove = Transform { Inputs = { Center = Input { SourceOp = "IncomingPath", Source = "Value", }, }, ViewInfo = OperatorInfo { Pos = { 0, 50 } }, },
+				IncomingPath = XYPath { ShowKeyPoints = false, DrawMode = "ModifyOnly", Inputs = {
+					X = Input { Value = 0.5, },
+					Y = Input { SourceOp = "IncomingPathY", Source = "Value", },
+				}, },
+				IncomingPathY = LUTLookup { Inputs = { Scale = Input { Value = 1.0, }, Offset = Input { Value = -0.5, }, }, },
+				SwooshMerge = Merge { Inputs = {
+					Background = Input { SourceOp = "OutgoingMove", Source = "Output", },
+					Foreground = Input { SourceOp = "IncomingMove", Source = "Output", },
+					PerformDepthMerge = Input { Value = 0, },
+				}, ViewInfo = OperatorInfo { Pos = { 110, 25 } }, },
+				SwooshBlur = DirectionalBlur { Inputs = {
+					Input = Input { SourceOp = "SwooshMerge", Source = "Output", },
+					Angle = Input { Value = 90, },
+					Length = Input { Value = 0, Expression = "0.12*sin(pi*abs(OutgoingMove.Center.Y-0.5))", },
+				}, ViewInfo = OperatorInfo { Pos = { 220, 25 } }, },
+			},
+		}
+	},
+	ActiveTool = "AEP_SwooshUp"
+}

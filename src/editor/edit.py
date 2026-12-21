@@ -25,6 +25,8 @@ class Shot:
     source_in: int
     source_out: int
     punch: bool = False
+    transition: str = "cut"
+    fade: int = 0
 
 
 def cut_points(beats, offset, duration):

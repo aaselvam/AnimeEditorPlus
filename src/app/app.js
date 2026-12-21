@@ -4,7 +4,7 @@ const $ = id => document.getElementById(id);
 const config = document.documentElement.dataset;
 const tools = config.tools === "yes";
 const clips = new Map();
-let key = "", busy = false, track = null, buffer = null, bars = [];
+let busy = false, track = null, buffer = null, bars = [];
 let duration = 30, start = 0, context, playing, playTime = 0, automaticStart = true;
 
 async function api(route, data, headers = {}) {
@@ -33,7 +33,7 @@ async function task(label, run) {
   if (busy) return;
   busy = true;
   document.querySelector("main").inert = true;
-  $("sourceBtn").disabled = true;
+  $("helpBtn").disabled = true;
   notice(label, true);
   try {
     await run();
@@ -43,7 +43,7 @@ async function task(label, run) {
   } finally {
     busy = false;
     document.querySelector("main").inert = false;
-    $("sourceBtn").disabled = false;
+    $("helpBtn").disabled = false;
     update();
   }
 }
@@ -57,7 +57,7 @@ function update() {
   const selected = [...clips.values()].filter(c => c.selected);
   const frames = selected.reduce((sum, c) => sum + Math.floor(c.seconds * 24 + 1e-6), 0);
   $("count").textContent = selected.length;
-  $("empty").hidden = clips.size > 0 || !$("results").hidden;
+  $("empty").hidden = clips.size > 0;
   $("seconds").textContent = `${duration} s`;
   $("total").textContent = `${Math.floor(frames / 2.4 + 1e-6) / 10} / ${duration} s`;
   $("meter").max = duration;
@@ -75,8 +75,8 @@ function update() {
     btn.disabled = !!track && parseInt(btn.textContent) > track.length;
   }
   $("effectNote").textContent = {
-    xml: "Quick zooms on strong beats. Check motion after import.",
-    off: "Change shots with the rhythm, without zooms.",
+    xml: "Director plans story and action flow. The backend adds match cuts, swooshes, and dissolves.",
+    off: "Change shots with the rhythm, without directed transitions.",
     bake: "Render accented shots separately. Originals are kept."
   }[$("effects").value];
   $("ready").textContent = !track ? "Choose a song to get started." :
@@ -300,83 +300,87 @@ $("player").onclose = () => {
   $("video").load();
 };
 
-function clipRow(clip, online) {
+function clipRow(clip) {
   const row = element("div"), label = element("label"), info = element("div");
   row.className = "clip";
   const check = element("input");
   check.type = "checkbox";
-  check.checked = !online && clip.selected;
+  check.checked = clip.selected;
   check.value = clip.id;
-  check.onchange = () => {
-    if (online) refreshApproval();
-    else { clip.selected = check.checked; update(); }
-  };
+  check.onchange = () => { clip.selected = check.checked; update(); };
   label.append(check);
-  if (clip.thumbnail) {
+  if (clip.thumbnail || clip.thumb) {
     const img = element("img");
-    img.src = clip.thumbnail; img.alt = "";
+    img.src = clip.thumbnail || clip.thumb; img.alt = "";
     label.append(img);
   }
-  const details = online ? clip.details :
-    `${clip.seconds.toFixed(1)}s · ${clip.width}×${clip.height} · ${clip.fps} fps${clip.unavailable ? " · No preview" : ""}`;
+  const details = `${clip.seconds.toFixed(1)}s · ${clip.width}×${clip.height} · ${clip.fps} fps${clip.unavailable ? " · No preview" : ""}`;
   info.append(element("strong", clip.name), element("p", details));
-  info.title = `${clip.name}\n${details}`;
+  if (clip.description) info.append(element("p", clip.description));
+  info.title = `${clip.name}\n${details}${clip.description ? "\n" + clip.description : ""}`;
   label.append(info);
   const play = element("button", "Preview");
   play.disabled = !!clip.unavailable;
-  play.onclick = () => {
-    if (!online) return preview(clip.name, `/media/${clip.id}`);
-    task("Requesting signed preview…", async () => {
-      const result = await api("/preview", {key, id: clip.id});
-      preview(clip.name, result.url);
-    });
-  };
+  play.onclick = () => preview(clip.name, `/media/${clip.id}`);
   row.append(label, play);
   return row;
 }
 
-function refreshApproval() {
-  const count = $("hits").querySelectorAll("input:checked").length;
-  $("approve").disabled = !count;
-  $("approve").textContent = `Approve & download${count ? ` (${count})` : ""}`;
+function issue(text) {
+  $("issues").parentElement.hidden = false;
+  $("issues").append(element("li", text));
 }
 
-async function importClips(items, online = false) {
+async function addClip(clip, progress) {
+  notice(`Measuring motion · ${progress}…`, true);
+  await measure(clip);
+  if (clip.motion == null) clip.motion = 0;
+  // A readable container alone doesn't guarantee the frames can be decoded.
+  // Keep unpreviewable footage opt-in so it cannot silently spoil the edit.
+  clip.selected = !clip.unavailable;
+  clips.set(clip.id, clip);
+  $("clips").append(clipRow(clip));
+  update();
+}
+
+async function importClips(items) {
   await task("Preparing clips…", async () => {
-    if (online) await api("/approve", {ids: items.map(input => input.value)});
     for (const [i, item] of items.entries()) {
-      const name = online ? item.closest("label").querySelector("strong").textContent : item.name;
       const progress = `${i + 1} of ${items.length}`;
       try {
-        notice(`${online ? "Downloading" : "Checking"} clip ${progress}…`, true);
-        if (!online && item.size > 2 * 1024 ** 3) throw Error("Clip exceeds 2 GB.");
-        const clip = online ? await api("/download", {key, id: item.value}) :
-          await api("/clip", item, {"X-Name": encodeURIComponent(name)});
-        notice(`Measuring motion · ${progress}…`, true);
-        await measure(clip);
-        // A readable container alone doesn't guarantee the frames can be decoded.
-        // Keep unpreviewable footage opt-in so it cannot silently spoil the edit.
-        clip.selected = !clip.unavailable;
-        clips.set(clip.id, clip);
-        $("clips").append(clipRow(clip, false));
-        if (online) item.closest(".clip").remove();
-        update();
+        notice(`Checking clip ${progress}…`, true);
+        if (item.size > 2 * 1024 ** 3) throw Error("Clip exceeds 2 GB.");
+        const clip = await api("/clip", item, {"X-Name": encodeURIComponent(item.name),
+                                               "X-Low": $("lowRes").checked ? "1" : "0"});
+        await addClip(clip, progress);
       } catch (error) {
-        $("issues").parentElement.hidden = false;
-        $("issues").append(element("li", `${name}: ${error.message}`));
+        issue(`${item.name}: ${error.message}`);
       }
     }
-    if (online) {
-      refreshApproval();
-      $("results").hidden = !$("hits").childElementCount;
-      $("matches").textContent = `${$("hits").childElementCount} results remaining`;
+  });
+}
+
+async function chooseFolder() {
+  await task("Choose a clip folder in the window that opened…", async () => {
+    const result = await api("/pick", {low: $("lowRes").checked});
+    if (!result.folder) return;
+    $("folderPath").textContent = result.folder;
+    result.issues.forEach(issue);
+    for (const [i, clip] of result.clips.entries()) {
+      await addClip(clip, `${i + 1} of ${result.clips.length}`);
     }
+    if (!result.clips.length && !result.issues.length) notice("Those clips are already added.");
   });
 }
 
 $("songBtn").onclick = () => $("song").click();
 $("song").onchange = e => { selectSong(e.target.files[0]); e.target.value = ""; };
 $("localBtn").onclick = () => $("local").click();
+$("folderBtn").onclick = chooseFolder;
+$("lowRes").onchange = () => {
+  $("resNote").textContent = $("lowRes").checked ? "Low-res clips allowed · upscaled to 1080p" :
+    "720p minimum · 1080p preferred";
+};
 $("local").onchange = e => { importClips([...e.target.files]); e.target.value = ""; };
 $("clearIssues").onclick = () => {
   $("issues").replaceChildren();
@@ -394,31 +398,7 @@ for (const zone of [$("sound"), document.querySelector(".library")]) {
 }
 window.ondragover = window.ondrop = e => e.preventDefault();
 
-$("sourceBtn").onclick = () => {
-  $("keyInput").value = key;
-  $("settings").showModal();
-};
-$("cancelKey").onclick = () => $("settings").close();
-$("saveKey").onclick = () => {
-  key = $("keyInput").value.trim();
-  $("settings").close();
-  $("sourceBtn").lastChild.textContent = key ? "Tsukyio" : "Clip source";
-};
-$("settings").onclose = () => { $("keyInput").value = ""; };
 $("helpBtn").onclick = () => $("help").showModal();
-$("searchForm").onsubmit = e => {
-  e.preventDefault();
-  if (!key) return $("sourceBtn").click();
-  task("Searching Tsukyio…", async () => {
-    const results = await api("/search", {key, title: $("query").value.trim()});
-    $("results").hidden = false;
-    $("matches").textContent = results.length ? `${results.length} results` : "No matches. Try another title or local clips.";
-    $("hits").replaceChildren(...results.map(clip => clipRow(clip, true)));
-    refreshApproval();
-  });
-};
-$("approve").onclick = () => importClips([...$("hits").querySelectorAll("input:checked")], true);
-$("closeResults").onclick = () => { $("results").hidden = true; update(); };
 $("generate").onclick = () => {
   stop();
   task("Building timeline and writing stereo audio…", async () => {
@@ -427,11 +407,14 @@ $("generate").onclick = () => {
                      clips: Object.fromEntries(selected.map(c => [c.id, c.motion]))};
     const result = await api("/export", pcmSection(), {"X-Edit": JSON.stringify(options)});
     $("done").hidden = false;
-    $("stats").textContent = `${duration}s · ${result.shots} shots · ${result.punches} punch-ins`;
-    $("filePath").textContent = result.path;
+    const joins = result.transitions?.length ? ` · ${result.transitions.join(", ")}` : "";
+    $("stats").textContent = `${duration}s · ${result.shots} shots · ${result.punches} accents${joins}`;
+    $("filePath").textContent = result.video ? `${result.path}\n${result.video}` : result.path;
+    $("playEdit").hidden = !result.video;
     $("done").scrollIntoView({block: "nearest"});
   });
 };
+$("playEdit").onclick = () => preview("Finished edit", "/preview");
 $("openFolder").onclick = () => task("Opening folder…", () => api("/folder", {}));
 window.addEventListener("beforeunload", event => {
   if (busy || ((track || clips.size) && $("done").hidden)) {

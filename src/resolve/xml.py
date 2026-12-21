@@ -2,6 +2,7 @@
 from xml.etree import ElementTree as ET
 
 from src.editor.edit import FPS
+from src.editor.looks import XFADES
 
 
 def tag(parent, name, value=None, **attrs):
@@ -78,6 +79,37 @@ def punch_in(node, shot):
         tag(key, "value", value)
 
 
+CATEGORY = {"Cross Dissolve": "Dissolve", "Additive Dissolve": "Dissolve",
+            "Dip to Color Dissolve": "Dissolve", "Edge Wipe": "Wipe"}
+
+
+def transition(track, left, right):
+    """Center a Resolve-importable transition on the cut if both sources have handles."""
+    preset = XFADES.get(right.transition)
+    if not preset or right.fade < 2:
+        return
+    half = right.fade // 2
+    if (left.source_out + round(half * left.clip.fps / FPS) > left.clip.frames
+            or right.source_in - round(half * right.clip.fps / FPS) < 0):
+        return
+    name = preset[3]
+    node = tag(track, "transitionitem")
+    rate(node)
+    tag(node, "start", right.start - half)
+    tag(node, "end", right.start + right.fade - half)
+    tag(node, "alignment", "center")
+    effect = tag(node, "effect")
+    tag(effect, "name", name)
+    tag(effect, "effectid", name)
+    tag(effect, "effectcategory", CATEGORY[name])
+    tag(effect, "effecttype", "transition")
+    tag(effect, "mediatype", "video")
+    if name == "Edge Wipe":
+        tag(effect, "wipecode", {"swoosh_left": 0, "swoosh_right": 0,
+                                 "swoosh_up": 1, "swoosh_down": 1}[right.transition])
+        tag(effect, "reverse", "TRUE" if right.transition in ("swoosh_right", "swoosh_down") else "FALSE")
+
+
 def export(path, shots, music, name):
     total = shots[-1].end
     root = ET.Element("xmeml", version="5")
@@ -96,6 +128,8 @@ def export(path, shots, music, name):
     track = tag(video, "track")
     known = {}
     for i, shot in enumerate(shots):
+        if i:
+            transition(track, shots[i - 1], shot)
         c = shot.clip
         node = item(track, f"v{i}", c.path, c.frames, c.fps, shot.start, shot.end,
                     shot.source_in, shot.source_out)

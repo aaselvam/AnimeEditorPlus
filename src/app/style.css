@@ -73,6 +73,10 @@ a { color: var(--accent); text-underline-offset: 2px }
 .credit { font-size: 13px }
 #empty { display: grid; justify-items: center; gap: 6px; text-align: center; background: #fafbfe; padding: 28px 10px; border: 1.5px dashed #cdd2e3; border-radius: 12px; margin-top: 20px }
 #empty svg { width: 28px; height: 28px; stroke-width: 1.45; color: #847adb; margin-bottom: 4px }
+.options { margin-top: 12px; gap: 14px; flex-wrap: wrap }
+.toggle { display: flex; gap: 8px; align-items: center; font-weight: 500; font-size: 14px; cursor: pointer }
+.toggle input { width: 16px; height: 16px; margin: 0 }
+#folderPath { overflow-wrap: anywhere; text-align: right }
 .drag { outline: 3px dashed #8674ff; outline-offset: 2px }
 .field { margin-top: 20px }
 label, strong, .meterLabel { font-weight: 600 }

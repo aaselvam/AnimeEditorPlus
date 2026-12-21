@@ -1,19 +1,34 @@
-"""Inspect common MP4s without an install; use repo-local FFmpeg for conversion."""
-import json
+"""Inspect common MP4s without an install; use FFmpeg for conversion when it is available."""
+import shutil
 import subprocess
+import zlib
 from dataclasses import replace
 from pathlib import Path
 
-from .edit import Clip, FPS
+from .edit import Clip
 
 TOOLS = Path(__file__).resolve().parents[2] / "tools"
 FFMPEG = TOOLS / "ffmpeg.exe"
-FFPROBE = TOOLS / "ffprobe.exe"
+VIDEO = {".mp4", ".m4v", ".mov", ".mkv", ".webm", ".avi"}
 RATES = (24, 25, 30, 48, 50, 60, 24000 / 1001, 30000 / 1001, 60000 / 1001)
 
 
+def ffmpeg():
+    if FFMPEG.is_file():
+        return FFMPEG
+    found = shutil.which("ffmpeg")
+    if found:
+        return Path(found)
+    local = Path.home() / "Documents" / "twitchdownloader" / "ffmpeg.exe"
+    return local if local.is_file() else None
+
+
 def converters():
-    return FFMPEG.is_file() and FFPROBE.is_file()
+    return bool(ffmpeg())
+
+
+def can_render():
+    return bool(ffmpeg())
 
 
 def boxes(stream, start, end):
@@ -88,14 +103,17 @@ def inspect_mp4(path):
     raise ValueError("No video track found.")
 
 
-def check_size(width, height):
-    if width < 1280 or height < 720:
-        raise ValueError(f"{width}×{height} is below the 1280×720 minimum.")
+def check_size(width, height, allow_low=False):
+    if allow_low:
+        if width < 320 or height < 240:
+            raise ValueError(f"{width}×{height} is too small to use, even with low-res clips allowed.")
+    elif width < 1280 or height < 720:
+        raise ValueError(f"{width}×{height} is below the 1280×720 minimum. Turn on low-res clips to use it.")
 
 
 def convert(source, dest, filters, extra=()):
     try:
-        subprocess.run([str(FFMPEG), "-nostdin", "-v", "error", "-n",
+        subprocess.run([str(ffmpeg()), "-nostdin", "-v", "error", "-n",
                         "-protocol_whitelist", "file", "-format_whitelist", "mov,matroska,webm,avi",
                         "-i", str(source), "-map", "0:v:0",
                         "-an", "-vf", filters, *extra, "-c:v", "libx264", "-crf", "16",
@@ -106,29 +124,20 @@ def convert(source, dest, filters, extra=()):
         raise ValueError("Video conversion failed. Try an H.264 MP4.") from exc
 
 
-def prepare(path):
+def prepare(path, cache=None, allow_low=False):
+    """Use constant-rate H.264 MP4s in place; convert anything else to 24 fps at native size."""
     try:
         clip = inspect_mp4(path)
     except ValueError as exc:
         if not converters():
-            raise ValueError(f"{exc} Use a constant-rate H.264 MP4 or add the optional FFmpeg tools.") from exc
-        clip = None
-    if clip:
-        check_size(clip.width, clip.height)
-    if converters() and (not clip or clip.fps != FPS or (clip.width, clip.height) != (1920, 1080)):
-        try:
-            probe = subprocess.run([str(FFPROBE), "-v", "error", "-protocol_whitelist", "file",
-                                    "-format_whitelist", "mov,matroska,webm,avi",
-                                    "-select_streams", "v:0", "-show_entries", "stream=width,height",
-                                    "-of", "json", str(path)], capture_output=True, check=True, timeout=30)
-            info = json.loads(probe.stdout)["streams"][0]
-        except (subprocess.SubprocessError, OSError, ValueError, KeyError, IndexError) as exc:
-            raise ValueError("Could not inspect this video.") from exc
-        check_size(info["width"], info["height"])
-        dest = path.with_name(path.stem + "-24.mp4")
-        convert(path, dest, "fps=24,scale=1920:1080:force_original_aspect_ratio=decrease,"
-                "pad=1920:1080:(ow-iw)/2:(oh-ih)/2,setsar=1")
+            raise ValueError(f"{exc} Use a constant-rate H.264 MP4 or add FFmpeg.") from exc
+        folder = Path(cache) if cache else path.parent
+        folder.mkdir(parents=True, exist_ok=True)
+        dest = folder / f"{path.stem[:80]}-{zlib.crc32(str(path).encode()):08x}-24.mp4"
+        if not dest.is_file():
+            convert(path, dest, "fps=24,scale=trunc(iw/2)*2:trunc(ih/2)*2,setsar=1")
         clip = inspect_mp4(dest)
+    check_size(clip.width, clip.height, allow_low)
     if clip.frames / clip.fps < .35:
         raise ValueError("This clip is shorter than 0.35 seconds.")
     return clip
