@@ -8,28 +8,28 @@
 			Outputs = { MainOutput1 = InstanceOutput { SourceOp = "Mix", Source = "Output", } },
 			ViewInfo = GroupInfo { Pos = { 0, 0 } },
 			Tools = ordered() {
-				Progress = LUTLookup { Inputs = { Scale = Input { Value = 1, }, Offset = Input { Value = 0, }, }, },
-				Outgoing = Transform { Inputs = { Center = Input { SourceOp = "OutgoingPath", Source = "Value", }, Size = Input { Value = 1.08, }, }, ViewInfo = OperatorInfo { Pos = { 0, 0 } }, },
+				Progress = LUTLookup { Inputs = { Source = Input { Value = FuID { "Duration" }, }, Curve = Input { Value = FuID { "Easing" }, }, EaseIn = Input { Value = FuID { "Expo" }, }, EaseOut = Input { Value = FuID { "Expo" }, }, Scale = Input { Value = 1, }, Offset = Input { Value = 0, }, }, },
+				Outgoing = Transform { Inputs = { Center = Input { SourceOp = "OutgoingPath", Source = "Value", }, Size = Input { Value = 1.1, }, Edges = Input { Value = 3, }, }, ViewInfo = OperatorInfo { Pos = { 0, 0 } }, },
 				OutgoingPath = XYPath { ShowKeyPoints = false, DrawMode = "ModifyOnly", Inputs = {
 					X = Input { Value = 0.5, },
 					Y = Input { SourceOp = "OutgoingPathY", Source = "Value", },
 				}, },
-				OutgoingPathY = LUTLookup { Inputs = { Scale = Input { Value = 0.12, }, Offset = Input { Value = 0.5, }, }, },
-				Incoming = Transform { Inputs = { Center = Input { SourceOp = "IncomingPath", Source = "Value", }, Size = Input { Value = 1.08, }, }, ViewInfo = OperatorInfo { Pos = { 0, 0 } }, },
+				OutgoingPathY = LUTLookup { Inputs = { Source = Input { Value = FuID { "Duration" }, }, Curve = Input { Value = FuID { "Easing" }, }, EaseIn = Input { Value = FuID { "Expo" }, }, EaseOut = Input { Value = FuID { "Expo" }, }, Scale = Input { Value = 0.14, }, Offset = Input { Value = 0.5, }, }, },
+				Incoming = Transform { Inputs = { Center = Input { SourceOp = "IncomingPath", Source = "Value", }, Size = Input { Value = 1.1, }, Edges = Input { Value = 3, }, }, ViewInfo = OperatorInfo { Pos = { 0, 0 } }, },
 				IncomingPath = XYPath { ShowKeyPoints = false, DrawMode = "ModifyOnly", Inputs = {
 					X = Input { Value = 0.5, },
 					Y = Input { SourceOp = "IncomingPathY", Source = "Value", },
 				}, },
-				IncomingPathY = LUTLookup { Inputs = { Scale = Input { Value = 0.12, }, Offset = Input { Value = 0.38, }, }, },
+				IncomingPathY = LUTLookup { Inputs = { Source = Input { Value = FuID { "Duration" }, }, Curve = Input { Value = FuID { "Easing" }, }, EaseIn = Input { Value = FuID { "Expo" }, }, EaseOut = Input { Value = FuID { "Expo" }, }, Scale = Input { Value = 0.14, }, Offset = Input { Value = 0.36, }, }, },
 				OutgoingBlur = DirectionalBlur { Inputs = {
 					Input = Input { SourceOp = "Outgoing", Source = "Output", },
 					Angle = Input { Value = 90, },
-					Length = Input { Value = 0, Expression = "0.24*sin(pi*Progress.Value)", },
+					Length = Input { Value = 0, Expression = "0.26*sin(pi*Progress.Value)", },
 				}, ViewInfo = OperatorInfo { Pos = { 110, 0 } }, },
 				IncomingBlur = DirectionalBlur { Inputs = {
 					Input = Input { SourceOp = "Incoming", Source = "Output", },
 					Angle = Input { Value = 90, },
-					Length = Input { Value = 0, Expression = "0.24*sin(pi*Progress.Value)", },
+					Length = Input { Value = 0, Expression = "0.26*sin(pi*Progress.Value)", },
 				}, ViewInfo = OperatorInfo { Pos = { 110, 0 } }, },
 				Mix = Dissolve { Inputs = {
 					Background = Input { SourceOp = "OutgoingBlur", Source = "Output", },

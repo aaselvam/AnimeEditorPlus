@@ -2,19 +2,23 @@
 
 Files: `src/editor/render.py`, `src/editor/looks.py`, `src/editor/edit.py`
 
-## Looks
+## Looks, transitions, and speed scaling
 
-`looks.py` owns styles, grades, and transitions.
+`looks.py` owns styles, grades, quick eased transitions, clip accents, and speed scaling/ramping presets.
 
 Styles: `flow`, `ink`, `leak`, `zoom`, `whip`, `mix`.
 
 Each style maps to a grade: ember, ink, heat, night, or bloom. The MP4 bakes that grade. Resolve gets the matching Fusion effect from `resolve_presets/`.
 
-Transitions include hard cut, match, whip, flash, impact, leak, zoom, dissolve, and the older swooshes. `shot_filter` scales and crops to 1920×1080 at 24 fps, then adds punch, directional blur, or a warm edge when the join asks for it.
+Transitions are quick (2–6 frames, `0.08–0.25s`) and include hard cut, match, smooth/fast/blur cross dissolves (`dissolve`, `fast_dissolve`, `blur_dissolve`), directional whips (`whip_*`), eased slides (`slide_*`), whip zooms (`whip_zoom_in`, `whip_zoom_out`, `zoom`), rotational spins (`spin_cw`, `spin_ccw`), flashes and impacts (`flash`, `exposure_flash`, `impact`), chromatic glitches (`glitch`, `rgb_split`), light leaks (`leak`), dips (`dip_black`, `dip_white`), and swooshes.
+
+Clip-entry accents use cubic/quadratic easing (`zoom_settle`, `zoom_punch`, `impact_shake`, `exposure_pop`, `slow_push`, `punch_in`, `punch_out`).
+
+Speed scaling presets (`SPEED_PRESETS`) cover both constant speed scales (`fast_125`, `fast_140`, `fast_165`, `slow_80`) and eased piecewise speed ramps (`ramp_out`, `ramp_in`, `ramp_inout`, `impact_slowmo`, `beat_burst`). `shot_filter` applies a single-pass monotonic `setpts` expression before `fps=24`, then scales/crops to 1920×1080 and applies entry accents, directional blur, or edge treatments (`warm`, `bright`, `glitch`).
 
 ## Shot encode
 
-`render_shot` seeks into the source, applies `shot_filter` (including `LOOKS[look]`), pads with a cloned tail only when the slot or outgoing transition handle needs extra frames, and writes one `shots/shot-XXX.mp4` with libx264 `-preset fast`, CRF 16, `-r 24`, and `-video_track_timescale 12288`.
+`render_shot` seeks into the source, checks available clip headroom before enabling speed scaling (safely falling back to 1.0x if a clip would overrun), applies `shot_filter` (including `setpts` and `LOOKS[look]`), pads with a cloned tail only when the slot or outgoing transition handle needs extra frames, and writes one `shots/shot-XXX.mp4` with libx264 `-preset fast`, CRF 16, `-r 24`, and `-video_track_timescale 12288`.
 
 ## Join
 

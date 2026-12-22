@@ -13,13 +13,13 @@
 					X = Input { Value = 0.5, },
 					Y = Input { SourceOp = "OutgoingPathY", Source = "Value", },
 				}, },
-				OutgoingPathY = LUTLookup { Inputs = { Scale = Input { Value = 1, }, Offset = Input { Value = 0.5, }, }, },
+				OutgoingPathY = LUTLookup { Inputs = { Source = Input { Value = FuID { "Duration" }, }, Curve = Input { Value = FuID { "Easing" }, }, EaseIn = Input { Value = FuID { "Cubic" }, }, EaseOut = Input { Value = FuID { "Cubic" }, }, Scale = Input { Value = 1, }, Offset = Input { Value = 0.5, }, }, },
 				IncomingMove = Transform { Inputs = { Center = Input { SourceOp = "IncomingPath", Source = "Value", }, }, ViewInfo = OperatorInfo { Pos = { 0, 50 } }, },
 				IncomingPath = XYPath { ShowKeyPoints = false, DrawMode = "ModifyOnly", Inputs = {
 					X = Input { Value = 0.5, },
 					Y = Input { SourceOp = "IncomingPathY", Source = "Value", },
 				}, },
-				IncomingPathY = LUTLookup { Inputs = { Scale = Input { Value = 1, }, Offset = Input { Value = -0.5, }, }, },
+				IncomingPathY = LUTLookup { Inputs = { Source = Input { Value = FuID { "Duration" }, }, Curve = Input { Value = FuID { "Easing" }, }, EaseIn = Input { Value = FuID { "Cubic" }, }, EaseOut = Input { Value = FuID { "Cubic" }, }, Scale = Input { Value = 1, }, Offset = Input { Value = -0.5, }, }, },
 				SwooshMerge = Merge { Inputs = {
 					Background = Input { SourceOp = "OutgoingMove", Source = "Output", },
 					Foreground = Input { SourceOp = "IncomingMove", Source = "Output", },
@@ -28,7 +28,7 @@
 				SwooshBlur = DirectionalBlur { Inputs = {
 					Input = Input { SourceOp = "SwooshMerge", Source = "Output", },
 					Angle = Input { Value = 90, },
-					Length = Input { Value = 0, Expression = "0.12*sin(pi*abs(OutgoingMove.Center.Y-0.5))", },
+					Length = Input { Value = 0, Expression = "0.14*sin(pi*abs(OutgoingMove.Center.Y-0.5))", },
 				}, ViewInfo = OperatorInfo { Pos = { 220, 25 } }, },
 			},
 		}

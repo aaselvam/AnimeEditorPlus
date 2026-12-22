@@ -6,10 +6,11 @@ from pathlib import Path
 from .embed import attach_embeddings, join_similarity, visual_cost
 from .eye import W, H, cosine, describe, grab, join_score, motion, still
 from .grok import api_key, see_clips
-from .handles import handle_near, handle_score, scan_card
+from .handles import handle_near, handle_score, live_end, scan_card
 from . import limits
 from .library import DEFAULT, lookup
-from .looks import STYLE_LOOK, XFADES, budget, fusion_name
+from .looks import (STYLE_LOOK, XFADES, budget, fusion_name, speed_is_active,
+                    speed_source_seconds, speed_spec)
 from .media import ffmpeg_stream_frames
 from .watch import watch_clips
 
@@ -251,15 +252,19 @@ def _move(excerpt, key):
 
 
 def picture_continues(left, right):
-    """Same framing and brightness: the cut can stay hard and still feel like one shot."""
+    """Same framing, motion, brightness, and background: the cut can stay hard and read as one shot."""
     tail, head = left.get("tail") or {}, right.get("head") or {}
-    # Foreground position. A different sky is fine if the subject continues.
+    # Foreground position plus brightness/scene continuity so unrelated scenes are not trapped as hard cuts.
     tx = tail.get("fg_cx", tail.get("cx", 0.5))
     ty = tail.get("fg_cy", tail.get("cy", 0.5))
     hx = head.get("fg_cx", head.get("cx", 0.5))
     hy = head.get("fg_cy", head.get("cy", 0.5))
     gap = abs(tx - hx) + abs(ty - hy)
     if scale_jump(left, right) or gap > 0.28:
+        return False
+    if abs(float(tail.get("y", 0)) - float(head.get("y", 0))) > 24:
+        return False
+    if background_gap(left, right) >= 65:
         return False
     outgoing, incoming = _move(left, "exit"), _move(right, "enter")
     if outgoing.get("mag", 0) + incoming.get("mag", 0) < 8:
@@ -378,64 +383,126 @@ def asked_bridge(flow, left, right):
     return ""
 
 
-def pick_join(style, left, right, mark, carry, hard, quiet, action=False):
+def slide_name(left, right):
+    outgoing, incoming = _move(left, "exit"), _move(right, "enter")
+    dx = outgoing.get("dx", 0) + incoming.get("dx", 0)
+    dy = outgoing.get("dy", 0) + incoming.get("dy", 0)
+    if abs(dx) >= abs(dy):
+        return "slide_left" if dx < 0 else "slide_right"
+    return "slide_up" if dy < 0 else "slide_down"
+
+
+def pick_join(style, left, right, mark, carry, hard, quiet, action=False, index=0):
     outgoing, incoming = _move(left, "exit"), _move(right, "enter")
     speed = outgoing.get("mag", 0) + incoming.get("mag", 0)
     moving = motion_continues(left, right) or (carry in FLOW_WHIP and speed >= 6)
     matched = picture_continues(left, right)
-    kick = bool(mark.get("kick") or mark.get("accent", 0) >= 0.9 or carry == "impact")
+    kick = bool(mark.get("kick") or mark.get("accent", 0) >= 0.85 or carry == "impact")
     luma_jump = abs((left.get("tail") or {}).get("y", 0) - (right.get("head") or {}).get("y", 0))
+    bg_gap = background_gap(left, right)
     opposed = opposed_motion(left, right)
     whip = FLOW_WHIP.get(carry) or speed_whip(left, right) or whip_name(left, right)
+    slide = slide_name(left, right)
+    spin = "spin_cw" if index % 2 == 0 else "spin_ccw"
+    whip_zoom = "whip_zoom_in" if index % 2 == 0 else "whip_zoom_out"
+
     if style == "ink":
         if kick:
-            return "impact" if hard or mark.get("accent", 0) >= 0.88 else "flash"
-        return "match" if matched else "cut"
+            if hard or mark.get("accent", 0) >= 0.88:
+                return "impact"
+            return ("flash", "exposure_flash", "glitch")[index % 3] if index > 1 else "flash"
+        if matched:
+            return "match"
+        if speed >= 12 or action:
+            return "fast_dissolve" if index % 2 == 0 else "glitch"
+        return "cut"
+
     if style == "leak":
         if luma_jump >= 32 or carry == "impact" or (kick and luma_jump >= 18):
             return "leak"
         if matched:
             return "match"
-        return whip if moving or opposed else "cut"
+        if kick:
+            return "exposure_flash" if index % 2 == 0 else "dip_white"
+        if moving or opposed:
+            return whip
+        if action or bg_gap >= 40:
+            return "dissolve" if index % 2 == 0 else "blur_dissolve"
+        return "cut"
+
     if style == "zoom":
         if matched and not kick:
             return "match"
         if kick or mark.get("bar") or carry == "impact":
-            return "zoom"
+            if index <= 1:
+                return "zoom"
+            return ("whip_zoom_in", "whip_zoom_out", "zoom", spin)[index % 4]
+        if action or speed >= 10:
+            return "fast_dissolve"
         return "cut"
+
     if style == "whip":
         if moving or opposed or speed >= 10:
-            return whip
+            if index <= 1:
+                return whip
+            return (whip, slide, whip, spin)[index % 4]
         if matched:
             return "match"
         if kick:
-            return "flash"
-        return "blur_dissolve" if speed >= 6 else "cut"
+            return "exposure_flash" if index % 2 else "flash"
+        if speed >= 6 or action:
+            return "blur_dissolve" if index % 2 == 0 else "fast_dissolve"
+        return "cut"
+
     if style == "mix":
-        # Spread the vocabulary: a bright hit leaks, a downbeat zooms, motion smears, a still match stays hard.
+        # Spread the full quick, eased preset library across hits, motion, and scene shifts.
         if luma_jump >= 36:
             return "leak"
         if hard and kick:
             return "impact"
         if mark.get("bar"):
-            return "zoom"
+            return ("zoom", "whip_zoom_in", "whip_zoom_out", spin)[index % 4]
         if kick:
-            return "flash"
+            return ("flash", "glitch", "exposure_flash", "rgb_split")[index % 4]
         if moving or action or opposed:
-            return whip
+            if index <= 1:
+                return whip
+            return (whip, slide, "fast_dissolve", "blur_dissolve")[index % 4]
         if matched:
             return "match"
-        if quiet:
-            return "dissolve"
+        if quiet or bg_gap >= 40:
+            return "dissolve" if index % 2 == 0 else "fast_dissolve"
         return "cut"
-    # Flow keeps a hard cut unless the motion itself can carry a whip.
-    # A scale jump is the exception: a short dissolve sells the change of distance.
+
+    # Flow style: crisp hard match when visual continuity genuinely holds;
+    # quick 4-6f cross dissolves, eased whips, slides, whip zooms, spins, flashes, and glitches elsewhere!
     if scale_jump(left, right) or motion_stops(left, right):
         return "dissolve"
     if matched:
         return "match"
     if moving or opposed:
+        if index <= 1 or opposed:
+            return whip
+        if kick and index % 4 == 2:
+            return whip_zoom
+        if index % 4 == 3:
+            return slide
         return whip
+    if speed < 6 and not kick and not action and not quiet and mark.get("accent", 0) < 0.45:
+        return "cut"
+    if hard and kick:
+        return "impact" if luma_jump >= 16 else "whip_zoom_in"
+    if kick:
+        if luma_jump >= 28:
+            return "exposure_flash" if index % 2 == 0 else "leak"
+        return ("whip_zoom_in", "glitch", "whip_zoom_out", "flash", spin, "rgb_split")[index % 6]
+    if mark.get("bar") and (speed >= 8 or action):
+        return ("dissolve", "whip_zoom_out", slide, "fast_dissolve")[index % 4]
+    # Keep crisp hard cuts on roughly a third of low-contrast/short joins so dressed dissolves & whips pop.
+    if not quiet and not kick and bg_gap < 55 and index % 3 == 0:
+        return "cut"
+    if quiet or action or speed >= 6 or bg_gap >= 40:
+        return ("dissolve", "fast_dissolve", "blur_dissolve")[index % 3]
     return "cut"
 
 
@@ -446,18 +513,106 @@ def accent_shots(plan, style, marks):
     for i, shot in enumerate(plan):
         mark = min(marks, key=lambda item: abs(item["t"] - shot["start"]))
         near = abs(mark["t"] - shot["start"]) <= 0.08
+        tr = shot.get("transition") or "cut"
+        dur = float(shot.get("end", 0)) - float(shot.get("start", 0))
+        energy = float((shot.get("excerpt") or {}).get("energy", 0))
         if style == "zoom" and near and (mark.get("kick") or mark.get("accent", 0) >= 0.65 or mark.get("bar")):
             shot["effect"] = "punch_in" if i % 2 == 0 else "punch_out"
-        elif style == "ink" and shot["transition"] in {"flash", "impact"}:
+        elif style == "ink" and tr in {"flash", "impact", "exposure_flash"}:
             shot["effect"] = "punch_in"
         elif style == "flow" and near and mark is hardest and i:
             shot["effect"] = "punch_in"
-        elif style == "leak" and shot["transition"] == "leak":
+        elif style == "leak" and tr == "leak":
             shot["effect"] = "contrast"
-        elif style == "mix" and shot["transition"] in {"zoom", "impact"}:
+        elif style == "mix" and tr in {"zoom", "impact"}:
             shot["effect"] = "punch_in" if i % 2 == 0 else "punch_out"
-        elif style == "mix" and shot["transition"] == "leak":
+        elif style == "mix" and tr == "leak":
             shot["effect"] = "contrast"
+        elif i and tr in {"dissolve", "fast_dissolve", "blur_dissolve", "whip_zoom_out"} and dur >= 0.9 and (near or dur >= 1.5):
+            # Quick 6-frame eased zoom-out settle on flow entry (1.22 -> 1.00).
+            if i % 2 == 1:
+                shot["effect"] = "zoom_settle"
+        elif i and tr in {"impact", "glitch", "rgb_split", "whip_zoom_in"} and dur >= 0.7:
+            shot["effect"] = "impact_shake" if i % 2 == 0 else "exposure_pop"
+        elif i and tr.startswith("whip_") and near and mark.get("kick") and dur >= 0.9:
+            shot["effect"] = "zoom_punch" if i % 2 == 0 else "zoom_settle"
+        elif dur >= 3.0 and energy < 14 and shot.get("effect", "none") == "none":
+            shot["effect"] = "slow_push"
+
+
+def _source_headroom(shot, tracks):
+    if not tracks:
+        return None
+    excerpt = shot.get("excerpt") or {}
+    clip_idx = int(excerpt.get("clip") or 0) - 1
+    if not (0 <= clip_idx < len(tracks)):
+        return None
+    track = tracks[clip_idx]
+    seconds = float(track.get("seconds") or 0)
+    limit = live_end(track.get("card") or {}, seconds) if track.get("card") else seconds
+    return max(0.0, limit - float(excerpt.get("start") or 0))
+
+
+def assign_speed(plan, tracks, marks, style="flow"):
+    """Assign tasteful constant speed scaling and eased velocity ramps with guaranteed source headroom."""
+    if not plan or not tracks:
+        for shot in plan or []:
+            shot.setdefault("speed", speed_spec("normal"))
+        return
+    target_cap = max(1, round(len(plan) * 0.55))
+    applied = 0
+    last_preset = ""
+    for i, shot in enumerate(plan):
+        slot = max(0.1, float(shot.get("end", 0)) - float(shot.get("start", 0)))
+        headroom = _source_headroom(shot, tracks)
+        if headroom is None or headroom <= 0.4:
+            shot["speed"] = speed_spec("normal")
+            continue
+        tr = shot.get("transition") or "cut"
+        next_tr = plan[i + 1].get("transition") if i + 1 < len(plan) else "cut"
+        phase = str(shot.get("phase") or (shot.get("excerpt") or {}).get("phase") or "")
+        energy = float((shot.get("excerpt") or {}).get("energy") or 0)
+
+        candidates = []
+        if i == 0 and slot >= 1.8:
+            # Accelerating ease-in ramp into the first cut/drop (1.0x -> 1.4x -> 1.9x -> 2.75x).
+            candidates = ["ramp_out", "fast_125"]
+        elif i == len(plan) - 1 and slot >= 2.0:
+            # Energetic speed-scaled finale (1.40x) or eased entry ramp into the finish.
+            candidates = ["fast_140", "fast_125", "ramp_in"]
+        elif applied < target_cap:
+            if phase == "impact" and slot >= 1.4:
+                candidates = ["impact_slowmo", "ramp_in", "fast_125"]
+            elif (tr.startswith("whip") or tr.startswith("slide") or tr in {"zoom", "spin_cw", "spin_ccw"}) and slot >= 1.2:
+                candidates = ["ramp_inout", "ramp_in", "beat_burst", "fast_125"]
+            elif next_tr in {"impact", "flash", "exposure_flash", "glitch", "whip_zoom_in"} and slot >= 1.1:
+                candidates = ["ramp_out", "beat_burst", "fast_125"]
+            elif tr in {"dissolve", "fast_dissolve", "blur_dissolve"} and slot >= 1.0:
+                candidates = ["ramp_in", "fast_125", "beat_burst"]
+            elif 0.95 <= slot <= 2.4 and (style in {"whip", "mix", "zoom"} or i % 2 == 1):
+                candidates = ["beat_burst", "fast_125", "ramp_in"]
+            elif slot >= 2.6 and energy >= 16:
+                candidates = ["fast_140", "fast_125", "ramp_inout"]
+            elif slot >= 3.0 and energy < 14:
+                candidates = ["slow_80"]
+
+        chosen = None
+        for preset in candidates:
+            if preset == last_preset and len(candidates) > 1:
+                continue
+            spec = speed_spec(preset)
+            needed = speed_source_seconds(spec, slot)
+            # Require small 0.08s safety buffer so retimed playback never starves or clones tail frames.
+            if needed + 0.08 <= headroom:
+                chosen = spec
+                break
+        if chosen and speed_is_active(chosen):
+            shot["speed"] = chosen
+            last_preset = chosen["preset"]
+            applied += 1
+        else:
+            shot["speed"] = speed_spec("normal")
+            last_preset = ""
 
 
 def _label_presets(plan):
@@ -478,12 +633,50 @@ def _label_presets(plan):
             why = f"{shot['preset']} follows the motion"
         else:
             why = shot["preset"]
+        spd = shot.get("speed")
+        if spd and speed_is_active(spd):
+            why = f"{why}; speed {spd['preset']} ({spd['rate']:.2f}x)"
         base = shot.get("reason") or "placed for the action"
         shot["reason"] = f"{base}; {why}" if why and why not in base else base
 
 
+def _fallback_transition(choice, style, duration, counts, prev_tr):
+    """When a preset hits its cap or repeats back-to-back, pick a complementary quick preset."""
+    alternatives = {
+        "dissolve": ("fast_dissolve", "blur_dissolve"),
+        "fast_dissolve": ("dissolve", "blur_dissolve"),
+        "blur_dissolve": ("fast_dissolve", "dissolve"),
+        "whip_left": ("slide_left", "blur_dissolve", "fast_dissolve"),
+        "whip_right": ("slide_right", "blur_dissolve", "fast_dissolve"),
+        "whip_up": ("slide_up", "fast_dissolve"),
+        "whip_down": ("slide_down", "fast_dissolve"),
+        "whip_zoom_in": ("whip_zoom_out", "zoom", "fast_dissolve"),
+        "whip_zoom_out": ("whip_zoom_in", "dissolve"),
+        "flash": ("exposure_flash", "impact", "glitch"),
+        "exposure_flash": ("flash", "leak", "dip_white"),
+        "impact": ("exposure_flash", "glitch", "whip_zoom_in"),
+        "glitch": ("rgb_split", "exposure_flash", "fast_dissolve"),
+        "rgb_split": ("glitch", "blur_dissolve", "fast_dissolve"),
+        "spin_cw": ("spin_ccw", "whip_zoom_in", "fast_dissolve"),
+        "spin_ccw": ("spin_cw", "whip_zoom_out", "fast_dissolve"),
+        "slide_left": ("whip_left", "fast_dissolve"),
+        "slide_right": ("whip_right", "fast_dissolve"),
+        "slide_up": ("whip_up", "fast_dissolve"),
+        "slide_down": ("whip_down", "fast_dissolve"),
+        "zoom": ("whip_zoom_in", "whip_zoom_out", "fast_dissolve"),
+        "leak": ("exposure_flash", "dissolve"),
+    }
+    for alt in alternatives.get(choice, ("fast_dissolve", "dissolve")):
+        if alt == prev_tr and not alt.endswith("dissolve"):
+            continue
+        cap = budget(alt, duration, style)
+        if cap > 0 and counts.get(alt, 0) < cap:
+            return alt
+    return None
+
+
 def dress(plan, beats, start, duration, flow=None, kicks=None, downbeats=None, style="flow", tracks=None):
-    """Keep a continuing picture as a hard cut. Smear, flash, leak, or zoom the joins that need help."""
+    """Keep true visual matches hard-cut; actively dress joins with quick eased presets and speed scaling."""
     if style not in STYLE_LOOK:
         style = "flow"
     look = STYLE_LOOK[style]
@@ -491,17 +684,19 @@ def dress(plan, beats, start, duration, flow=None, kicks=None, downbeats=None, s
         shot["look"] = look
     marks = phrase_marks(beats, start, duration, kicks, downbeats)
     if len(plan) < 2 or not marks:
+        assign_speed(plan, tracks, marks, style)
         _label_presets(plan)
         return plan
     peak = max(item.get("energy", 0) for item in marks) or 1
     hardest = max(marks, key=lambda item: (item.get("accent", 0), item.get("energy", 0)))
-    gap = 1 if style in {"ink", "whip", "mix"} else 2
-    counts, last = {}, -3
+    counts, last_heavy, prev_tr, bridge_streak = {}, -3, "cut", 0
     for i in range(1, len(plan)):
         shot = plan[i]
         left, right = plan[i - 1]["excerpt"], shot["excerpt"]
         if left.get("clip") == right.get("clip"):
             shot["transition"] = "cut"
+            prev_tr = "cut"
+            bridge_streak = 0
             continue
         mark = min(marks, key=lambda item: abs(item["t"] - shot["start"]))
         near = abs(mark["t"] - shot["start"]) <= 0.08
@@ -519,26 +714,52 @@ def dress(plan, beats, start, duration, flow=None, kicks=None, downbeats=None, s
                 action = False
         asked = asked_bridge(flow, left, right)
         local = pick_join(style, left, right, mark, carried(flow, left, right),
-                          near and mark is hardest, quiet, action)
+                          near and mark is hardest, quiet, action, index=i)
         choice = asked or local
         shot["transition"] = "cut"
         if choice == "match":
             shot["transition"] = "match"
+            prev_tr = "match"
+            bridge_streak = 0
             continue
         if choice in {"cut", None}:
+            prev_tr = "cut"
+            bridge_streak = 0
             continue
-        # A mismatch earns its blur even when the previous join was also dressed.
-        bridged = str(choice).startswith("whip") or choice in {"blur_dissolve", "dissolve"}
-        if not asked and not bridged and i - last < gap:
+        # Quick flow bridges (cross dissolves, whips, slides) can chain up to 3 in a row
+        # before taking a crisp hard-cut breather so transitions keep punch and contrast.
+        flow_bridge = (
+            str(choice).startswith(("whip_", "slide_"))
+            or choice in {"dissolve", "fast_dissolve", "blur_dissolve"}
+        )
+        if not asked and style == "flow" and flow_bridge and bridge_streak >= 3 and not (scale_jump(left, right) or motion_stops(left, right)):
+            prev_tr = "cut"
+            bridge_streak = 0
             continue
+        if not asked and not flow_bridge and i - last_heavy < 2:
+            choice = _fallback_transition(choice, style, duration, counts, prev_tr) or "cut"
+            if choice == "cut":
+                prev_tr = "cut"
+                bridge_streak = 0
+                continue
         cap = budget(choice, duration, style)
         if asked:
             cap = max(cap, 2)
-        if cap <= 0 or counts.get(choice, 0) >= cap:
-            continue
+        if cap <= 0 or counts.get(choice, 0) >= cap or (not asked and choice == prev_tr and not choice.endswith("dissolve")):
+            alt = None if asked else _fallback_transition(choice, style, duration, counts, prev_tr)
+            if not alt:
+                prev_tr = "cut"
+                bridge_streak = 0
+                continue
+            choice = alt
         shot["transition"] = choice
         counts[choice] = counts.get(choice, 0) + 1
-        last = i
+        prev_tr = choice
+        if flow_bridge:
+            bridge_streak += 1
+        else:
+            last_heavy = i
+            bridge_streak = 0
     for index, shot in enumerate(plan):
         if not index:
             continue
@@ -549,6 +770,7 @@ def dress(plan, beats, start, duration, flow=None, kicks=None, downbeats=None, s
         if pull:
             shot["correct"] = pull
             shot["reason"] = (shot.get("reason") or "") + "; color correction, background differs"
+    assign_speed(plan, tracks, marks, style)
     _label_presets(plan)
     accent_shots(plan, style, marks)
     return plan
@@ -605,6 +827,7 @@ def cut_record(plan, planner, director):
     cuts = []
     for shot in plan:
         excerpt = shot["excerpt"]
+        spd = speed_spec(shot.get("speed"))
         cuts.append({
             "at": shot["start"],
             "until": shot["end"],
@@ -616,6 +839,9 @@ def cut_record(plan, planner, director):
             "phase": excerpt.get("phase") or shot.get("phase") or "",
             "preset": shot.get("preset") or fusion_name(shot.get("transition")),
             "transition": shot.get("transition"),
+            "effect": shot.get("effect") or "none",
+            "speed": spd["preset"],
+            "speed_rate": spd["rate"],
             "reason": shot.get("reason") or "",
             "candidates": shot.get("candidates") or [],
         })

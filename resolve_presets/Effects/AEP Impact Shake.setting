@@ -1,0 +1,19 @@
+{
+	Tools = ordered() {
+		AEP_ImpactShake = GroupOperator {
+			Inputs = ordered() {
+				MainInput1 = InstanceInput { SourceOp = "Shake", Source = "Input", },
+			},
+			Outputs = { MainOutput1 = InstanceOutput { SourceOp = "Shake", Source = "Output", } },
+			ViewInfo = GroupInfo { Pos = { 0, 0 } },
+			Tools = ordered() {
+				Shake = Transform { Inputs = {
+					Size = Input { Value = 1.08, Expression = "1.08 - 0.06 * (1 - math.max(0, 1 - time / 6)^3)", },
+					Center = Input { Value = { 0.5, 0.5 }, Expression = "Point(0.5 + 0.022*math.sin(time*2.3)*math.max(0, 1 - time / 6)^2, 0.5 + 0.018*math.cos(time*2.7)*math.max(0, 1 - time / 6)^2)", },
+					Edges = Input { Value = 3, },
+				}, ViewInfo = OperatorInfo { Pos = { 0, 0 } }, },
+			},
+		}
+	},
+	ActiveTool = "AEP_ImpactShake"
+}
