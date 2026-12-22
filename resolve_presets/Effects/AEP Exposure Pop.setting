@@ -1,0 +1,18 @@
+{
+	Tools = ordered() {
+		AEP_ExposurePop = GroupOperator {
+			Inputs = ordered() {
+				MainInput1 = InstanceInput { SourceOp = "Pop", Source = "Input", },
+			},
+			Outputs = { MainOutput1 = InstanceOutput { SourceOp = "Pop", Source = "Output", } },
+			ViewInfo = GroupInfo { Pos = { 0, 0 } },
+			Tools = ordered() {
+				Pop = BrightnessContrast { Inputs = {
+					Gain = Input { Value = 1, Expression = "1 + 0.55 * math.max(0, 1 - time / 4)^2", },
+					Contrast = Input { Value = 0, Expression = "0.18 * math.max(0, 1 - time / 4)^2", },
+				}, ViewInfo = OperatorInfo { Pos = { 0, 0 } }, },
+			},
+		}
+	},
+	ActiveTool = "AEP_ExposurePop"
+}

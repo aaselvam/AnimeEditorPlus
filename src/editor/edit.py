@@ -25,3 +25,7 @@ class Shot:
     punch: bool = False
     transition: str = "cut"
     fade: int = 0
+    speed: float = 1.0
+    speed_preset: str = "normal"
+    speed_keyframes: tuple = ()
+    effect: str = "none"

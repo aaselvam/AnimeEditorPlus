@@ -3,7 +3,8 @@ from pathlib import Path
 
 from . import limits
 from .edit import FPS, Shot
-from .looks import LOOKS, shot_filter, transition_spec
+from .looks import (LOOKS, shot_filter, speed_is_active, speed_keyframes,
+                    speed_source_seconds, speed_spec, transition_spec)
 from .media import ffmpeg, ffmpeg_run
 from src.resolve.xml import export
 
@@ -24,28 +25,51 @@ def run(args, timeout=600):
 
 
 def render_shot(clips, item, dest, preroll=0, handle=0, blur_in=None, blur_out=None,
-                tint_in=False, tint_out=False, look="native"):
+                tint_in=False, tint_out=False, look="native", edge_in=None, edge_out=None):
     excerpt = item["excerpt"]
     clip = clips[excerpt["clip"] - 1]
     slot = max(1, round((item["end"] - item["start"]) * FPS))
-    legal = max(1, round(float(excerpt.get("dur") or (slot / FPS)) * FPS))
+    slot_seconds = slot / FPS
+    legal = max(1, round(float(excerpt.get("dur") or slot_seconds) * FPS))
     visible = min(slot, legal)
     lead = min(preroll, max(0, round(excerpt["start"] * FPS)))
+    lead_seconds = lead / FPS
     total = lead + slot + handle
-    start = max(0.0, excerpt["start"] - lead / FPS)
-    source_len = (lead + visible) / FPS + 0.06
+    start = max(0.0, excerpt["start"] - lead_seconds)
     available = clip.frames / clip.fps if clip.fps else 0
+
+    spd = speed_spec(item.get("speed"))
+    active_speed = spd if speed_is_active(spd) else None
+    if active_speed:
+        needed_body = speed_source_seconds(active_speed, slot_seconds)
+        if available and start + lead_seconds + needed_body > available + 0.04:
+            # Never overrun source media; fall back safely to 1.0x when headroom is short.
+            active_speed = None
+            spd = speed_spec("normal")
+
+    if active_speed:
+        source_body = speed_source_seconds(active_speed, slot_seconds)
+        source_len = lead_seconds + source_body + (handle / FPS) + 0.12
+    else:
+        source_body = visible / FPS
+        source_len = (lead + visible) / FPS + 0.06
+
     if available and start + source_len > available:
         start = max(0.0, available - source_len)
-    vf = shot_filter(item["effect"], total, blur_in, blur_out, tint_in, tint_out,
-                     correct=item.get("correct"), look=look)
+
+    vf = shot_filter(
+        item.get("effect", "none"), total, blur_in, blur_out, tint_in, tint_out,
+        correct=item.get("correct"), look=look,
+        speed=active_speed, slot_seconds=slot_seconds, lead_seconds=lead_seconds,
+        edge_in=edge_in, edge_out=edge_out,
+    )
     # Only pad with a cloned tail when the slot or outgoing transition handle needs extra frames.
-    if slot > visible or handle > 0:
-        pad = max(0.4, (slot - visible + handle) / FPS + 0.5)
+    if (not active_speed and slot > visible) or handle > 0:
+        pad = max(0.4, (max(0, slot - visible) + handle) / FPS + 0.5)
         vf += f",tpad=stop_mode=clone:stop_duration={pad:.3f}"
     run(["-ss", f"{start:.3f}", "-t", f"{source_len:.3f}", "-i", str(clip.path), "-an",
          "-vf", vf, "-frames:v", str(total), *_ENC_ARGS, str(dest)])
-    return clip, slot, lead
+    return clip, slot, lead, spd, source_body
 
 
 def handles(plan):
@@ -195,20 +219,34 @@ def render(dest, clips, plan, music, duration, title, look=None, keep_shots=Fals
         shot = parts / f"shot-{i:03d}.mp4"
         into = transition_spec(item["transition"]) if i else None
         out = transition_spec(plan[i + 1]["transition"]) if i + 1 < len(plan) and tail[i] else None
-        clip, frames, lead = render_shot(
+        edge_in = into["edge"] if into and fade[i] else None
+        edge_out = out["edge"] if out else None
+        clip, frames, lead, spd, source_body = render_shot(
             clips, item, shot, preroll[i], tail[i],
             into["axis"] if into and fade[i] else None,
             out["axis"] if out else None,
-            bool(into and into["edge"] == "warm" and fade[i]),
-            bool(out and out["edge"] == "warm"),
-            look=look)
+            edge_in == "warm",
+            edge_out == "warm",
+            look=look,
+            edge_in=edge_in,
+            edge_out=edge_out,
+        )
         files.append(shot)
         source_in = round(item["excerpt"]["start"] * clip.fps)
-        xml_shots.append(Shot(clip, cursor, cursor + frames, source_in,
-                              min(clip.frames, source_in + round(frames * clip.fps / FPS)),
-                              item["effect"] in ("punch_in", "punch_out"),
-                              item["transition"] if i else "cut",
-                              fade[i] if i else 0))
+        source_span = round(source_body * clip.fps) if speed_is_active(spd) else round(frames * clip.fps / FPS)
+        source_out = min(clip.frames, max(source_in + 1, source_in + source_span))
+        effect_name = item.get("effect") or "none"
+        kfs = speed_keyframes(spd, frames, source_in, clip.fps, FPS) if speed_is_active(spd) else ()
+        xml_shots.append(Shot(
+            clip, cursor, cursor + frames, source_in, source_out,
+            effect_name in ("punch_in", "punch_out", "zoom_settle", "zoom_punch"),
+            item["transition"] if i else "cut",
+            fade[i] if i else 0,
+            speed=spd["rate"],
+            speed_preset=spd["preset"],
+            speed_keyframes=kfs,
+            effect=effect_name,
+        ))
         cursor += frames
     silent = dest / "picture.mp4"
     join(files, plan, lengths, preroll, tail, silent, target, look, already_graded=True)

@@ -931,3 +931,192 @@ class HighlightTrimTest(unittest.TestCase):
             self.assertLessEqual(ex["start"] + ex["dur"], 11.8)
             self.assertGreaterEqual(shot.get("quality", 0), 0.55)
 
+
+class TransitionsAndSpeedTest(unittest.TestCase):
+    def test_quick_eased_transition_and_effect_catalog(self):
+        from src.editor.looks import EFFECTS, FUSION, SPEED_PRESETS, XFADES, shot_filter, transition_spec
+
+        # Every transition must stay quick (<= 0.25s = 6 frames @ 24 fps) and have a Fusion mapping.
+        for name in XFADES:
+            spec = transition_spec(name)
+            self.assertLessEqual(spec["seconds"], 0.25, f"{name} is too slow")
+            self.assertIn(name, FUSION)
+
+        # Key new presets exist and produce expected FFmpeg filters.
+        self.assertEqual(transition_spec("dissolve")["seconds"], 0.25)
+        self.assertEqual(transition_spec("fast_dissolve")["resolve"], "Cross Dissolve")
+        self.assertEqual(transition_spec("slide_left")["resolve"], "Edge Wipe")
+        self.assertEqual(transition_spec("glitch")["edge"], "glitch")
+        self.assertIn("zoom_settle", EFFECTS)
+        self.assertIn("impact_shake", EFFECTS)
+        self.assertIn("exposure_pop", EFFECTS)
+        self.assertIn("pow(1-min(1,on/6),3)", EFFECTS["zoom_settle"])
+
+        vf_glitch = shot_filter("zoom_settle", 48, blur_in="x", edge_in="glitch", look="ember")
+        self.assertIn("rgbashift", vf_glitch)
+        self.assertIn("zoompan", vf_glitch)
+        self.assertIn("gblur", vf_glitch)
+
+        # Speed presets include constant scales and eased ramps.
+        for key in ("normal", "fast_125", "fast_140", "slow_80", "ramp_out", "ramp_in", "ramp_inout", "impact_slowmo"):
+            self.assertIn(key, SPEED_PRESETS)
+
+    def test_speed_math_setpts_and_keyframes(self):
+        from src.editor.looks import (shot_filter, speed_keyframes, speed_setpts_filter,
+                                      speed_source_seconds, speed_spec)
+
+        # Constant 1.40x speed consumes exactly 1.40 * slot seconds of source.
+        self.assertAlmostEqual(speed_source_seconds("fast_140", 5.0), 7.0, places=4)
+        pts_const = speed_setpts_filter("fast_140", 5.0)
+        self.assertIn("setpts=(PTS-STARTPTS)/1.40000", pts_const)
+
+        # Ramp-out consumes more source than real time and builds piecewise setpts expression.
+        ramp_src = speed_source_seconds("ramp_out", 3.5)
+        self.assertGreater(ramp_src, 3.5)
+        pts_ramp = speed_setpts_filter("ramp_out", 3.5, lead_seconds=0.125)
+        self.assertIn("if(lt((PTS-STARTPTS)*TB,", pts_ramp)
+        vf = shot_filter("none", 84, speed="ramp_out", slot_seconds=3.5, lead_seconds=0.125)
+        self.assertTrue(vf.startswith("setpts="))
+        self.assertLess(vf.index("setpts="), vf.index("fps=24"))
+
+        # Keyframes for Resolve timeremap are strictly increasing in both timeline and source frames.
+        kfs = speed_keyframes("ramp_out", 84, source_in=100, clip_fps=24, timeline_fps=24)
+        self.assertGreater(len(kfs), 2)
+        self.assertEqual(kfs[0], (0, 100.0))
+        self.assertEqual(kfs[-1][0], 84)
+        for (t0, s0), (t1, s1) in zip(kfs, kfs[1:]):
+            self.assertGreater(t1, t0)
+            self.assertGreater(s1, s0)
+
+        # Normal speed returns empty filter and empty keyframes.
+        self.assertEqual(speed_setpts_filter(speed_spec("normal"), 2.0), "")
+        self.assertEqual(speed_keyframes("normal", 48, 0, 24), ())
+
+    def test_dress_uses_dissolves_varied_presets_and_headroom_safe_speed(self):
+        from src.editor.looks import speed_is_active, speed_source_seconds
+
+        # Build a realistic 6-shot sequence with differing backgrounds & ample headroom vs tight clip.
+        tracks = [fake_track(i, 12.0 if i != 4 else 2.0) for i in range(1, 7)]
+        beats = [(i * 0.5, 0.8, 0.9 if i % 4 == 0 else 0.5) for i in range(30)]
+        kicks = [(i * 2.0, 0.95) for i in range(8)]
+        plan = []
+        colors = [(40, 60, 120), (160, 70, 50), (50, 140, 80), (180, 150, 40), (70, 40, 140), (140, 100, 110)]
+        t = 0.0
+        for idx, (r, g, b) in enumerate(colors, 1):
+            dur = 2.5 if idx in (1, 6) else 1.8
+            look = {"r": r, "g": g, "b": b, "y": (r + g + b) / 3, "cx": 0.45 + (idx % 2) * 0.1,
+                    "cy": 0.5, "contrast": 36, "bg_r": r, "bg_g": g, "bg_b": b, "blob": 0.30}
+            mv = {"dx": 3 if idx % 2 else -2, "dy": 0, "mag": 18}
+            plan.append({
+                "excerpt": {"clip": idx, "start": 0.5, "dur": dur, "head": look, "tail": dict(look),
+                            "enter": dict(mv), "exit": dict(mv), "energy": 18, "phase": "impact" if idx == 3 else "follow"},
+                "start": t, "end": t + dur, "transition": "cut", "effect": "none",
+                "phase": "impact" if idx == 3 else "follow",
+            })
+            t += dur
+        dressed = dress(plan, beats, 0.0, t, kicks=kicks, style="flow", tracks=tracks)
+        transitions = [sh["transition"] for sh in dressed[1:]]
+        # Transitions are actively utilized (not starved to hard cuts).
+        self.assertGreaterEqual(sum(1 for tr in transitions if tr not in ("cut", "match")), 3)
+        # Speed scaling is actively assigned on opening/closing/mid shots with headroom.
+        scaled = [sh for sh in dressed if speed_is_active(sh.get("speed"))]
+        self.assertGreaterEqual(len(scaled), 2)
+        self.assertEqual(dressed[0]["speed"]["preset"], "ramp_out")
+        self.assertEqual(dressed[-1]["speed"]["preset"], "fast_140")
+        # Clip 4 only has 1.5s remaining headroom for a 1.8s slot, so it must NEVER be sped up!
+        self.assertFalse(speed_is_active(dressed[3]["speed"]))
+        # Every speed-scaled shot stays strictly within clip headroom.
+        for sh in scaled:
+            tr = tracks[sh["excerpt"]["clip"] - 1]
+            needed = speed_source_seconds(sh["speed"], sh["end"] - sh["start"])
+            self.assertLessEqual(sh["excerpt"]["start"] + needed, tr["seconds"])
+
+    def test_xml_exports_timeremap_zoom_settle_and_slide_wipe(self):
+        from src.editor.looks import speed_keyframes
+
+        with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
+            folder = Path(tmp)
+            clip = Clip(folder / "a.mp4", 1920, 1080, 960, 24)
+            kfs = speed_keyframes("ramp_out", 72, 100, 24, 24)
+            shots = [
+                Shot(clip, 0, 72, 100, 202, False, "cut", 0,
+                     speed=1.42, speed_preset="ramp_out", speed_keyframes=kfs, effect="none"),
+                Shot(clip, 72, 120, 220, 287, True, "slide_right", 4,
+                     speed=1.40, speed_preset="fast_140", speed_keyframes=(), effect="zoom_settle"),
+            ]
+            xml_path = folder / "speed_and_transitions.xml"
+            export(xml_path, shots, folder / "song.wav", "speed_test")
+            root = ET.parse(xml_path).getroot()
+
+            # Transition uses Edge Wipe with reverse=TRUE for slide_right.
+            trans = root.findall("sequence/media/video/track/transitionitem")
+            self.assertEqual(len(trans), 1)
+            self.assertEqual(trans[0].findtext("effect/name"), "Edge Wipe")
+            self.assertEqual(trans[0].findtext("effect/reverse"), "TRUE")
+
+            # Clip 0 has variable Time Remap (variablespeed=1 + graphdict keyframes).
+            clips = root.findall("sequence/media/video/track/clipitem")
+            t0 = next(e for e in clips[0].findall("filter/effect") if e.findtext("effectid") == "timeremap")
+            p0 = {p.findtext("parameterid"): p for p in t0.findall("parameter")}
+            self.assertEqual(p0["variablespeed"].findtext("value"), "1")
+            self.assertGreater(len(p0["graphdict"].findall("keyframe")), 2)
+            self.assertIn("ramp_out", clips[0].findtext("comment"))
+
+            # Clip 1 has constant Time Remap (variablespeed=0, speed=140.0) + zoom_settle 122->100 Scale!
+            t1 = next(e for e in clips[1].findall("filter/effect") if e.findtext("effectid") == "timeremap")
+            p1 = {p.findtext("parameterid"): p for p in t1.findall("parameter")}
+            self.assertEqual(p1["variablespeed"].findtext("value"), "0")
+            self.assertEqual(p1["speed"].findtext("value"), "140.0")
+            m1 = next(e for e in clips[1].findall("filter/effect") if e.findtext("effectid") == "basic")
+            scale_vals = [kf.findtext("value") for kf in m1.findall("parameter/keyframe")]
+            self.assertEqual(scale_vals, ["122", "100"])
+
+    def test_eased_resolve_presets_library(self):
+        from src.resolve.presets import write
+
+        with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
+            written = write(Path(tmp))
+            by_name = {p.name: p.read_text(encoding="utf-8") for p in written}
+            self.assertGreaterEqual(len(by_name), 34)
+            for expected in (
+                "AEP Smooth Dissolve.setting", "AEP Fast Dissolve.setting", "AEP Blur Dissolve.setting",
+                "AEP Whip Zoom In.setting", "AEP Whip Zoom Out.setting",
+                "AEP Slide Left.setting", "AEP Spin CW.setting", "AEP Spin CCW.setting",
+                "AEP Glitch.setting", "AEP RGB Split.setting", "AEP Exposure Flash.setting",
+                "AEP Dip Black.setting", "AEP Dip White.setting",
+                "AEP Zoom Settle.setting", "AEP Impact Shake.setting", "AEP Exposure Pop.setting",
+            ):
+                self.assertIn(expected, by_name, f"Missing preset {expected}")
+            # Transition curves use real Fusion Easing (AnimCurves EaseIn / EaseOut).
+            self.assertIn('FuID { "Easing" }', by_name["AEP Whip Left.setting"])
+            self.assertIn('EaseIn = Input { Value = FuID { "Expo" }', by_name["AEP Whip Zoom In.setting"])
+            self.assertIn('EaseOut = Input { Value = FuID { "Sine" }', by_name["AEP Smooth Dissolve.setting"])
+            self.assertIn("ChannelBoolean", by_name["AEP Glitch.setting"])
+            self.assertIn("OutAngle", by_name["AEP Spin CW.setting"])
+
+    def test_render_shot_applies_speed_and_guards_headroom(self):
+        from src.editor import render as render_mod
+
+        calls = []
+
+        def fake_run(args, timeout=600):
+            calls.append(list(args))
+
+        with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
+            folder = Path(tmp)
+            long_clip = Clip(folder / "long.mp4", 1920, 1080, 480, 24)
+            short_clip = Clip(folder / "short.mp4", 1920, 1080, 60, 24)
+            item_ok = {"excerpt": {"clip": 1, "start": 1.0, "dur": 2.0}, "start": 0.0, "end": 2.0,
+                       "effect": "zoom_settle", "speed": "fast_140"}
+            item_tight = {"excerpt": {"clip": 2, "start": 0.2, "dur": 2.0}, "start": 0.0, "end": 2.0,
+                          "effect": "none", "speed": "fast_165"}
+            with patch.object(render_mod, "run", side_effect=fake_run):
+                _, _, _, spd_ok, body_ok = render_mod.render_shot([long_clip, short_clip], item_ok, folder / "a.mp4")
+                _, _, _, spd_tight, _ = render_mod.render_shot([long_clip, short_clip], item_tight, folder / "b.mp4")
+            self.assertEqual(spd_ok["preset"], "fast_140")
+            self.assertAlmostEqual(body_ok, 2.8, places=2)
+            self.assertIn("setpts=", calls[0][calls[0].index("-vf") + 1])
+            # Tight clip (2.5s total) cannot play 2.0s @ 1.65x (=3.3s) -> safely falls back to normal 1.0x!
+            self.assertEqual(spd_tight["preset"], "normal")
+            self.assertNotIn("setpts=", calls[1][calls[1].index("-vf") + 1])
+

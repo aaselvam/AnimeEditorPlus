@@ -1,0 +1,19 @@
+{
+	Tools = ordered() {
+		AEP_ZoomSettle = GroupOperator {
+			Inputs = ordered() {
+				MainInput1 = InstanceInput { SourceOp = "Settle", Source = "Input", },
+			},
+			Outputs = { MainOutput1 = InstanceOutput { SourceOp = "Settle", Source = "Output", } },
+			ViewInfo = GroupInfo { Pos = { 0, 0 } },
+			Tools = ordered() {
+				SettleCurve = LUTLookup { Inputs = { Source = Input { Value = FuID { "Duration" }, }, Curve = Input { Value = FuID { "Easing" }, }, EaseIn = Input { Value = FuID { "Cubic" }, }, EaseOut = Input { Value = FuID { "Cubic" }, }, Scale = Input { Value = -0.22, }, Offset = Input { Value = 1.22, }, }, },
+				Settle = Transform { Inputs = {
+					Size = Input { Value = 1, Expression = "1 + 0.22 * math.max(0, 1 - time / 6)^3", },
+					Edges = Input { Value = 3, },
+				}, ViewInfo = OperatorInfo { Pos = { 0, 0 } }, },
+			},
+		}
+	},
+	ActiveTool = "AEP_ZoomSettle"
+}

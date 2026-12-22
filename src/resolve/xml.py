@@ -59,6 +59,15 @@ def reference(node, known, path, frames, fps):
 
 
 def punch_in(node, shot):
+    effect_name = getattr(shot, "effect", "punch_in") or "punch_in"
+    if effect_name == "zoom_settle":
+        start_val, end_val = 122, 100
+    elif effect_name == "zoom_punch":
+        start_val, end_val = 100, 114
+    elif effect_name == "punch_out":
+        start_val, end_val = 112, 100
+    else:
+        start_val, end_val = 112, 100
     effect = tag(tag(node, "filter"), "effect")
     tag(effect, "name", "Basic Motion")
     tag(effect, "effectid", "basic")
@@ -70,13 +79,61 @@ def punch_in(node, shot):
     tag(param, "name", "Scale")
     tag(param, "valuemin", 0)
     tag(param, "valuemax", 1000)
-    tag(param, "value", 112)
+    tag(param, "value", start_val)
     # FCP keyframe times are in the source clip's coordinate system.
-    for when, value in ((shot.source_in, 112),
-                        (min(shot.source_out - 1, shot.source_in + round(shot.clip.fps / 4)), 100)):
+    for when, value in ((shot.source_in, start_val),
+                        (min(shot.source_out - 1, shot.source_in + round(shot.clip.fps / 4)), end_val)):
         key = tag(param, "keyframe")
         tag(key, "when", when)
         tag(key, "value", value)
+
+
+def time_remap(node, shot):
+    """Emit FCP7 XML Time Remap filter for constant speed scaling or variable speed ramps."""
+    speed = float(getattr(shot, "speed", 1.0) or 1.0)
+    keyframes = tuple(getattr(shot, "speed_keyframes", ()) or ())
+    is_ramp = len(keyframes) > 2
+    if not is_ramp and abs(speed - 1.0) < 0.02:
+        return
+    effect = tag(tag(node, "filter"), "effect")
+    tag(effect, "name", "Time Remap")
+    tag(effect, "effectid", "timeremap")
+    tag(effect, "effectcategory", "motion")
+    tag(effect, "effecttype", "motion")
+    tag(effect, "mediatype", "video")
+
+    var = tag(effect, "parameter")
+    tag(var, "parameterid", "variablespeed")
+    tag(var, "name", "variablespeed")
+    tag(var, "valuemin", 0)
+    tag(var, "valuemax", 1)
+    tag(var, "value", 1 if is_ramp else 0)
+
+    spd = tag(effect, "parameter")
+    tag(spd, "parameterid", "speed")
+    tag(spd, "name", "speed")
+    tag(spd, "valuemin", -100000)
+    tag(spd, "valuemax", 100000)
+    tag(spd, "value", round(speed * 100.0, 2))
+
+    rev = tag(effect, "parameter")
+    tag(rev, "parameterid", "reverse")
+    tag(rev, "name", "reverse")
+    tag(rev, "value", "FALSE")
+
+    blend = tag(effect, "parameter")
+    tag(blend, "parameterid", "frameblending")
+    tag(blend, "name", "frameblending")
+    tag(blend, "value", "FALSE")
+
+    if is_ramp:
+        graph = tag(effect, "parameter")
+        tag(graph, "parameterid", "graphdict")
+        tag(graph, "name", "graphdict")
+        for tl_offset, src_frame in keyframes:
+            key = tag(graph, "keyframe")
+            tag(key, "when", shot.source_in + int(tl_offset))
+            tag(key, "value", round(float(src_frame), 3))
 
 
 CATEGORY = {"Cross Dissolve": "Dissolve", "Additive Dissolve": "Dissolve",
@@ -105,9 +162,11 @@ def transition(track, left, right):
     tag(effect, "effecttype", "transition")
     tag(effect, "mediatype", "video")
     if name == "Edge Wipe":
-        tag(effect, "wipecode", {"swoosh_left": 0, "swoosh_right": 0,
-                                 "swoosh_up": 1, "swoosh_down": 1}[right.transition])
-        tag(effect, "reverse", "TRUE" if right.transition in ("swoosh_right", "swoosh_down") else "FALSE")
+        tr = right.transition
+        vertical = tr.endswith(("_up", "_down"))
+        reverse = tr.endswith(("_right", "_down"))
+        tag(effect, "wipecode", 1 if vertical else 0)
+        tag(effect, "reverse", "TRUE" if reverse else "FALSE")
 
 
 def export(path, shots, music, name):
@@ -133,12 +192,20 @@ def export(path, shots, music, name):
         c = shot.clip
         node = item(track, f"v{i}", c.path, c.frames, c.fps, shot.start, shot.end,
                     shot.source_in, shot.source_out)
-        tag(node, "comment", fusion_name(shot.transition if i else "cut"))
+        note_parts = [fusion_name(shot.transition if i else "cut")]
+        speed_preset = getattr(shot, "speed_preset", "normal") or "normal"
+        if speed_preset != "normal" or abs(float(getattr(shot, "speed", 1.0) or 1.0) - 1.0) >= 0.02:
+            note_parts.append(f"speed: {speed_preset} ({float(shot.speed):.2f}x)")
+        effect_name = getattr(shot, "effect", "none") or "none"
+        if effect_name != "none":
+            note_parts.append(f"effect: {effect_name}")
+        tag(node, "comment", " | ".join(note_parts))
         source = reference(node, known, c.path, c.frames, c.fps)
         if source is not None:
             video_format(tag(source, "video"), c.width, c.height, c.fps)
         if shot.punch:
             punch_in(node, shot)
+        time_remap(node, shot)
 
     audio = tag(media, "audio")
     tag(audio, "numOutputChannels", 2)

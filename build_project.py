@@ -151,13 +151,14 @@ def main():
         "arc": report.get("arc", []),
         "sequence": [{"at": item["start"], "in": item["excerpt"]["start"],
                       "clip": clips[item["excerpt"]["clip"] - 1].path.name[:60],
-                      "transition": item["transition"], "effect": item["effect"]} for item in plan],
+                      "transition": item["transition"], "effect": item["effect"],
+                      "speed": (item.get("speed") or {}).get("preset", "normal")} for item in plan],
         "output": str(final), "xml": str(timeline),
     }
     (work / "edit-notes.json").write_text(json.dumps(notes, indent=2), encoding="utf-8")
     print(json.dumps({k: v for k, v in notes.items() if k != "sequence"}, indent=2))
     for item in notes["sequence"]:
-        print(f"{item['at']:6.2f}s  in {item['in']:5.2f}  {item['transition']:<13} {item['effect']:<9} {item['clip']}")
+        print(f"{item['at']:6.2f}s  in {item['in']:5.2f}  {item['transition']:<14} {item['effect']:<12} {item['speed']:<13} {item['clip']}")
 
 
 if __name__ == "__main__":
