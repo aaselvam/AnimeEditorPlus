@@ -116,3 +116,68 @@ Use music and footage you have permission to edit and publish. Do not put API ke
 Run `python -B -S -m unittest discover -s tests -v`. With Node 18+ available, also run `node tests/interface.test.js`. Node is not needed to run the app.
 
 These checks cover timing, shot selection, XML structure, media metadata, and the ready-clip loader. They do not launch a browser or Resolve, or test FFmpeg. The final import check is done in Resolve with playable footage.
+
+## Making a PR
+
+Open pull requests against `main` from a feature branch on your machine. Do not commit API keys or `.env` (see the permission note above). For a new editing mode or pipeline experiment, branch off `main` instead of adding alternate modes on `main` (see **Branching rule** at the top).
+
+### 1. Update `main` and create a branch
+
+From the project root:
+
+```powershell
+git fetch origin
+git checkout main
+git pull origin main
+git checkout -b your-branch-name
+```
+
+Use a short, descriptive branch name (for example `docs/pr-workflow` or `fix/xml-timecode`).
+
+### 2. Commit and push your changes
+
+Edit files, then stage and commit:
+
+```powershell
+git status
+git add path\to\changed\file
+git commit -m "Short summary of what changed and why"
+```
+
+Push the branch to GitHub and set upstream tracking:
+
+```powershell
+git push -u origin your-branch-name
+```
+
+Repeat `git add`, `git commit`, and `git push` as you add more commits to the same branch. The open PR updates automatically.
+
+### 3. Open the pull request
+
+After the first `git push`, open the link Git prints in the terminal, or on GitHub choose **Compare & pull request** for your branch. Set the base branch to `main`, add a title, and paste the description from step 4.
+
+Optional: with [GitHub CLI](https://cli.github.com/) (`gh`) installed and signed in:
+
+```powershell
+gh pr create --base main --title "Brief title" --body-file PR_BODY.md
+```
+
+Write the markdown body to `PR_BODY.md` first (see step 4). Omit `--head` when you run this from the branch you pushed.
+
+### 4. PR description and test plan
+
+Use a short summary and a concrete test checklist. Example body:
+
+```markdown
+## Summary
+- What problem this fixes or what it adds
+- Any behavior or pipeline change worth calling out
+
+## Test plan
+- [ ] `python -B -S -m unittest discover -s tests -v`
+- [ ] `node tests/interface.test.js` (if UI or static assets changed)
+- [ ] Manual smoke test: start the app, one build path you touched
+- [ ] Resolve import check (only if XML or timeline output changed)
+```
+
+Fill in only the checks that apply. Note anything you could not run locally (missing FFmpeg, keys, footage).
