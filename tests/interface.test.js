@@ -9,11 +9,17 @@ const read = name => fs.readFileSync(path.join(__dirname, "../src/app", name), "
 
 test("duration, highlight, editable start, footage gate and stereo selection", () => {
   const elements = new Map();
+  const drawnFills = [];
   for (const [, id] of read("index.html").matchAll(/\bid="([^"]+)"/g)) {
     elements.set(id, {
       setAttribute() {}, classList: {toggle() {}},
       querySelector: () => ({setAttribute() {}}),
-      getContext: () => ({scale() {}, fillRect() {}})
+      getContext: () => ({
+        scale() {},
+        set fillStyle(v) { this._fill = v; },
+        get fillStyle() { return this._fill; },
+        fillRect(x, y, w, h) { drawnFills.push({fill: this._fill, x, y, w, h}); }
+      })
     });
   }
   const get = id => elements.get(id);
@@ -31,7 +37,7 @@ test("duration, highlight, editable start, footage gate and stereo selection", (
   assert.equal(get("generate").disabled, true);
   assert.equal(get("seconds").textContent, "30 s");
   evaluate(`
-    track = {length: 50, beats: [], starts: {15: 20, 30: 10, 45: 5}};
+    track = {length: 50, beats: [[22, 0.4, 0.9]], drops: [[24, 1.0], [42, 0.8]], starts: {15: 20, 30: 10, 45: 5}};
     clips.set("a", {seconds: 20, selected: true});
     update();
   `);
@@ -40,6 +46,10 @@ test("duration, highlight, editable start, footage gate and stereo selection", (
   get("presets").children[0].onclick();
   assert.equal(get("start").value, 20);
   assert.equal(get("generate").disabled, false);
+  // Waveform renders both strong beat ticks (#90efd3) and detected beat drop markers (#ffb86c).
+  assert.ok(drawnFills.some(item => item.fill === "#90efd3"), "Expected strong beat marker fill");
+  assert.ok(drawnFills.some(item => item.fill === "#ffb86c"), "Expected in-window drop marker fill");
+  assert.ok(drawnFills.some(item => item.fill === "#ffb86c66"), "Expected out-of-window drop marker fill");
   get("start").onchange({target: {value: 49}});
   assert.equal(get("start").value, 35);
   get("suggest").onclick();

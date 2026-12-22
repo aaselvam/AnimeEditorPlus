@@ -255,7 +255,9 @@ def beat_bonus(when, marks, phase, mark_times=None):
     if dist > 0.12:
         return 0.0
     accent = float(mark.get("accent") or 0)
-    if mark.get("kick"):
+    if float(mark.get("drop") or 0) >= 0.45:
+        weight = 8.5
+    elif mark.get("kick"):
         weight = 6.0
     elif mark.get("bar") or accent >= 0.75:
         weight = 3.5
@@ -284,13 +286,14 @@ def _duration_cost(play, quality, phase, short_streak, phrase_mode=None):
     return cost
 
 
-def _phrase_pacing_cost(state_t, play, quality, phrase, has_heroes, snapped_boundary):
+def _phrase_pacing_cost(state_t, play, quality, phrase, has_heroes, snapped_boundary, drop_times=()):
     """Guide per-second duration balance from musical phrase mode with flow-first escape hatches."""
     if not phrase or phrase.get("mode") in (None, "action"):
         return 0.0
     mode = phrase["mode"]
     phrase_end = float(phrase["end"])
     phrase_remain = max(0.0, phrase_end - state_t)
+    end_t = state_t + play
     cost = 0.0
     if mode == "flurry":
         if 0.72 <= play <= 1.95:
@@ -321,19 +324,28 @@ def _phrase_pacing_cost(state_t, play, quality, phrase, has_heroes, snapped_boun
             cost -= 3.5 * play
         elif play < 1.2:
             cost += 6.5
-    # Strongly reward landing cuts dead-on a musical phrase / drop boundary.
-    if snapped_boundary or abs((state_t + play) - phrase_end) <= 0.10:
+    # Strongly reward landing cuts dead-on a musical phrase / drop boundary, and penalize
+    # sleeping straight through a major beat drop without cutting on it.
+    hit_drop = any(abs(end_t - dt) <= 0.10 for dt in drop_times)
+    hit_end = abs(end_t - phrase_end) <= 0.10
+    if hit_drop:
+        cost -= 18.0
+    elif snapped_boundary or hit_end:
         cost -= 8.0
+    if any(state_t < dt - 0.35 and end_t > dt + 0.14 for dt in drop_times):
+        cost += 22.0
     return cost
 
 
 def _build_snap_targets(marks, phrases, duration):
-    """Collect high-priority musical cut targets (phrase boundaries, strong kicks, downbeats)."""
+    """Collect high-priority musical cut targets (drops, phrase boundaries, strong kicks, downbeats)."""
     targets = []
+    drop_starts = {round(float(ph["start"]), 3) for ph in (phrases or []) if ph.get("is_drop")}
     for ph in phrases or []:
         end_t = float(ph["end"])
         if 0.5 < end_t <= duration + 0.02:
-            targets.append((end_t, 11.0, True))
+            is_next_drop = any(abs(end_t - ds) <= 0.08 for ds in drop_starts)
+            targets.append((end_t, 14.5 if is_next_drop else 11.0, True))
     for mark in marks or []:
         t = float(mark["t"])
         if t <= 0.4 or t > duration + 0.02:
@@ -341,7 +353,10 @@ def _build_snap_targets(marks, phrases, duration):
         if any(abs(t - b[0]) <= 0.06 for b in targets):
             continue
         accent = float(mark.get("accent") or 0)
-        if mark.get("kick") and accent >= 0.72:
+        drop_s = float(mark.get("drop") or 0)
+        if drop_s >= 0.45:
+            targets.append((t, 13.0 + drop_s * 1.5, True))
+        elif mark.get("kick") and accent >= 0.72:
             targets.append((t, 6.5 + accent * 2.0, False))
         elif mark.get("bar") and accent >= 0.55:
             targets.append((t, 5.0 + accent, False))
@@ -480,14 +495,15 @@ def _fit(plan, duration):
     return kept
 
 
-def search(tracks, beats, duration, start, kicks=None, downbeats=None, note="", width=8):
+def search(tracks, beats, duration, start, kicks=None, downbeats=None, note="", width=8, drops=None):
     """Beam search. A step keeps its action length, including across more than one beat."""
     from .director import direction_bias, phrase_marks
 
-    marks = sorted(phrase_marks(beats, start, duration, kicks, downbeats), key=lambda item: item["t"])
+    marks = sorted(phrase_marks(beats, start, duration, kicks, downbeats, drops), key=lambda item: item["t"])
     mark_times = [item["t"] for item in marks]
-    phrases = segment_phrases(beats, start, duration, kicks, downbeats)
+    phrases = segment_phrases(beats, start, duration, kicks, downbeats, drops)
     allow_elastic = len(phrases) >= 2
+    drop_boundaries = tuple(float(ph["start"]) for ph in phrases if ph.get("is_drop"))
     snap_targets = _build_snap_targets(marks, phrases, duration) if allow_elastic else []
     snap_target_times = [item[0] for item in snap_targets]
     use_clip = bool(USE_CLIP)
@@ -593,7 +609,7 @@ def search(tracks, beats, duration, start, kicks=None, downbeats=None, note="", 
             state_cost = state["cost"]
             state_rank = state["rank"]
             short_streak = state["short_streak"]
-            cur_phrase = phrase_at(phrases, state_t) if allow_elastic else None
+            cur_phrase = phrase_at(phrases, min(duration - 0.05, state_t + 0.15)) if allow_elastic else None
             phrase_mode = cur_phrase["mode"] if cur_phrase else None
             save_heroes = bool(
                 allow_elastic and has_upcoming_ride and phrase_mode in {"flurry", "build"}
@@ -649,7 +665,10 @@ def search(tracks, beats, duration, start, kicks=None, downbeats=None, note="", 
                 # negative score; reward sustained interior highlight quality and musical phrase pacing.
                 cut_cost = (flow + 18.0) if last_feat is not None else 0.0
                 dur_cost = _duration_cost(play, quality, phase, short_streak, phrase_mode=phrase_mode)
-                phrase_cost = _phrase_pacing_cost(state_t, play, quality, cur_phrase, has_heroes, snapped_boundary)
+                phrase_cost = _phrase_pacing_cost(
+                    state_t, play, quality, cur_phrase, has_heroes, snapped_boundary,
+                    drop_times=drop_boundaries,
+                )
                 # Preserve rare hero clips during early flurries when short connector clips remain unused.
                 hero_save_cost = 6.0 if (save_heroes and clip_id in hero_clips and play < 2.8) else 0.0
                 speed_reg = abs(planned_speed - 1.0) * 5.0
@@ -788,5 +807,5 @@ def search(tracks, beats, duration, start, kicks=None, downbeats=None, note="", 
     return sequences
 
 
-def beam_plan(tracks, beats, duration, start, kicks=None, downbeats=None, note=""):
-    return search(tracks, beats, duration, start, kicks, downbeats, note)[0]["plan"]
+def beam_plan(tracks, beats, duration, start, kicks=None, downbeats=None, note="", drops=None):
+    return search(tracks, beats, duration, start, kicks, downbeats, note, drops=drops)[0]["plan"]

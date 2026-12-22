@@ -84,7 +84,7 @@ def main():
     plan, report = direct(
         tool, clips, heard["beats"], SECONDS, start_at, work,
         heard.get("kicks"), heard.get("downbeats"), heard.get("bpm"),
-        style="flow", note="", use_model=False,
+        style="flow", note="", use_model=False, drops=heard.get("drops"),
     )
     look = STYLE_LOOK["flow"]
     _timeline, video, _shots = render(

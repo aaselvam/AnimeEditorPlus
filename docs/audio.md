@@ -10,11 +10,12 @@ The companion never imports an audio package. The UI decodes the song in the bro
 
 `features` runs two one-pole filters and writes energy, flux, and bass level on that 10 ms grid. `analyze` then:
 
-1. Picks flux peaks above a local floor
-2. Tracks a beat period between 32 and 90 hops
-3. Snaps beats onto nearby kicks
-4. Marks downbeats every four beats
-5. Returns beats as `(seconds, energy, accent)`, plus kicks, downbeats, and BPM
+1. Picks multi-band flux peaks above a local floor, and smooths `bass_level` across 40 ms (`smooth_box`) before kick onset detection so sustained 25–50 Hz sub-bass notes in bass-boosted tracks don't alias into false ripple kicks
+2. Detects macro crescendo/drop impact fronts directly from multi-scale RMS energy contrast (`detect_drops`)
+3. Refines the beat period to sub-hop precision (via 8-beat / 4-beat harmonics) and runs a global Ellis-style dynamic-programming beat tracker so quiet breakdowns and pre-drop silences never cause half-beat phase drift
+4. Snaps beats onto nearby kicks (`±30 ms`), measures flux in a `±30 ms` window, lifts genuine transients in brickwalled choruses, and boosts accent on detected drops
+5. Aligns downbeats every four beats using both accents and detected drops
+6. Returns beats as `(seconds, energy, accent)`, plus `kicks`, `downbeats`, `drops`, and `bpm`
 
 A song shorter than 15 seconds, or a song without enough distinct beats, is rejected.
 
@@ -22,14 +23,18 @@ A song shorter than 15 seconds, or a song without enough distinct beats, is reje
 
 ## Musical phrase segmentation
 
-`segment_phrases(beats, start, duration, kicks, downbeats)` divides the selected 8–60s section into contrasting ~3.5–7.5s musical phrases, snapping boundaries onto bar downbeats and sharp energy drops (`>= 1.32x`):
+`segment_phrases(beats, start, duration, kicks, downbeats, drops)` anchors phrase boundaries directly onto detected macro drops first (falling back to beat-level energy jumps if `drops` is omitted), then subdivides each inter-drop span along bar downbeats into contrasting ~3.5–6.8s musical phrases:
 
 - `build`: rising or lower-energy lead-in into a drop (target `2.0–4.4s`)
-- `flurry`: post-drop or dense-kick attack favoring quick transitional cuts (`0.75–1.95s`)
+- `flurry`: post-drop (`is_drop=True`) or dense-kick attack favoring quick transitional cuts (`0.75–1.95s`)
 - `ride`: sustained high-energy chorus favoring continuous hero sakuga ride-outs (`3.6–7.0s`)
 - `breather`: local energy dip favoring steady holds (`2.0–3.8s`)
 
 An anti-monotony contrast pass guarantees both `flurry` and `ride` phrases (and breaks 3-in-a-row identical runs) even on flat wall-of-sound tracks. `phrase_at(phrases, when)` looks up the active phrase for any timeline timestamp.
+
+## Waveform markers
+
+The UI draws two distinct markers on the waveform canvas directly from `/analyze`: mint ticks (`#90efd3`) for strong beats (`accent > 0.7`) inside the selected window, and amber markers (`#ffb86c`) for detected macro beat drops (`track.drops`) inside and outside the selection.
 
 ## Cost
 

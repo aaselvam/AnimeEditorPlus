@@ -148,16 +148,18 @@ def excerpt_join(prev, item, tracks):
     return base + (visual_cost(left, right, out_t, in_t) if left and right else 0)
 
 
-def phrase_marks(beats, start, duration, kicks=None, downbeats=None):
+def phrase_marks(beats, start, duration, kicks=None, downbeats=None, drops=None):
     local = [(t - start, energy, accent) for t, energy, accent in beats if start <= t < start + duration]
     kick_times = [t - start for t, *_ in (kicks or []) if start <= t < start + duration]
     down_times = [t - start for t in (downbeats or []) if start <= t < start + duration]
+    drop_hits = [(t - start, float(s)) for t, s in (drops or []) if start - 0.06 <= t <= start + duration + 0.06]
     marks = []
     for i, (t, energy, accent) in enumerate(local):
         kick = any(abs(t - hit) <= 0.04 for hit in kick_times)
         bar = any(abs(t - hit) <= 0.04 for hit in down_times) if down_times else i % 4 == 0
         loop = i % 8 == 0 or (bar and i % 8 < 4)
-        marks.append({"t": t, "energy": energy, "accent": accent, "bar": bar, "loop": loop, "kick": kick})
+        drop = max((s for hit, s in drop_hits if abs(t - hit) <= 0.06), default=0.0)
+        marks.append({"t": t, "energy": energy, "accent": accent, "bar": bar, "loop": loop, "kick": kick, "drop": drop})
     return marks
 
 
@@ -704,15 +706,15 @@ def _fallback_transition(choice, style, duration, counts, prev_tr):
     return None
 
 
-def dress(plan, beats, start, duration, flow=None, kicks=None, downbeats=None, style="flow", tracks=None):
+def dress(plan, beats, start, duration, flow=None, kicks=None, downbeats=None, style="flow", tracks=None, drops=None):
     """Keep true visual matches hard-cut; actively dress joins with quick eased presets and speed scaling."""
     if style not in STYLE_LOOK:
         style = "flow"
     look = STYLE_LOOK[style]
     for shot in plan:
         shot["look"] = look
-    marks = phrase_marks(beats, start, duration, kicks, downbeats)
-    phrases = segment_phrases(beats, start, duration, kicks, downbeats)
+    marks = phrase_marks(beats, start, duration, kicks, downbeats, drops)
+    phrases = segment_phrases(beats, start, duration, kicks, downbeats, drops)
     multi_phrase = len(phrases) >= 2
     if plan and multi_phrase:
         ph0 = phrase_at(phrases, plan[0].get("start", 0))
@@ -728,8 +730,8 @@ def dress(plan, beats, start, duration, flow=None, kicks=None, downbeats=None, s
     for i in range(1, len(plan)):
         shot = plan[i]
         left, right = plan[i - 1]["excerpt"], shot["excerpt"]
-        cur_ph = phrase_at(phrases, shot["start"]) if multi_phrase else None
-        prev_ph = phrase_at(phrases, plan[i - 1]["start"]) if multi_phrase else None
+        cur_ph = phrase_at(phrases, min(duration - 0.05, shot["start"] + 0.15)) if multi_phrase else None
+        prev_ph = phrase_at(phrases, min(duration - 0.05, plan[i - 1]["start"] + 0.15)) if multi_phrase else None
         if cur_ph:
             shot["phrase_mode"] = cur_ph["mode"]
         on_boundary = bool(
@@ -746,7 +748,7 @@ def dress(plan, beats, start, duration, flow=None, kicks=None, downbeats=None, s
         mark = min(marks, key=lambda item: abs(item["t"] - shot["start"]))
         near = abs(mark["t"] - shot["start"]) <= 0.08
         if not near:
-            mark = dict(mark, accent=0, loop=False, kick=False, bar=False)
+            mark = dict(mark, accent=0, loop=False, kick=False, bar=False, drop=0.0)
         quiet = bool(mark.get("loop")) and mark.get("energy", 1) < 0.6 * peak
         action = False
         if tracks:
@@ -763,7 +765,7 @@ def dress(plan, beats, start, duration, flow=None, kicks=None, downbeats=None, s
         # Phrase-aware transition cadence for multi-phrase edits (never overrides explicit director bridges
         # or true visual matches / scale-jump dissolves).
         if not asked and multi_phrase and style == "flow" and local not in {"match"}:
-            if on_boundary and prev_ph["mode"] == "build" and cur_ph["mode"] == "flurry":
+            if (on_boundary and (cur_ph.get("is_drop") or (prev_ph["mode"] == "build" and cur_ph["mode"] == "flurry"))) or float(mark.get("drop") or 0) >= 0.55:
                 local = ("impact", "whip_zoom_in", "glitch", "exposure_flash")[i % 4]
             elif on_boundary and cur_ph["mode"] == "ride" and not (scale_jump(left, right) or motion_stops(left, right)):
                 local = ("dissolve", "whip_zoom_out", "cut")[i % 3]
@@ -867,14 +869,14 @@ def parse_plan(text):
 
 
 def settle(plan, tracks, beats, start, duration, kicks=None, downbeats=None, style="flow", note="",
-          flow=None):
+          flow=None, drops=None):
     """Keep beam out-points, clamp start/end, and dress joins."""
     plan = merge_runs(plan, tracks)
     if plan:
         plan[0]["start"] = 0.0
         plan[-1]["end"] = float(duration)
     plan = dress(plan, beats, duration=duration, start=start, flow=flow,
-                 kicks=kicks, downbeats=downbeats, style=style, tracks=tracks)
+                 kicks=kicks, downbeats=downbeats, style=style, tracks=tracks, drops=drops)
     return merge_runs(plan, tracks)
 
 
@@ -939,7 +941,7 @@ def _sequence_sheets(ffmpeg, clips, sequences, work):
 
 
 def direct(ffmpeg, clips, beats, duration=60, start=0, work=None, kicks=None, downbeats=None, bpm=None,
-           style="flow", note="", use_model=True, save_joins=False):
+           style="flow", note="", use_model=True, save_joins=False, drops=None):
     from . import flow as flow_mod
     from .flow import search as beam_search
 
@@ -969,7 +971,7 @@ def direct(ffmpeg, clips, beats, duration=60, start=0, work=None, kicks=None, do
     if style not in STYLE_LOOK:
         style = "flow"
     source, error = "beam", ""
-    sequences = beam_search(tracks, beats, duration, start, kicks, downbeats, note)
+    sequences = beam_search(tracks, beats, duration, start, kicks, downbeats, note, drops=drops)
     if not sequences:
         raise ValueError("Could not build a flow sequence from these clips.")
     chosen, why = 0, ""
@@ -988,7 +990,7 @@ def direct(ffmpeg, clips, beats, duration=60, start=0, work=None, kicks=None, do
     phrases = sequences[chosen].get("phrases") or []
     if why:
         plan[0]["reason"] = f"{plan[0].get('reason', '')}; director sequence {chosen}: {why}".strip("; ")
-    plan = settle(plan, tracks, beats, start, duration, kicks, downbeats, style, note)
+    plan = settle(plan, tracks, beats, start, duration, kicks, downbeats, style, note, drops=drops)
     record = cut_record(plan, "beam", source, phrases=phrases)
     record.update({"style": style, "note": note, "start": start, "duration": duration, "error": error})
     work.mkdir(parents=True, exist_ok=True)

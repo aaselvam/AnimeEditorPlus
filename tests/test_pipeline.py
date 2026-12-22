@@ -1267,4 +1267,83 @@ class BeatTimingPacingTest(unittest.TestCase):
         self.assertEqual(rec["phrases"], phrases)
         self.assertTrue(all("phrase_mode" in item and "planned_speed" in item for item in rec["cuts"]))
 
+    def test_crescendo_drop_and_brickwall_chorus_stay_phase_locked(self):
+        """Pre-drop silence + brickwalled bass-boosted chorus must not drift off-phase or starve chorus accents."""
+        bpm = 119.0
+        beat_s = 60.0 / bpm
+        drop_beat = 24  # ~12.10s
+        drop_t = drop_beat * beat_s
+        total_s = 32
+        pcm = array("f", [0.0]) * (total_s * audio.RATE)
+
+        # Build pre-chorus (beats 0..19), silent break with off-beat vocal blip (beats 20..23),
+        # then brickwalled bass-boosted chorus (beats 24..end) with sustained 38 Hz sub-bass!
+        for b in range(int(total_s / beat_s)):
+            st = round(b * beat_s * audio.RATE)
+            if 20 <= b <= 23:
+                # Tiny off-beat breath/reverb blip inside the pre-drop silence (trap for greedy trackers).
+                blip = st + round(0.18 * audio.RATE)
+                for k in range(180):
+                    if blip + k < len(pcm):
+                        pcm[blip + k] += 0.06 * math.sin(2 * math.pi * 650 * k / audio.RATE) * math.exp(-k / 60)
+                continue
+            loud = b >= drop_beat
+            amp = 0.85 if loud else 0.38
+            for k in range(700):
+                if st + k >= len(pcm):
+                    break
+                # Crisp multi-band kick + snare/synth attack on every beat.
+                kick = amp * math.sin(2 * math.pi * 72 * k / audio.RATE) * math.exp(-k / 160)
+                snap = (0.45 * amp) * math.sin(2 * math.pi * 1200 * k / audio.RATE) * math.exp(-k / 45)
+                pcm[st + k] += kick + snap
+
+        # Add continuous sustained 38 Hz bass-boost bed + brickwall soft-clipping across the chorus.
+        drop_sample = round(drop_t * audio.RATE)
+        for idx in range(drop_sample, len(pcm)):
+            sub = 0.52 * math.sin(2 * math.pi * 38.0 * (idx - drop_sample) / audio.RATE)
+            val = pcm[idx] + sub
+            pcm[idx] = max(-0.98, min(0.98, val))
+
+        info = audio.analyze(pcm)
+        self.assertIn(info["bpm"], (118, 119, 120))
+        self.assertTrue(info["drops"], "Expected macro crescendo drop to be detected")
+        best_drop = max(info["drops"], key=lambda item: item[1])
+        self.assertLessEqual(abs(best_drop[0] - drop_t), 0.12, f"Drop {best_drop} missed true drop {drop_t:.2f}s")
+        self.assertGreaterEqual(best_drop[1], 0.80)
+
+        # Every chorus beat after the drop must remain locked to the true 119 BPM grid (no half-beat drift).
+        chorus_beats = [b for b in info["beats"] if drop_t - 0.08 <= b[0] <= 26.0]
+        self.assertGreaterEqual(len(chorus_beats), 20)
+        phase_errs = []
+        for bt, _, _ in chorus_beats:
+            nearest_k = round(bt / beat_s)
+            phase_errs.append(abs(bt - nearest_k * beat_s))
+        phase_errs.sort()
+        med_err = phase_errs[len(phase_errs) // 2]
+        self.assertLessEqual(med_err, 0.05, f"Beat tracker drifted off phase in chorus: median err={med_err:.3f}s")
+
+        # Drop beat gets top accent, and loud brickwalled chorus beats are not starved of >0.7 accents.
+        drop_beat_info = min(info["beats"], key=lambda b: abs(b[0] - drop_t))
+        self.assertGreaterEqual(drop_beat_info[2], 0.80)
+        strong_chorus = sum(1 for _, _, acc in chorus_beats if acc > 0.7)
+        self.assertGreaterEqual(strong_chorus, len(chorus_beats) // 3)
+
+        # Downbeats and phrase segmentation anchor directly onto the detected drop!
+        nearest_db = min(info["downbeats"], key=lambda d: abs(d - drop_t))
+        self.assertLessEqual(abs(nearest_db - drop_t), 0.12)
+        phrases = audio.segment_phrases(info["beats"], 0.0, float(total_s),
+                                        info["kicks"], info["downbeats"], info["drops"])
+        drop_phrases = [ph for ph in phrases if ph.get("is_drop")]
+        self.assertTrue(drop_phrases, f"Expected a drop-anchored phrase in {phrases}")
+        self.assertLessEqual(abs(drop_phrases[0]["start"] - drop_t), 0.12)
+        self.assertEqual(drop_phrases[0]["mode"], "flurry")
+        drop_idx = phrases.index(drop_phrases[0])
+        if drop_idx > 0:
+            self.assertEqual(phrases[drop_idx - 1]["mode"], "build")
+
+        # Steady flat track produces zero false-positive drops.
+        flat_info = audio.analyze(thumps(20))
+        self.assertEqual(flat_info["drops"], [])
+
+
 
