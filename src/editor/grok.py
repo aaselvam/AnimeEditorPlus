@@ -1,6 +1,7 @@
 """Cursor chat brain. The model returns a short creative brief; local tools cut the edit."""
 import base64
 import json
+import re
 import time
 from pathlib import Path
 from urllib.error import HTTPError
@@ -12,6 +13,8 @@ ROOT = Path(__file__).resolve().parents[2]
 API = "https://api.cursor.com/v1"
 # grok-4.6 is the stronger editor on this Cursor account without jumping to 4.7.
 MODEL = "grok-4.6"
+
+_TAG_CLEAN = re.compile(r"[^a-z0-9]+")
 
 
 def api_key():
@@ -76,23 +79,50 @@ def run_prompt(text, images=None, name="AnimeEditor brief"):
             pass
 
 
+def _norm_tag(tag):
+    return _TAG_CLEAN.sub("_", str(tag or "").strip().lower()).strip("_")[:40]
+
+
+def _norm_tags(items):
+    if isinstance(items, str):
+        items = re.split(r"[,;/]+", items)
+    if not isinstance(items, (list, tuple, set)):
+        return []
+    seen = set()
+    out = []
+    for item in items:
+        clean = _norm_tag(item)
+        if clean and clean not in seen:
+            seen.add(clean)
+            out.append(clean)
+    return out
+
+
+def _clamp(value, low, high):
+    return max(low, min(high, value))
+
+
 def watch_prompt(labels):
     return {
         "task": (
-            "Return ONLY JSON: {clips:[{clip:number, about:string, cast:string, "
-            "moments:[{t:seconds, end:seconds, action:string, role:'setup'|'build'|'payoff', intensity:0-1}]}]}"
+            "Return ONLY JSON: {clips:[{clip:number, part?:number, about:string, cast:string, "
+            "moments:[{from_idx:int, to_idx:int, t:seconds, end:seconds, action:string, "
+            "mood:string, tags:[string], role:'establishing'|'setup'|'build'|'climax'|'payoff'|'breather', "
+            "importance:0-1, intensity:0-1}]}]}"
         ),
         "rules": [
             "Do not edit files, run commands, or use tools. Reply with JSON only.",
-            "Each attached image is a contact sheet for one clip, frames left to right, then top to bottom.",
-            "The frames are cut-handle candidates, not evenly spaced stills. Read them in order.",
-            "Read the frames in order. Describe what the character is doing, not color or crop.",
-            "about is one sentence for the whole clip. cast names who is on screen if visible.",
-            "moments must cover the clip with contiguous time ranges using the given sample times.",
-            "Name the animation technique when it is obvious: chase, slash, impact, clash, hold, camera, or effects.",
-            "Name the screen direction in action when the body or camera travels: left, right, toward camera, or away.",
-            "role is setup for waiting, staring, drawing a weapon, or approaching; build for charging, swinging, or chasing; payoff for impact, clash, landing, or explosion.",
-            "intensity is how hard the action hits, from 0 still to 1 maximum impact.",
+            "Each attached image is a contact sheet for one clip (or one part of a long clip). Tiles are separated by thin white borders, read left to right, then top to bottom.",
+            "Match each tile using its idx, tile (R#C#), t, shot_start, and shot_end in clips[].frames. Echo part when present.",
+            "This is a genre-agnostic AMV logger. Log EVERY distinct beat: romance/intimacy, emotion, character/establishing, scenery, AND action/violence.",
+            "Use exact lowercase snake_case tags when visible — romance/intimacy: kiss, hug, embrace, hand_holding, eye_contact, blush, leaning_in, couple; emotion: smiling, crying, comforting, longing; character/establishing: portrait, close_up, walking, talking, establishing, scenery; action/violence: gun, shooting, violence, blood, fighting, sword, explosion, chase, impact.",
+            "Always set from_idx and to_idx to the first and last tile idx covered by each moment, along with t and end seconds.",
+            "about is one concise sentence summarizing the whole clip (or part). cast names who is on screen if visible.",
+            "CRITICAL: importance measures emotional/narrative/iconic significance (0 to 1). A kiss, embrace, or tearful smile is 0.90-1.0 even with ZERO motion! A generic establishing walk is 0.30-0.50.",
+            "intensity measures kinetic/physical action energy (0 to 1). Gunfire or an explosion is 0.85-1.0; a kiss or quiet stare is 0.15-0.30.",
+            "mood is one concise word such as romantic, intimate, tender, warm, calm, nostalgic, longing, sad, joyful, dramatic, tense, violent, or energetic.",
+            "role is establishing for scenery/intro shots, setup for waiting/approaching/talking, build for rising tension or lean-in, climax for the peak emotional or action moment (e.g. kiss, confession, finishing blow), payoff for impact/landing/reaction, breather for quiet calm aftermath.",
+            "Do NOT skip calm or still romantic moments. Never merge a kiss or hug into a neighboring action shot.",
         ],
         "clips": labels,
     }
@@ -100,10 +130,251 @@ def watch_prompt(labels):
 
 def see_clips(images, labels):
     text, _ = run_prompt(
-        "You are an AMV clip logger. Watch the contact sheets and log the action.\n"
+        "You are a genre-agnostic AMV clip logger. Watch the contact sheets and log every romantic, emotional, establishing, and action moment accurately.\n"
         + json.dumps(watch_prompt(labels), separators=(",", ":")),
         images=images, name="AnimeEditor clip watch")
     return text
+
+
+def _summarize_tracks(tracks):
+    summary = []
+    for idx, track in enumerate(tracks or [], 1):
+        cnum = int(track.get("clip") or idx)
+        moments = []
+        for m_i, m in enumerate(track.get("moments") or [], 1):
+            mid = str(m.get("id") or f"m{m_i}")
+            moments.append({
+                "key": f"c{cnum}:{mid}",
+                "t": round(float(m.get("t") or 0), 2),
+                "end": round(float(m.get("end") or 0), 2),
+                "action": str(m.get("action") or "")[:160],
+                "mood": str(m.get("mood") or "neutral"),
+                "tags": list(m.get("tags") or []),
+                "role": str(m.get("role") or "build"),
+                "importance": round(float(m.get("importance") or 0.5), 2),
+                "intensity": round(float(m.get("intensity") or 0.5), 2),
+            })
+        summary.append({
+            "clip": cnum,
+            "seconds": round(float(track.get("seconds") or 0), 2),
+            "about": str(track.get("about") or "")[:240],
+            "cast": str(track.get("cast") or "")[:120],
+            "moments": moments,
+        })
+    return summary
+
+
+def brief_prompt(note, tracks, phrases, climax, style="flow"):
+    slim_phrases = []
+    for idx, ph in enumerate(phrases or []):
+        slim_phrases.append({
+            "idx": idx,
+            "start": round(float(ph.get("start") or 0), 2),
+            "end": round(float(ph.get("end") or 0), 2),
+            "energy": round(float(ph.get("energy") or 0), 3),
+            "is_drop": bool(ph.get("is_drop")),
+            "label": str(ph.get("label") or ph.get("name") or ""),
+        })
+    return {
+        "director_note": clean_note(note),
+        "style": style if style in STYLE_NOTES else "flow",
+        "climax": climax or {},
+        "phrases": slim_phrases,
+        "clips": _summarize_tracks(tracks),
+        "task": (
+            "Return ONLY JSON with keys: {"
+            "tone:string, pacing:'emotional'|'balanced'|'kinetic', "
+            "prefer_tags:[string], avoid_tags:[string], "
+            "allow_avoid_in_opening:boolean, max_avoid_ratio:0-1, "
+            "climax:{start:sec, end:sec, peak_at:sec, target:string}, "
+            "acts:[{start:sec, end:sec, goal:string, want_moods:[string], want_tags:[string], "
+            "allow_avoid:boolean, prefer_moments:[string], must_include:[string], anchor_at:sec|null}], "
+            "moment_scores:{'cX:mY':{fit:-1..1, role:string, why:string}}, "
+            "missing_anchor:{query:string, suspect_clips:[int]}|null}"
+        ),
+        "rules": [
+            "Do not edit files, run commands, or use tools. Reply with JSON only.",
+            "Plan a cohesive narrative arc across the song phrases using ONLY the moment keys listed in clips[].moments[].key.",
+            "If the director asks for a romantic or emotional edit (especially with a climax like a kiss), put shooting, gun, violence, blood, and fighting in avoid_tags.",
+            "Set allow_avoid_in_opening: true with a low max_avoid_ratio (~0.15) ONLY if brief character establishment using an action clip makes narrative sense; otherwise set allow_avoid_in_opening: false and max_avoid_ratio: 0.0.",
+            "Set pacing to 'emotional' for romantic/tender/sad edits, 'kinetic' for action/hype edits, or 'balanced' otherwise.",
+            "Reserve the best climax moment key(s) in the climax act's must_include list with anchor_at equal to climax.peak_at so the climax shot is NOT wasted early.",
+            "Score every relevant moment in moment_scores with fit from -1.0 (off-theme/violent in romantic edit) to +1.0 (iconic on-theme).",
+            "CRITICAL: If the director explicitly requests a specific anchor moment (e.g., 'kiss') that does NOT appear in ANY logged moment yet, populate missing_anchor with {query: 'kiss', suspect_clips: [top 1-2 clip numbers most likely to contain it]}. Otherwise set missing_anchor to null.",
+        ],
+    }
+
+
+def _validate_brief(data, climax, model_name="grok"):
+    data = data if isinstance(data, dict) else {}
+    pacing = str(data.get("pacing") or "balanced").strip().lower()
+    if pacing not in {"emotional", "balanced", "kinetic"}:
+        pacing = "balanced"
+    tone = _norm_tag(data.get("tone")) or "balanced"
+    allow_open = bool(data.get("allow_avoid_in_opening", False))
+    try:
+        max_avoid = _clamp(float(data.get("max_avoid_ratio", 0.15 if allow_open else 0.0)), 0.0, 1.0)
+    except (TypeError, ValueError):
+        max_avoid = 0.15 if allow_open else 0.0
+
+    raw_climax = data.get("climax") if isinstance(data.get("climax"), dict) else {}
+    base_climax = climax if isinstance(climax, dict) else {}
+    merged_climax = {
+        "start": round(float(raw_climax.get("start", base_climax.get("start", 0.0)) or 0.0), 2),
+        "end": round(float(raw_climax.get("end", base_climax.get("end", 0.0)) or 0.0), 2),
+        "peak_at": round(float(raw_climax.get("peak_at", base_climax.get("peak_at", 0.0)) or 0.0), 2),
+    }
+    if base_climax.get("phrase_index") is not None:
+        merged_climax["phrase_index"] = base_climax["phrase_index"]
+    if raw_climax.get("target"):
+        merged_climax["target"] = str(raw_climax["target"])[:120]
+
+    acts = []
+    for raw_act in data.get("acts") or []:
+        if not isinstance(raw_act, dict):
+            continue
+        try:
+            astart = round(float(raw_act.get("start", 0.0) or 0.0), 2)
+            aend = round(float(raw_act.get("end", astart) or astart), 2)
+        except (TypeError, ValueError):
+            continue
+        anchor_raw = raw_act.get("anchor_at")
+        anchor_at = None
+        if anchor_raw is not None:
+            try:
+                anchor_at = round(float(anchor_raw), 2)
+            except (TypeError, ValueError):
+                anchor_at = None
+        acts.append({
+            "start": astart,
+            "end": aend,
+            "goal": str(raw_act.get("goal") or "")[:200],
+            "want_moods": _norm_tags(raw_act.get("want_moods")),
+            "want_tags": _norm_tags(raw_act.get("want_tags")),
+            "allow_avoid": bool(raw_act.get("allow_avoid", False)),
+            "prefer_moments": [str(k).strip() for k in (raw_act.get("prefer_moments") or []) if str(k).strip()],
+            "must_include": [str(k).strip() for k in (raw_act.get("must_include") or []) if str(k).strip()],
+            "anchor_at": anchor_at,
+        })
+
+    moment_scores = {}
+    for key, val in (data.get("moment_scores") or {}).items():
+        if not isinstance(val, dict):
+            continue
+        try:
+            fit = round(_clamp(float(val.get("fit", 0.0) or 0.0), -1.0, 1.0), 3)
+        except (TypeError, ValueError):
+            fit = 0.0
+        moment_scores[str(key).strip()] = {
+            "fit": fit,
+            "role": str(val.get("role") or "build")[:32],
+            "why": str(val.get("why") or "")[:160],
+        }
+
+    missing = None
+    raw_missing = data.get("missing_anchor")
+    if isinstance(raw_missing, dict) and str(raw_missing.get("query") or "").strip():
+        suspects = []
+        for item in raw_missing.get("suspect_clips") or []:
+            try:
+                cnum = int(item)
+            except (TypeError, ValueError):
+                continue
+            if cnum >= 1 and cnum not in suspects:
+                suspects.append(cnum)
+            if len(suspects) >= 2:
+                break
+        if suspects:
+            missing = {"query": str(raw_missing["query"]).strip()[:120], "suspect_clips": suspects}
+
+    return {
+        "tone": tone,
+        "pacing": pacing,
+        "prefer_tags": _norm_tags(data.get("prefer_tags")),
+        "avoid_tags": _norm_tags(data.get("avoid_tags")),
+        "allow_avoid_in_opening": allow_open,
+        "max_avoid_ratio": round(max_avoid, 3),
+        "climax": merged_climax,
+        "acts": acts,
+        "moment_scores": moment_scores,
+        "missing_anchor": missing,
+        "source": model_name,
+    }
+
+
+def plan_brief(note, tracks, phrases, climax, style="flow"):
+    """Single text-only call producing the structured narrative/semantic brief."""
+    payload = brief_prompt(note, tracks, phrases, climax, style=style)
+    raw, usage = run_prompt(
+        "You are an AMV story director. Read the user prompt, song phrases, and clip moment logs, then return a structured editing brief JSON.\n"
+        + json.dumps(payload, separators=(",", ":")),
+        images=None, name="AnimeEditor brief")
+    data = read_json(raw) or {}
+    brief = _validate_brief(data, climax, model_name=usage.get("model", "grok"))
+    return brief, usage, raw
+
+
+def find_moment_prompt(query, labels):
+    return {
+        "query": str(query or "").strip()[:120],
+        "task": (
+            "Return ONLY JSON: {hits:[{clip:number, from_idx:int, to_idx:int, t:seconds, end:seconds, "
+            "action:string, mood:string, tags:[string], role:'climax'|'payoff'|'build'|'setup', "
+            "importance:0-1, intensity:0-1}]}"
+        ),
+        "rules": [
+            "Do not edit files, run commands, or use tools. Reply with JSON only.",
+            "Each attached image is a fine-grained contact sheet for one suspect clip. Tiles have thin white borders, read left to right, top to bottom.",
+            "Find the exact moment matching query (for example a kiss, hug, or specific action). Do not guess if it is genuinely absent — return hits:[] instead.",
+            "Set from_idx and to_idx to the exact first and last tile idx where the moment occurs, using clips[].frames for timestamps.",
+            "For an iconic requested moment (like a kiss), set importance to 0.95-1.0 and intensity according to actual motion (e.g., 0.25 for a kiss).",
+            "Include lowercase snake_case tags describing what is visible (e.g. kiss, embrace, close_up, couple).",
+        ],
+        "clips": labels,
+    }
+
+
+def find_moment(images, query, labels):
+    """Targeted vision call to pinpoint exact start/end frames of a requested moment."""
+    raw, usage = run_prompt(
+        "You are an AMV moment scout. Locate the exact requested moment on the attached fine-grained contact sheets.\n"
+        + json.dumps(find_moment_prompt(query, labels), separators=(",", ":")),
+        images=images, name="AnimeEditor moment search")
+    data = read_json(raw) or {}
+    raw_hits = data.get("hits") or data.get("moments") or []
+    hits = []
+    for item in raw_hits:
+        if not isinstance(item, dict):
+            continue
+        try:
+            cnum = int(item.get("clip"))
+            t = round(float(item.get("t", 0.0) or 0.0), 2)
+            end = round(float(item.get("end", t + 0.5) or (t + 0.5)), 2)
+        except (TypeError, ValueError):
+            continue
+        hit = {
+            "clip": cnum,
+            "t": t,
+            "end": end,
+            "action": str(item.get("action") or query)[:200],
+            "mood": _norm_tag(item.get("mood")) or "intimate",
+            "tags": _norm_tags(item.get("tags")),
+            "role": _norm_tag(item.get("role")) or "climax",
+            "importance": round(_clamp(float(item.get("importance", 0.95) or 0.95), 0.0, 1.0), 2),
+            "intensity": round(_clamp(float(item.get("intensity", 0.3) or 0.3), 0.0, 1.0), 2),
+        }
+        if item.get("from_idx") is not None:
+            try:
+                hit["from_idx"] = int(item["from_idx"])
+            except (TypeError, ValueError):
+                pass
+        if item.get("to_idx") is not None:
+            try:
+                hit["to_idx"] = int(item["to_idx"])
+            except (TypeError, ValueError):
+                pass
+        hits.append(hit)
+    return hits, usage, raw
 
 
 # What the house edits actually do. Short on purpose, so it primes the cut without a rulebook.
@@ -130,13 +401,13 @@ def read_json(text):
     return data if isinstance(data, dict) else None
 
 
-def sequence_payload(sequences, note="", style="flow"):
+def sequence_payload(sequences, note="", style="flow", brief=None):
     slim = []
     for index, sequence in enumerate(sequences or []):
         cuts = []
         for shot in sequence.get("plan") or []:
             excerpt = shot.get("excerpt") or {}
-            cuts.append({
+            cut = {
                 "clip": excerpt.get("clip"),
                 "in": excerpt.get("start"),
                 "out": round(float(excerpt.get("start") or 0) + float(excerpt.get("dur") or 0), 2),
@@ -147,29 +418,55 @@ def sequence_payload(sequences, note="", style="flow"):
                 "beat": shot.get("beat"),
                 "preset": shot.get("preset") or shot.get("transition") or "cut",
                 "reason": str(shot.get("reason") or "")[:180],
-            })
+            }
+            moment_text = shot.get("moment_action") or shot.get("moment")
+            if moment_text:
+                cut["moment"] = str(moment_text)[:120]
+            if shot.get("mood"):
+                cut["mood"] = str(shot["mood"])[:40]
+            if shot.get("semantic_fit") is not None:
+                cut["semantic_fit"] = shot["semantic_fit"]
+            if shot.get("anchor"):
+                cut["anchor"] = True
+            cuts.append(cut)
         slim.append({"sequence": index, "cost": sequence.get("cost"), "cuts": cuts})
-    return {
+
+    rules = [
+        "Reply with JSON only. Do not edit files or run commands.",
+        "Pick a sequence index. Do not invent clips or timestamps.",
+        "Flow comes first. A kick or a drop is a bonus. Skip weak beats so a strong action can finish.",
+        "Choose the sequence that holds a moving shot instead of chopping it onto a weak beat.",
+        "A hard cut is the right join when the frames do not flow.",
+    ]
+    payload = {
         "assignment": clean_note(note) or "Cut one flowing sequence from these candidates.",
         "inspiration": INSPIRATION,
         "task": "Return ONLY JSON: {sequence:number, why:string}. sequence is an index from the list.",
-        "rules": [
-            "Reply with JSON only. Do not edit files or run commands.",
-            "Pick a sequence index. Do not invent clips or timestamps.",
-            "Flow comes first. A kick or a drop is a bonus. Skip weak beats so a strong action can finish.",
-            "Choose the sequence that holds a moving shot instead of chopping it onto a weak beat.",
-            "A hard cut is the right join when the frames do not flow.",
-        ],
+        "rules": rules,
         "style": style if style in STYLE_NOTES else "flow",
         "sequences": slim,
     }
+    if isinstance(brief, dict) and brief:
+        payload["brief"] = {
+            "tone": brief.get("tone"),
+            "pacing": brief.get("pacing"),
+            "climax": brief.get("climax"),
+            "prefer_tags": brief.get("prefer_tags") or [],
+            "avoid_tags": brief.get("avoid_tags") or [],
+            "acts": [
+                {"start": a.get("start"), "end": a.get("end"), "goal": a.get("goal")}
+                for a in (brief.get("acts") or [])
+            ],
+        }
+        rules.append("Balance smooth visual flow WITH strict adherence to the brief's tone, avoided tags, and climax anchor.")
+    return payload
 
 
-def pick_sequence(sequences, note="", style="flow", images=None):
+def pick_sequence(sequences, note="", style="flow", images=None, brief=None):
     """The director chooses among ranked sequences. Frame times stay in the sequence."""
-    payload = sequence_payload(sequences, note, style)
+    payload = sequence_payload(sequences, note, style, brief=brief)
     raw, usage = run_prompt(
-        "You are the editor. Pick the sequence whose motion flows. The beat is only a bonus.\n"
+        "You are the editor. Pick the sequence whose motion flows and fits the director's brief.\n"
         + json.dumps(payload, separators=(",", ":")),
         images=images, name="AnimeEditor sequence")
     data = read_json(raw) or {}

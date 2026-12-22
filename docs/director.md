@@ -23,11 +23,11 @@ If the motion cache is missing, `sample_clip` grabs a 32×18 frame every 0.35 se
 
 ## Director note
 
-The note is the assignment. `direction_bias` prefers named clips and matching combat/action tags. The model picks among the top candidate sequences when multiple sequences are returned.
+The note is the assignment. When a note is present, `direct()` computes the song `climax` (`audio.detect_climax`) and builds an editorial `brief` via `grok.plan_brief` (single text-only call reading each clip's `about`, `cast`, and schema-2 `moments`), falling back cleanly to deterministic `local_brief`. The brief defines `tone`, `pacing`, `prefer_tags`, `avoid_tags`, `allow_avoid_in_opening`, `max_avoid_ratio`, narrative `acts`, per-moment `moment_scores`, and `must_include` climax anchors. If the brief flags a `missing_anchor` (e.g., a requested kiss not spotted on the first pass), `direct()` runs one targeted `watch.refine_moment_search` drill-down via `grok.find_moment` and patches the brief. `grok.pick_sequence` receives each shot's matched moment description, mood, and semantic fit alongside the brief goal.
 
 ## Watch
 
-`watch_clips` writes `story.json`. Without a model it uses local motion moments. With a model it builds a contact sheet from handle times, sends up to five sheets at once, and stores the returned moments.
+`watch_clips` writes schema-2 `story.json`. Without a model it uses local visual-shot/motion moments (`local_moments`, also accepting legacy schema-1 caches when offline). With a model it builds 1–2 shot-representative contact sheets per clip via `moment_stamps` (up to 16 frames per sheet with 2px white borders, up to 32 frames for clips >35s), batches up to 5 sheets per call, snaps `from_idx`/`to_idx` tile ranges onto editorial shot boundaries, and stores genre-agnostic `moments` with `mood`, `tags`, `importance` (emotional significance), and `intensity` (kinetic energy). `direct()` attaches `story["moments"]` and `story["source"]` onto every track.
 
 ## Model
 
@@ -41,4 +41,4 @@ After the plan is settled, `review_joins` writes a full-resolution still of each
 
 ## Output record
 
-`cuts.json` stores planner, director source, detected musical `phrases`, and every shot: clip, in, out, phase, `phrase_mode`, `phrase_boundary`, preset, transition, effect, speed, `speed_rate`, `planned_speed`, beat bonus, reason, and the candidates that lost. `dress()` shapes elastically beat-snapped `planned_speed` values into phrase-matched velocity curves (`looks.scale_speed_preset`) without drifting off the locked beat, and couples transition cadence to `build -> flurry` drops and `ride` entries.
+`cuts.json` stores planner, director source, detected musical `phrases`, `climax`, optional `brief` summary, and every shot: clip, in, out, phase, `phrase_mode`, `phrase_boundary`, `moment_id`, `moment_action`, `mood`, `semantic_fit`, `anchor`, preset, transition, effect, speed, `speed_rate`, `planned_speed`, beat bonus, reason, and the candidates that lost. `dress()` shapes elastically beat-snapped `planned_speed` values into phrase-matched velocity curves (`looks.scale_speed_preset`) without drifting off the locked beat, couples transition cadence to `build -> flurry` drops and `ride` entries, and softens harsh transitions/effects/speed (`glitch`, `rgb_split`, `impact_shake`, frantic ramps → dissolves, warm `leak`, `slow_push`, gentle climax speed) when the brief is romantic, calm, or emotional under `flow` style.

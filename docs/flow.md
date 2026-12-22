@@ -6,7 +6,7 @@ The beam planner chooses shots by how the touching frames move. A kick is a bonu
 
 ## Segments
 
-`segments_for` extracts fat-trimmed, quality-scored highlight segments directly from 10 fps motion samples via `handles.highlight_segments` (falling back to the handle card when raw samples are absent):
+`segments_for(track, brief=None)` extracts fat-trimmed, quality-scored highlight segments directly from 10 fps motion samples. When a director `brief` or vision-logged `story.json` moments are present (or kinetic highlights are sparse), it calls `handles.story_segments` to combine vision-anchored moments, editorial visual-shot sub-clips (`expressive_salience`), and kinetic highlights (`highlight_segments`). Otherwise it uses `handles.highlight_segments` directly (falling back to the handle card when raw samples are absent):
 
 - Dead ranges (truly dark/flat/still gaps and fades) are illegal; dark impact frames stay alive
 - Bloated low-salience windups and static tails are trimmed to organic action onset and follow-through settle valleys
@@ -32,9 +32,15 @@ Lower is better. The terms are:
 
 ## Search
 
-`search` keeps a beam of width 8 for at most 32 steps.
+`search(..., brief=None)` keeps a beam of width 8 (or at least 10 when the brief has `must_include` climax anchors) for up to `max(36, int(duration * 1.6))` steps. When `note` is passed with `brief=None`, `search` builds a deterministic `local_brief` automatically.
 
-At each step every live state tries unused clips first (O(1) set-size check), then unused segments. Each state keeps its best 5 candidates. Sample and beat lookups use `bisect_left` over pre-indexed timestamp arrays, per-segment features and `direction_bias` are precomputed once, and `(left, right)` pair metrics are memoized across steps.
+Beam states track exact `used_spans` (`(clip_id, in, out)`), `clip_counts`, `recent_clips`, `used_anchors`, and `avoid_time`:
+
+- Overlapping sub-clips (`>= 25%` of the shorter span) are hard-skipped whenever any non-overlapping eligible sub-clip remains (`+220` fallback if exhausted).
+- Off-theme/violent (`avoid`) clips are never forced into an edit just to satisfy unused-clip coverage; once eligible clips are sampled, graduated spread and anti-ping-pong penalties favor distinct non-overlapping sub-clips from other clips.
+- Future `must_include` climax anchors are reserved (`+95` penalty if used early) and decisively rewarded when placed in the target climax act (`-90` plus proximity bonus to `anchor_at`), with incoming `scale_gap` softened in `step_rank` (keeping `shot["flow"]` equal to exact `pair_cost`). Finished sequences pay `+120` per unplaced required anchor.
+
+Sample and beat lookups use `bisect_left` over pre-indexed timestamp arrays, per-segment features and `direction_bias` are precomputed once, and `(left, right)` pair metrics are memoized across steps.
 
 Beam states are ranked by **time-normalized cost per second** (`rank_cost / max(0.5, t)`), combining a neutralized cut baseline (so adding extra cuts never earns free negative score), duration-pacing regularization, musical phrase pacing (`_phrase_pacing_cost`), elastic beat snapping (`_elastic_snap`), internal impact-peak alignment for hero ride-outs, interior highlight `quality` reward proportional to `play`, and beat bonuses. `shot["flow"]` continues to report the exact `pair_cost`.
 

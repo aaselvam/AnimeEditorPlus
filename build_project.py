@@ -140,12 +140,14 @@ def main():
     music = section(tool, song, start, args.seconds, work)
     timeline, video, _ = render(work, clips, plan, music, args.seconds,
                                 f"{args.name} • {args.seconds}s", look)
-    review(tool, video, plan, clips, report.get("tracks") or [], args.seconds, work)
+    review(tool, video, plan, clips, report.get("tracks") or [], args.seconds, work, brief=report.get("brief"))
     final = next_cut(paths.EDITS, args.name)
     shutil.copy2(video, final)
     notes = {
         "song": song.name, "start": start, "duration": args.seconds, "clips": len(clips),
         "style": args.style, "look": look, "note": args.note,
+        "climax": report.get("climax"),
+        "brief": report.get("brief"),
         "embeddings": report.get("embeddings", 0),
         "skipped": skipped, "shots": len(plan), "director": report["source"], "error": report["error"],
         "arc": report.get("arc", []),

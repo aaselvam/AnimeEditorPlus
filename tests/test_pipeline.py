@@ -1346,4 +1346,285 @@ class BeatTimingPacingTest(unittest.TestCase):
         self.assertEqual(flat_info["drops"], [])
 
 
+class DirectorGuidedMomentsTest(unittest.TestCase):
+    def _scene_samples(self, segments):
+        """Build synthetic 10 fps samples from (start, end, look, move, hold) specs."""
+        total = max(end for _, end, *_ in segments)
+        out = []
+        for i in range(int(round(total * 10))):
+            t = round(i / 10.0, 2)
+            spec = next((s for s in segments if s[0] <= t < s[1]), segments[-1])
+            _, _, look, move, hold_fn = spec
+            is_hold = hold_fn(t) if callable(hold_fn) else bool(hold_fn)
+            lk = dict(look)
+            mv = dict(move)
+            if is_hold:
+                mv = {"dx": 0, "dy": 0, "mag": 0.0, "sad": 0.0}
+            out.append({
+                "t": t, "hold": is_hold, "look": lk, "move": mv,
+                "camera": {"dx": 0, "dy": 0, "mag": 0.0},
+                "subject": {"dx": mv["dx"], "dy": mv["dy"], "mag": min(4.0, mv["mag"] / 15.0)},
+            })
+        return out, total
+
+    def test_visual_shot_cuts_and_story_segments_capture_calm_moments(self):
+        from src.editor.handles import card_from_samples, expressive_salience, story_segments, visual_shot_cuts
+
+        warm_closeup = {"r": 185, "g": 120, "b": 100, "y": 135.0, "cx": 0.5, "cy": 0.48,
+                        "contrast": 38.0, "bg_r": 120, "bg_g": 80, "bg_b": 70, "blob": 0.42, "fg_fill": 0.48, "act_fill": 0.04}
+        cool_wide = {"r": 40, "g": 65, "b": 135, "y": 72.0, "cx": 0.25, "cy": 0.55,
+                     "contrast": 30.0, "bg_r": 30, "bg_g": 50, "bg_b": 115, "blob": 0.14, "fg_fill": 0.20, "act_fill": 0.08}
+        flash = {"r": 240, "g": 240, "b": 240, "y": 238.0, "cx": 0.5, "cy": 0.5,
+                 "contrast": 55.0, "bg_r": 220, "bg_g": 220, "bg_b": 220, "blob": 0.5, "fg_fill": 0.6, "act_fill": 0.5}
+        samples, total = self._scene_samples([
+            (0.0, 1.5, cool_wide, {"dx": 1, "dy": 0, "mag": 8.0, "sad": 4.0}, lambda t: t >= 1.0),
+            # Hard cut right out of a held anime cel into a warm low-motion kiss close-up!
+            (1.5, 4.0, warm_closeup, {"dx": 0, "dy": 0, "mag": 4.0, "sad": 22.0}, lambda t: 2.2 <= t <= 3.0),
+            # Single-frame flash at 2.8s should be filtered? keep clean separate cut at 4.0s.
+            (4.0, 6.0, cool_wide, {"dx": 2, "dy": 0, "mag": 18.0, "sad": 26.0}, False),
+        ])
+        # Inject a 1-frame flash recovery inside the cool wide shot.
+        samples[50]["look"] = dict(flash)
+        samples[50]["move"] = {"dx": 0, "dy": 0, "mag": 60.0, "sad": 45.0}
+
+        cuts = visual_shot_cuts(samples, total)
+        self.assertTrue(any(abs(c - 1.5) <= 0.12 for c in cuts), f"Missed held-cel cut at 1.5s: {cuts}")
+        self.assertTrue(any(abs(c - 4.0) <= 0.12 for c in cuts), f"Missed cut at 4.0s: {cuts}")
+        self.assertFalse(any(abs(c - 5.0) <= 0.08 for c in cuts), f"Should filter 1-frame flash recovery: {cuts}")
+
+        exp = expressive_salience(samples)
+        kiss_scores = [item["score"] for item in exp if 1.6 <= item["t"] <= 3.8]
+        self.assertGreaterEqual(sum(kiss_scores) / len(kiss_scores), 0.45)
+
+        moments = [{
+            "id": "m1", "t": 1.6, "end": 3.9, "action": "couple shares a tender kiss",
+            "mood": "romantic", "tags": ["kiss", "couple", "close_up"],
+            "role": "climax", "importance": 0.96, "intensity": 0.25,
+        }]
+        card = card_from_samples(samples, total)
+        segs = story_segments(samples, total, card=card, moments=moments)
+        kiss_segs = [s for s in segs if "kiss" in (s.get("tags") or [])]
+        self.assertTrue(kiss_segs, f"Expected kiss moment sub-clip in {segs}")
+        self.assertGreaterEqual(kiss_segs[0]["expressive_quality"], 0.45)
+        self.assertGreaterEqual(kiss_segs[0]["importance"], 0.90)
+
+    def test_detect_climax_handles_macro_drops_and_ballad_peaks(self):
+        from src.editor.audio import detect_climax, narrative_arcs, segment_phrases
+
+        # Drop track: macro drop at 26s inside a 45s window.
+        beats, kicks, downs = [], [], []
+        for i in range(90):
+            t = round(i * 0.5, 2)
+            e = 0.16 if t < 26.0 else 0.36
+            acc = 0.45 if t < 26.0 else (0.92 if i % 2 == 0 else 0.72)
+            beats.append((t, e, acc))
+            if t >= 26.0 and i % 2 == 0:
+                kicks.append((t, 0.88))
+            if i % 4 == 0:
+                downs.append(t)
+        phrases = segment_phrases(beats, 0.0, 45.0, kicks, downs, drops=[(26.0, 0.95)])
+        climax = detect_climax(phrases, beats, 0.0, 45.0, drops=[(26.0, 0.95)])
+        self.assertEqual(climax["source"], "drop")
+        self.assertLessEqual(abs(climax["peak_at"] - 26.0), 0.2)
+
+        arcs = narrative_arcs(phrases, climax, 45.0)
+        self.assertEqual(arcs[0]["arc_role"], "opening")
+        self.assertEqual(sum(1 for a in arcs if a["arc_role"] == "climax"), 1)
+        self.assertTrue(any(a["arc_role"] == "afterglow" for a in arcs))
+
+        # Ballad without drops: picks highest-energy chorus phrase in middle-to-late window.
+        ballad_beats = [(round(i * 0.5, 2), 0.35 if 22.0 <= i * 0.5 <= 30.0 else 0.15, 0.5) for i in range(80)]
+        ballad_phrases = [
+            {"start": 0.0, "end": 12.0, "mode": "build", "energy": 0.15, "is_drop": False, "strongest_hit": 6.0},
+            {"start": 12.0, "end": 22.0, "mode": "build", "energy": 0.18, "is_drop": False, "strongest_hit": 18.0},
+            {"start": 22.0, "end": 30.0, "mode": "ride", "energy": 0.36, "is_drop": False, "strongest_hit": 25.5},
+            {"start": 30.0, "end": 40.0, "mode": "breather", "energy": 0.14, "is_drop": False, "strongest_hit": 33.0},
+        ]
+        b_climax = detect_climax(ballad_phrases, ballad_beats, 0.0, 40.0, drops=[])
+        self.assertEqual(b_climax["source"], "energy_peak")
+        self.assertEqual(b_climax["phrase_index"], 2)
+        self.assertAlmostEqual(b_climax["peak_at"], 25.5, places=1)
+
+    def test_watch_schema2_sampling_and_targeted_moment_refinement(self):
+        from src.editor import watch as watch_mod
+        from src.editor.edit import Clip
+        from src.editor.handles import card_from_samples
+
+        self.assertEqual(watch_mod.STORY, 2)
+        short_samples, _ = self._scene_samples([
+            (0.0, 5.0, {"r": 40, "g": 40, "b": 80, "y": 50, "cx": 0.5, "cy": 0.5, "contrast": 28, "blob": 0.25},
+             {"dx": 1, "dy": 0, "mag": 8, "sad": 5}, False),
+            (5.0, 12.0, {"r": 180, "g": 110, "b": 90, "y": 140, "cx": 0.5, "cy": 0.5, "contrast": 38, "blob": 0.45},
+             {"dx": 0, "dy": 0, "mag": 3, "sad": 25}, False),
+        ])
+        short_track = {"clip": 1, "seconds": 12.0, "samples": short_samples, "card": card_from_samples(short_samples, 12.0)}
+        stamps = watch_mod.moment_stamps(short_track)
+        self.assertGreaterEqual(len(stamps), 2)
+        self.assertLessEqual(len(stamps), 16)
+        self.assertTrue(all("tile" in s and "shot_start" in s and "shot_end" in s for s in stamps))
+
+        long_samples, _ = self._scene_samples([
+            (0.0, 48.0, {"r": 120, "g": 100, "b": 90, "y": 100, "cx": 0.5, "cy": 0.5, "contrast": 30, "blob": 0.3},
+             {"dx": 1, "dy": 0, "mag": 10, "sad": 6}, False),
+        ])
+        long_track = {"clip": 2, "seconds": 48.0, "samples": long_samples, "card": card_from_samples(long_samples, 48.0)}
+        long_stamps = watch_mod.moment_stamps(long_track)
+        self.assertLessEqual(len(long_stamps), 32)
+        self.assertGreater(len(long_stamps), 6)
+
+        with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
+            work = Path(tmp)
+            p1 = work / "clip1.mp4"
+            p1.write_bytes(b"mp4")
+            clips = [Clip(p1, 1280, 720, 288, 24)]
+            tracks = [dict(short_track, path=p1, moments=[])]
+
+            def fake_sheet(_tool, _clip, dest, stamps=None):
+                dest = Path(dest)
+                dest.mkdir(parents=True, exist_ok=True)
+                sheet = dest / "sheet.jpg"
+                sheet.write_bytes(b"jpeg")
+                return sheet, list(stamps or [])
+
+            def fake_finder(images, query, labels):
+                self.assertEqual(len(images), 1)
+                self.assertEqual(query, "kiss")
+                return [{"clip": 1, "t": 6.2, "end": 9.1, "action": "characters kiss under neon",
+                         "mood": "romantic", "tags": ["kiss", "couple"], "importance": 0.98, "intensity": 0.2}], {}, "{}"
+
+            with (patch.object(watch_mod, "sheet_for", side_effect=fake_sheet),
+                  patch.object(watch_mod, "save_story", return_value={})):
+                hits = watch_mod.refine_moment_search("ffmpeg", clips, tracks, work, "kiss", [1], fake_finder)
+            self.assertEqual(len(hits), 1)
+            self.assertTrue(tracks[0]["moments"][0]["id"].startswith("m_ref_"))
+            self.assertIn("kiss", tracks[0]["moments"][0]["tags"])
+
+    def test_romantic_director_prompt_filters_violence_and_anchors_kiss_at_climax(self):
+        from src.editor.director import cut_record, local_brief, settle
+        from src.editor.flow import search
+        from src.editor.handles import card_from_samples
+        from src.editor import judge
+
+        def build_track(clip_id, seconds, specs, moments):
+            samples, _ = self._scene_samples(specs)
+            return {
+                "clip": clip_id, "seconds": seconds, "samples": samples,
+                "path": Path(f"ep_{clip_id}.mp4"), "card": card_from_samples(samples, seconds),
+                "moments": moments, "story_source": "vision", "about": moments[0]["action"],
+                "tags": sorted({tg for m in moments for tg in m["tags"]}),
+            }
+
+        gun = {"r": 120, "g": 45, "b": 40, "y": 90, "cx": 0.5, "cy": 0.5, "contrast": 48, "bg_r": 60, "bg_g": 20, "bg_b": 20, "blob": 0.35, "fg_fill": 0.4, "act_fill": 0.35}
+        rom = {"r": 190, "g": 125, "b": 115, "y": 138, "cx": 0.5, "cy": 0.5, "contrast": 36, "bg_r": 110, "bg_g": 75, "bg_b": 85, "blob": 0.40, "fg_fill": 0.45, "act_fill": 0.08}
+
+        tracks = [
+            build_track(1, 18.0, [(0.0, 18.0, gun, {"dx": 4, "dy": 0, "mag": 55, "sad": 12}, False)], [
+                {"id": "m1", "t": 0.0, "end": 4.2, "action": "gunfight shootout violence explosion", "mood": "tense", "tags": ["gun", "shooting", "violence"], "role": "payoff", "importance": 0.7, "intensity": 0.95},
+                {"id": "m2", "t": 5.0, "end": 9.5, "action": "bloody gun battle shooting chase", "mood": "dark", "tags": ["shooting", "blood", "fighting"], "role": "payoff", "importance": 0.6, "intensity": 0.92},
+                {"id": "m3", "t": 10.5, "end": 15.0, "action": "violent gunfire shootout explosion", "mood": "tense", "tags": ["violence", "gun", "explosion"], "role": "payoff", "importance": 0.65, "intensity": 0.96},
+            ]),
+            build_track(2, 16.0, [(0.0, 16.0, rom, {"dx": 1, "dy": 0, "mag": 7, "sad": 5}, False)], [
+                {"id": "m1", "t": 0.0, "end": 4.0, "action": "couple walking together holding hands smiling", "mood": "romantic", "tags": ["couple", "holding_hands", "smiling"], "role": "setup", "importance": 0.78, "intensity": 0.25},
+                {"id": "m2", "t": 5.0, "end": 9.2, "action": "warm eye contact blush tender moment", "mood": "intimate", "tags": ["eye_contact", "blush", "romantic"], "role": "build", "importance": 0.82, "intensity": 0.20},
+                {"id": "m3", "t": 10.2, "end": 14.5, "action": "soft embrace hugging at sunset", "mood": "romantic", "tags": ["embrace", "hug", "couple"], "role": "build", "importance": 0.86, "intensity": 0.25},
+            ]),
+            build_track(3, 16.0, [(0.0, 16.0, rom, {"dx": -1, "dy": 0, "mag": 6, "sad": 4}, False)], [
+                {"id": "m1", "t": 0.0, "end": 4.2, "action": "two lovers looking at each other longing", "mood": "emotional", "tags": ["couple", "eye_contact", "close_up"], "role": "setup", "importance": 0.80, "intensity": 0.20},
+                {"id": "m2", "t": 5.2, "end": 9.5, "action": "leaning in smiling warmly affectionate", "mood": "romantic", "tags": ["smiling", "blush", "romantic"], "role": "build", "importance": 0.84, "intensity": 0.22},
+                {"id": "m3", "t": 10.5, "end": 14.8, "action": "gentle hand holding warm glow", "mood": "calm", "tags": ["hand_holding", "warm", "couple"], "role": "breather", "importance": 0.79, "intensity": 0.18},
+            ]),
+            build_track(4, 16.0, [(0.0, 16.0, rom, {"dx": 0, "dy": 0, "mag": 4, "sad": 4}, False)], [
+                {"id": "m1", "t": 0.0, "end": 4.0, "action": "romantic rooftop close up together", "mood": "romantic", "tags": ["romantic", "close_up", "couple"], "role": "setup", "importance": 0.80, "intensity": 0.18},
+                {"id": "m2", "t": 5.2, "end": 9.8, "action": "tender kiss close up lovers embracing", "mood": "romantic", "tags": ["kiss", "couple", "close_up"], "role": "climax", "importance": 0.99, "intensity": 0.25},
+                {"id": "m3", "t": 10.8, "end": 15.0, "action": "calm afterglow hugging smiling softly", "mood": "calm", "tags": ["hug", "smiling", "warm"], "role": "breather", "importance": 0.82, "intensity": 0.15},
+            ]),
+            build_track(5, 16.0, [(0.0, 16.0, rom, {"dx": 1, "dy": 0, "mag": 8, "sad": 5}, False)], [
+                {"id": "m1", "t": 0.0, "end": 4.0, "action": "girl smiling warmly at boyfriend close up", "mood": "warm", "tags": ["smiling", "close_up", "romantic"], "role": "setup", "importance": 0.77, "intensity": 0.20},
+                {"id": "m2", "t": 5.0, "end": 9.2, "action": "holding hands running through city lights", "mood": "romantic", "tags": ["holding_hands", "couple", "warm"], "role": "build", "importance": 0.81, "intensity": 0.35},
+                {"id": "m3", "t": 10.2, "end": 14.5, "action": "comforting hug emotional moment", "mood": "emotional", "tags": ["hug", "embrace", "couple"], "role": "build", "importance": 0.83, "intensity": 0.22},
+            ]),
+            build_track(6, 16.0, [(0.0, 16.0, gun, {"dx": 3, "dy": 0, "mag": 50, "sad": 11}, False)], [
+                {"id": "m1", "t": 0.0, "end": 4.2, "action": "violent ambush gunfire blood shooting", "mood": "dark", "tags": ["shooting", "blood", "violence"], "role": "payoff", "importance": 0.6, "intensity": 0.94},
+                {"id": "m2", "t": 5.0, "end": 9.5, "action": "weapon combat fighting explosion", "mood": "tense", "tags": ["fighting", "gun", "explosion"], "role": "payoff", "importance": 0.65, "intensity": 0.96},
+                {"id": "m3", "t": 10.5, "end": 14.8, "action": "more shooting violence battle", "mood": "dark", "tags": ["shooting", "violence", "combat"], "role": "payoff", "importance": 0.6, "intensity": 0.90},
+            ]),
+        ]
+
+        beats, kicks, downs = [], [], []
+        for i in range(90):
+            t = round(i * 0.5, 2)
+            e = 0.16 if t < 26.0 else 0.36
+            acc = 0.45 if t < 26.0 else (0.92 if i % 2 == 0 else 0.72)
+            beats.append((t, e, acc))
+            if t >= 26.0 and i % 2 == 0:
+                kicks.append((t, 0.88))
+            if i % 4 == 0:
+                downs.append(t)
+
+        note = "Create a romantic edit using these clips, have the climax of the song be a kiss."
+        phrases = audio.segment_phrases(beats, 0.0, 45.0, kicks, downs, drops=[(26.0, 0.95)])
+        climax = audio.detect_climax(phrases, beats, 0.0, 45.0, drops=[(26.0, 0.95)])
+        brief = local_brief(note, tracks, phrases, climax)
+        self.assertEqual(brief["tone"], "romantic")
+        self.assertEqual(brief["pacing"], "emotional")
+        self.assertTrue(any("c4:m2" in (act.get("must_include") or []) for act in brief["acts"]))
+
+        seqs = search(tracks, beats, 45.0, 0.0, kicks=kicks, downbeats=downs, note=note, drops=[(26.0, 0.95)], brief=brief)
+        self.assertTrue(seqs)
+        dressed = settle(seqs[0]["plan"], tracks, beats, 0.0, 45.0, kicks=kicks, downbeats=downs,
+                         style="flow", note=note, drops=[(26.0, 0.95)], brief=brief)
+
+        # Kiss anchor must be placed near the 26s climax.
+        kiss_shots = [sh for sh in dressed if sh["excerpt"]["clip"] == 4 and sh.get("moment_id") == "m2"]
+        self.assertTrue(kiss_shots, f"Kiss missing from plan: {[(s['start'], s['excerpt']['clip'], s.get('moment_id')) for s in dressed]}")
+        kiss = kiss_shots[0]
+        self.assertTrue(kiss["start"] <= 28.0 and kiss["end"] >= 24.5, f"Kiss not at climax ~26s: {kiss['start']}-{kiss['end']}")
+        self.assertLessEqual(float((kiss.get("speed") or {}).get("rate", 1.0)), 1.05)
+
+        # Violence stays well within max_avoid_ratio.
+        avoid_time = sum(sh["end"] - sh["start"] for sh in dressed if sh["excerpt"]["clip"] in (1, 6))
+        self.assertLessEqual(avoid_time / 45.0, brief["max_avoid_ratio"] + 0.05)
+
+        # Romantic dressing removes harsh glitch/rgb_split/impact_shake transitions & effects.
+        self.assertFalse(any(sh.get("transition") in {"glitch", "rgb_split", "impact"} for sh in dressed))
+        self.assertFalse(any(sh.get("effect") == "impact_shake" for sh in dressed))
+
+        # Judge reports zero repeated_footage or bogus reuse issues.
+        issues = judge.inspect_plan(dressed, len(tracks), brief=brief)
+        self.assertFalse(any(item["kind"] in {"repeated_footage", "reuse"} for item in issues), issues)
+
+        rec = cut_record(dressed, "beam", "beam", phrases=phrases, brief=brief, climax=climax)
+        self.assertIn("brief", rec)
+        self.assertIn("climax", rec)
+
+    def test_anti_reuse_uses_distinct_subclips_without_ping_pong(self):
+        from src.editor.flow import search
+        from src.editor.handles import card_from_samples
+        from src.editor import judge
+
+        def multi_scene(clip_id):
+            samples, total = self._scene_samples([
+                (0.0, 5.0, {"r": 120, "g": 80, "b": 70, "y": 95, "cx": 0.4, "cy": 0.5, "contrast": 36, "blob": 0.30, "fg_fill": 0.35, "act_fill": 0.25},
+                 {"dx": 3, "dy": 0, "mag": 35, "sad": 8}, False),
+                (5.0, 10.0, {"r": 70, "g": 110, "b": 150, "y": 115, "cx": 0.6, "cy": 0.48, "contrast": 38, "blob": 0.32, "fg_fill": 0.38, "act_fill": 0.28},
+                 {"dx": 2, "dy": -1, "mag": 38, "sad": 22}, False),
+                (10.0, 15.0, {"r": 170, "g": 130, "b": 90, "y": 135, "cx": 0.5, "cy": 0.5, "contrast": 40, "blob": 0.35, "fg_fill": 0.40, "act_fill": 0.30},
+                 {"dx": -2, "dy": 1, "mag": 42, "sad": 24}, False),
+                (15.0, 20.0, {"r": 80, "g": 90, "b": 130, "y": 100, "cx": 0.48, "cy": 0.52, "contrast": 35, "blob": 0.28, "fg_fill": 0.32, "act_fill": 0.22},
+                 {"dx": 3, "dy": 0, "mag": 36, "sad": 20}, False),
+            ])
+            return {"clip": clip_id, "seconds": total, "samples": samples,
+                    "path": Path(f"multi_{clip_id}.mp4"), "card": card_from_samples(samples, total)}
+
+        tracks = [multi_scene(i) for i in range(1, 5)]
+        info = audio.analyze(clicks(45))
+        plan = search(tracks, info["beats"], 45.0, 0.0, info["kicks"], info["downbeats"])[0]["plan"]
+        issues = judge.inspect_plan(plan, len(tracks))
+        self.assertFalse(any(item["kind"] == "repeated_footage" for item in issues), f"Repeated footage: {issues}")
+        # Verify no immediate A -> A duplicates.
+        for a, b in zip(plan, plan[1:]):
+            self.assertNotEqual(a["excerpt"]["clip"], b["excerpt"]["clip"])
+
+
+
 

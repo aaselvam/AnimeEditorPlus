@@ -608,3 +608,185 @@ def phrase_at(phrases, when):
             return ph
     return phrases[-1] if t >= phrases[-1]["start"] else phrases[0]
 
+
+def detect_climax(phrases, beats, start, duration, drops=None):
+    """Identify the primary climax phrase and exact impact/arrival timestamp.
+
+    Priority 1: Strongest macro drop phrase inside [0.30 * duration, 0.90 * duration],
+    gently favoring middle-to-late chorus drops over early intro accents.
+    Priority 2: Any raw drop in `drops` inside [0.30 * duration, 0.90 * duration], else
+    the highest-energy phrase in [0.35 * duration, 0.92 * duration] (or overall for
+    short windows).
+    """
+    duration = max(0.0, float(duration or 0.0))
+    start = float(start or 0.0)
+    local_drops = []
+    for item in drops or []:
+        try:
+            dt = float(item[0]) - start
+            ds = float(item[1])
+        except (TypeError, ValueError, IndexError):
+            continue
+        local_drops.append((dt, ds))
+
+    if not phrases:
+        lo, hi = 0.30 * duration, 0.90 * duration
+        win_drops = [(dt, ds) for dt, ds in local_drops if lo <= dt <= hi]
+        if win_drops:
+            best_dt, best_ds = max(
+                win_drops,
+                key=lambda x: max(0.5, x[1]) * (0.85 + 0.30 * (x[0] / max(1.0, duration))),
+            )
+            return {
+                "start": round(max(0.0, best_dt), 3),
+                "end": round(duration, 3),
+                "peak_at": round(max(0.0, best_dt), 3),
+                "phrase_index": 0,
+                "strength": round(min(1.0, max(0.5, best_ds)), 3),
+                "source": "drop",
+            }
+        return {
+            "start": 0.0,
+            "end": round(duration, 3),
+            "peak_at": round(duration * 0.65, 3),
+            "phrase_index": 0,
+            "strength": 0.0,
+            "source": "energy_peak",
+        }
+
+    eff_dur = max(duration, max(float(ph.get("end", 0.0)) for ph in phrases), 1e-6)
+    win_lo = 0.30 * eff_dur
+    win_hi = 0.90 * eff_dur
+
+    # Priority 1: Strongest macro drop phrase inside [0.30 * duration, 0.90 * duration].
+    best_drop = None
+    for idx, ph in enumerate(phrases):
+        if not ph.get("is_drop"):
+            continue
+        ph_start = float(ph.get("start", 0.0))
+        if not (win_lo - 1e-6 <= ph_start <= win_hi + 1e-6):
+            continue
+        matched = [ds for dt, ds in local_drops if abs(dt - ph_start) <= 0.25]
+        drop_strength = max(matched) if matched else float(ph.get("drop") or 0.0)
+        score = max(0.5, drop_strength) * (0.85 + 0.30 * (ph_start / max(1.0, eff_dur)))
+        if best_drop is None or score > best_drop[0]:
+            best_drop = (score, idx, ph, drop_strength)
+
+    if best_drop is not None:
+        _, idx, ph, drop_strength = best_drop
+        ph_start = float(ph.get("start", 0.0))
+        ph_end = float(ph.get("end", ph_start))
+        return {
+            "start": round(ph_start, 3),
+            "end": round(ph_end, 3),
+            "peak_at": round(ph_start, 3),
+            "phrase_index": idx,
+            "strength": round(min(1.0, max(0.5, drop_strength)), 3),
+            "source": "drop",
+        }
+
+    # Priority 2a: Any drop in `drops` falling in [0.30 * duration, 0.90 * duration].
+    raw_in_win = [(dt, ds) for dt, ds in local_drops if win_lo - 1e-6 <= dt <= win_hi + 1e-6]
+    if raw_in_win:
+        best_dt, best_ds = max(
+            raw_in_win,
+            key=lambda x: max(0.5, x[1]) * (0.85 + 0.30 * (x[0] / max(1.0, eff_dur))),
+        )
+        idx = len(phrases) - 1
+        for i, ph in enumerate(phrases):
+            if float(ph["start"]) - 1e-6 <= best_dt < float(ph["end"]) - 1e-6:
+                idx = i
+                break
+        ph = phrases[idx]
+        return {
+            "start": round(float(ph["start"]), 3),
+            "end": round(float(ph["end"]), 3),
+            "peak_at": round(best_dt, 3),
+            "phrase_index": idx,
+            "strength": round(min(1.0, max(0.5, best_ds)), 3),
+            "source": "drop",
+        }
+
+    # Priority 2b: Highest-energy phrase in [0.35 * duration, 0.92 * duration] (or overall).
+    e_lo = 0.35 * eff_dur
+    e_hi = 0.92 * eff_dur
+    max_e = max((float(ph.get("energy") or 0.0) for ph in phrases), default=0.0)
+
+    def _ph_energy(ph):
+        val = float(ph.get("energy") or 0.0)
+        if val > 0.0 or not beats:
+            return val
+        ps = start + float(ph.get("start", 0.0))
+        pe = start + float(ph.get("end", 0.0))
+        b_es = [float(b[1]) for b in beats if ps - 0.05 <= float(b[0]) <= pe + 0.05]
+        return sum(b_es) / len(b_es) if b_es else 0.0
+
+    cands = [
+        idx for idx, ph in enumerate(phrases)
+        if e_lo - 1e-6 <= float(ph.get("start", 0.0)) <= e_hi + 1e-6
+    ]
+    if not cands:
+        cands = [
+            idx for idx, ph in enumerate(phrases)
+            if e_lo - 1e-6 <= 0.5 * (float(ph.get("start", 0.0)) + float(ph.get("end", 0.0))) <= e_hi + 1e-6
+        ]
+    if not cands:
+        cands = list(range(len(phrases)))
+
+    energies = {idx: _ph_energy(phrases[idx]) for idx in cands}
+    max_e = max(max_e, max(energies.values(), default=0.0))
+    best_idx = max(
+        cands,
+        key=lambda idx: (
+            energies[idx],
+            float(phrases[idx].get("density") or 0.0),
+            float(phrases[idx].get("start", 0.0)),
+        ),
+    )
+    ph = phrases[best_idx]
+    ph_start = float(ph.get("start", 0.0))
+    ph_end = float(ph.get("end", ph_start))
+    peak_raw = float(ph.get("strongest_hit", ph_start))
+    peak_at = max(ph_start, min(ph_end, peak_raw))
+    strength = (energies[best_idx] / max_e) if max_e > 1e-9 else 0.0
+    return {
+        "start": round(ph_start, 3),
+        "end": round(ph_end, 3),
+        "peak_at": round(peak_at, 3),
+        "phrase_index": best_idx,
+        "strength": round(min(1.0, max(0.0, strength)), 3),
+        "source": "energy_peak",
+    }
+
+
+def narrative_arcs(phrases, climax, duration):
+    """Map musical phrases into ordered narrative arc roles around the climax."""
+    if not phrases:
+        return []
+    if climax is None:
+        climax = detect_climax(phrases, [], 0.0, duration)
+    climax_idx = int(climax.get("phrase_index", len(phrases) - 1))
+    climax_idx = max(0, min(len(phrases) - 1, climax_idx))
+
+    arcs = []
+    for idx, ph in enumerate(phrases):
+        if idx == climax_idx:
+            role = "climax"
+        elif idx == 0:
+            role = "opening"
+        elif idx < climax_idx:
+            role = "build"
+        else:
+            role = "afterglow"
+        arcs.append({
+            "start": round(float(ph.get("start", 0.0)), 3),
+            "end": round(float(ph.get("end", 0.0)), 3),
+            "arc_role": role,
+            "mode": ph.get("mode", "action"),
+            "energy": round(float(ph.get("energy") or 0.0), 5),
+            "is_drop": bool(ph.get("is_drop")),
+            "strongest_hit": round(float(ph.get("strongest_hit", ph.get("start", 0.0))), 3),
+            "phrase_index": idx,
+        })
+    return arcs
+
