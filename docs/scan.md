@@ -32,11 +32,21 @@ This is the expensive local vision path. It never keeps the decoded frames after
 
 `card_from_samples` then:
 
-1. Marks dead ranges: black, fade, near-still tail
+1. Marks dead ranges: truly dark, flat, still spans (`y < 14`, `contrast <= 14`, `mag < 10`) and near-still fades at the tail. Dark sakuga scenes and brief 1–2 frame black impact flashes are never marked dead.
 2. Cuts internal shots on hard residual jumps, then splits long holds
 3. Classifies each span: chase, slash, clash, impact, camera, effects, hold, reaction, dead
 4. Splits a live span into wind-up, impact, and follow-through
 5. Picks enter, peak, impact, and exit handles
+
+## Highlight extraction ("trim the fat")
+
+`frame_salience(samples)` scores each 10 fps sample `[0..1]` directly from cached schema-9 motion features (zero rescan required):
+
+- **Impact-frame signature**: frame-to-frame luma swings, contrast surges, and sharp motion spikes.
+- **Foreground kinetic energy**: `move.mag`, independent `subject.mag`, and active foreground coverage `act_fill`.
+- **Flowy momentum**: coherent travel across active cels, bridging short anime 2s/3s cel holds (`<= 0.36s`) without masking dead air.
+
+`highlight_segments(samples, seconds, card)` trims away static intros, dialogue holds, and dead tails by extracting Active Action Islands, finding multiple local peaks per clip, walking outward to organic onset/settle valleys (never ending on a rising swing), and keeping only the Top-K highest-salience non-redundant segments across three duration tiers: `connector` (`< 1.8s`), `action` (`1.8–3.8s`), and `hero` (`3.8–6.8s`, earned only by sustained high-salience islands).
 
 `card_for` returns a cached card when `handles.json` schema is 3 and `motion.json` schema is 9 with `blob` present. Otherwise it rescans and writes both files.
 
