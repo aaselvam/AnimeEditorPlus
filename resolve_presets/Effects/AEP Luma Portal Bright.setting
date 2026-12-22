@@ -1,0 +1,33 @@
+{
+	Tools = ordered() {
+		AEP_LumaPortalBright = GroupOperator {
+			Inputs = ordered() {
+				MainInput1 = InstanceInput { SourceOp = "PortalZoom", Source = "Input", },
+			},
+			Outputs = { MainOutput1 = InstanceOutput { SourceOp = "PortalGlow", Source = "Output", } },
+			ViewInfo = GroupInfo { Pos = { 0, 0 } },
+			Tools = ordered() {
+				Progress = LUTLookup { Inputs = { Source = Input { Value = FuID { "Duration" }, }, Curve = Input { Value = FuID { "Easing" }, }, EaseIn = Input { Value = FuID { "Expo" }, }, EaseOut = Input { Value = FuID { "Cubic" }, }, Scale = Input { Value = 1, }, Offset = Input { Value = 0, }, }, },
+				PortalZoom = Transform { Inputs = {
+					Size = Input { Value = 1, Expression = "1 + 1.40 * Progress.Value", },
+					Center = Input { Value = { 0.5, 0.5 }, },
+					Edges = Input { Value = 3, },
+				}, ViewInfo = OperatorInfo { Pos = { 0, 0 } }, },
+				PortalKey = LumaKeyer { Inputs = {
+					Input = Input { SourceOp = "PortalZoom", Source = "Output", },
+					Low = Input { Value = 0.58, Expression = "0.58 - 0.34 * Progress.Value", },
+					High = Input { Value = 0.94, Expression = "0.94 - 0.42 * Progress.Value", },
+					SoftEdge = Input { Value = 0.16, },
+					Invert = Input { Value = 1, },
+				}, ViewInfo = OperatorInfo { Pos = { 140, 0 } }, },
+				PortalGlow = SoftGlow { Inputs = {
+					Input = Input { SourceOp = "PortalKey", Source = "Output", },
+					Threshold = Input { Value = 0.60, },
+					Gain = Input { Value = 1.25, Expression = "0.8 + 0.9*sin(pi*Progress.Value)", },
+					XGlowSize = Input { Value = 22, },
+				}, ViewInfo = OperatorInfo { Pos = { 280, 0 } }, },
+			},
+		}
+	},
+	ActiveTool = "AEP_LumaPortalBright"
+}

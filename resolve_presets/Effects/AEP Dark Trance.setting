@@ -1,0 +1,39 @@
+{
+	Tools = ordered() {
+		AEP_DarkTrance = GroupOperator {
+			Inputs = ordered() {
+				MainInput1 = InstanceInput { SourceOp = "Grade", Source = "Input", },
+			},
+			Outputs = { MainOutput1 = InstanceOutput { SourceOp = "Halation", Source = "Output", } },
+			ViewInfo = GroupInfo { Pos = { 0, 0 } },
+			Tools = ordered() {
+				Grade = BrightnessContrast { Inputs = {
+					Contrast = Input { Value = 0.22, },
+					Saturation = Input { Value = 0.94, },
+					Gain = Input { Value = 1.0, },
+					Gamma = Input { Value = 0.91, },
+					Lift = Input { Value = -0.03, },
+				}, ViewInfo = OperatorInfo { Pos = { 0, 0 } }, },
+				Tone = ColorGain { Inputs = {
+					Input = Input { SourceOp = "Grade", Source = "Output", },
+					GainRed = Input { Value = 1.1, },
+					GainGreen = Input { Value = 0.97, },
+					GainBlue = Input { Value = 0.98, },
+					LiftRed = Input { Value = -0.04, },
+					LiftGreen = Input { Value = 0.01, },
+					LiftBlue = Input { Value = 0.05, },
+				}, ViewInfo = OperatorInfo { Pos = { 120, 0 } }, },
+				Halation = SoftGlow { Inputs = {
+					Input = Input { SourceOp = "Tone", Source = "Output", },
+					Threshold = Input { Value = 0.58, },
+					Gain = Input { Value = 1.3, },
+					XGlowSize = Input { Value = 18.0, },
+					RedScale = Input { Value = 1.24, },
+					GreenScale = Input { Value = 0.94, },
+					BlueScale = Input { Value = 0.96, },
+				}, ViewInfo = OperatorInfo { Pos = { 240, 0 } }, },
+			},
+		}
+	},
+	ActiveTool = "AEP_DarkTrance"
+}

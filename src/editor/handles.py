@@ -4,14 +4,19 @@ import subprocess
 from pathlib import Path
 
 from .eye import (W, H, action_motion, cosine, describe, downsample_luma_2x, downsample_rgb_2x,
-                  foreground, held, held_luma, luma_bytes, split_motion, subject_fill)
+                  edge_orientation_hist, fg_grid, foreground, held, held_luma, luma_bytes,
+                  split_motion, subject_fill)
 from .library import DEFAULT, lookup
 from .media import ffmpeg_run, ffmpeg_stream_frames
 
 MAX_SCAN_FRAMES = 3000  # 5 minutes at 10 fps hard cap per clip
 
-HANDLES = 3
+HANDLES = 4
+MOTION_SCHEMA = 10
 SCAN_FPS = 10
+PORTAL_KEYS = ("dk_in", "dk_all", "dk_bdr", "dk_cx", "dk_cy", "br_all")
+_EMPTY_FG_GRID = [[0, 0, 0, 0] for _ in range(12)]
+_EMPTY_EOH = [0.0] * 8
 LIVE = {"chase", "slash", "clash", "impact", "camera", "effects"}
 STILL = {"hold", "reaction", "dead"}
 FAMILY = {
@@ -31,6 +36,68 @@ def _round_move(move):
             "sad": round(float(move.get("sad", 0)), 2)}
 
 
+def _round_move_cam(move):
+    return {"dx": int(move.get("dx", 0)), "dy": int(move.get("dy", 0)),
+            "mag": round(float(move.get("mag", 0)), 2),
+            "sad": round(float(move.get("sad", 0)), 2),
+            "zoom": round(float(move.get("zoom", 0)), 3),
+            "roll": round(float(move.get("roll", 0)), 3)}
+
+
+def _portal_metrics(cur_luma, width, height):
+    """Compact dark/bright portal & border coverage metrics from a luma byte buffer."""
+    total = width * height
+    if not cur_luma or len(cur_luma) < total or total <= 0:
+        return {"dk_in": 0.0, "dk_all": 0.0, "dk_bdr": 0.0, "dk_cx": 0.5, "dk_cy": 0.5, "br_all": 0.0}
+    in_pad = 4 if width >= 48 and height >= 24 else max(1, min(2, width // 8, height // 8))
+    bdr_pad = 2 if width >= 48 and height >= 24 else 1
+    in_x1 = width - in_pad
+    in_y1 = height - in_pad
+    bdr_x1 = width - bdr_pad
+    bdr_y1 = height - bdr_pad
+    dk_all = br_all = 0
+    dk_in = in_tot = 0
+    dk_bdr = bdr_tot = 0
+    sx = sy = 0
+    idx = 0
+    for y in range(height):
+        in_y = in_pad <= y < in_y1
+        bdr_y = y < bdr_pad or y >= bdr_y1
+        for x in range(width):
+            v = cur_luma[idx]
+            is_dk = v < 22
+            if is_dk:
+                dk_all += 1
+            elif v > 215:
+                br_all += 1
+            if in_y and in_pad <= x < in_x1:
+                in_tot += 1
+                if is_dk:
+                    dk_in += 1
+                    sx += x
+                    sy += y
+            if bdr_y or x < bdr_pad or x >= bdr_x1:
+                bdr_tot += 1
+                if is_dk:
+                    dk_bdr += 1
+            idx += 1
+    dk_in_frac = (dk_in / in_tot) if in_tot else 0.0
+    if dk_in_frac >= 0.025 and dk_in > 0:
+        dk_cx = (sx / dk_in) / width
+        dk_cy = (sy / dk_in) / height
+    else:
+        dk_cx = 0.5
+        dk_cy = 0.5
+    return {
+        "dk_in": round(dk_in_frac, 3),
+        "dk_all": round(dk_all / total, 3),
+        "dk_bdr": round((dk_bdr / bdr_tot) if bdr_tot else 0.0, 3),
+        "dk_cx": round(dk_cx, 3),
+        "dk_cy": round(dk_cy, 3),
+        "br_all": round(br_all / total, 3),
+    }
+
+
 SCALE_W, SCALE_H = 64, 36
 
 
@@ -47,24 +114,32 @@ def _analyze_frame(index, raw, large_raw, fps, state):
     unique_luma = state["unique_luma"]
     held_now = unique_luma is not None and held_luma(unique_luma, cur_luma)
     still = {"dx": 0, "dy": 0, "mag": 0}
+    still_cam = {"dx": 0, "dy": 0, "mag": 0, "zoom": 0.0, "roll": 0.0}
     if held_now and state["unique_look"] is not None:
         look = dict(state["unique_look"])
         look["act_fill"] = 0.0
         look["act_cx"] = look.get("fg_cx", 0.5)
         look["act_cy"] = look.get("fg_cy", 0.5)
         move = {"dx": 0, "dy": 0, "mag": 0, "sad": 0}
-        camera, subject, is_hold = dict(still), dict(still), True
+        camera, subject, is_hold = dict(still_cam), dict(still), True
     else:
         # Avoid redundant 32x18 foreground/blob work when 64x36 immediately overrides it.
         look = describe(raw, include_fg=not has_large)
         look["fill"] = round(subject_fill(raw), 3)
         if has_large:
-            found = foreground(large_raw, SCALE_W, SCALE_H)
+            found, fg_mask, fg_bg = foreground(large_raw, SCALE_W, SCALE_H, return_mask=True)
             if found:
                 look.update(found)
+            look["fg_grid"] = fg_grid(large_raw, mask=fg_mask, bg=fg_bg, width=SCALE_W, height=SCALE_H)
+            look["eoh"] = edge_orientation_hist(cur_luma, mask=fg_mask, width=SCALE_W, height=SCALE_H)
+            look.update(_portal_metrics(cur_luma, SCALE_W, SCALE_H))
+        else:
+            look["fg_grid"] = [list(c) for c in _EMPTY_FG_GRID]
+            look["eoh"] = list(_EMPTY_EOH)
+            look.update(_portal_metrics(cur_luma, W, H))
         if unique_luma is None:
             move = {"dx": 0, "dy": 0, "mag": 0, "sad": 0}
-            camera, subject = dict(still), dict(still)
+            camera, subject = dict(still_cam), dict(still)
         elif has_large:
             move, camera, subject = split_motion(
                 None, None, search=6, width=SCALE_W, height=SCALE_H,
@@ -90,6 +165,14 @@ def _analyze_frame(index, raw, large_raw, fps, state):
     look.setdefault("act_fill", 0.0)
     look.setdefault("act_cx", look.get("fg_cx", 0.5))
     look.setdefault("act_cy", look.get("fg_cy", 0.5))
+    look.setdefault("fg_grid", [list(c) for c in _EMPTY_FG_GRID])
+    look.setdefault("eoh", list(_EMPTY_EOH))
+    look.setdefault("dk_in", 0.0)
+    look.setdefault("dk_all", 0.0)
+    look.setdefault("dk_bdr", 0.0)
+    look.setdefault("dk_cx", 0.5)
+    look.setdefault("dk_cy", 0.5)
+    look.setdefault("br_all", 0.0)
     return {
         "t": round(index / fps, 2), "look": look, "move": move,
         "camera": camera, "subject": subject, "hold": is_hold,
@@ -439,6 +522,243 @@ def span_handles(samples, technique, dead):
     return handles
 
 
+def _dedup_cues(cues):
+    """Keep the highest-scoring non-overlapping cue for each kind."""
+    ordered = sorted(cues, key=lambda c: (-c["score"], c["t"]))
+    kept = []
+    for cue in ordered:
+        overlap = False
+        for prev in kept:
+            if prev["kind"] == cue["kind"] and cue["t"] < prev["end"] - 0.05 and cue["end"] > prev["t"] + 0.05:
+                overlap = True
+                break
+        if not overlap:
+            kept.append(cue)
+    return kept
+
+
+def detect_portal_cues(samples, seconds):
+    """Detect creative VFX portal, wipe, and negative-space overlay windows in clip samples."""
+    seconds = float(seconds or 0.0)
+    if not samples or len(samples) < 3:
+        return []
+    n = len(samples)
+    looks = [item.get("look") or {} for item in samples]
+    times = [float(item.get("t", 0.0)) for item in samples]
+    has_dk = any("dk_in" in look for look in looks)
+    has_br = any("br_all" in look for look in looks)
+    raw_cues = []
+
+    # 1. dark_portal: expanding interior dark cavity (mouth/pupil/doorway) framed by brighter border.
+    if has_dk:
+        dk_cands = []
+        for i in range(n - 2):
+            li = looks[i]
+            d0 = float(li.get("dk_in", 0.0))
+            if not (0.03 <= d0 <= 0.28):
+                continue
+            bdr0 = float(li.get("dk_bdr", 1.0))
+            y0 = float(li.get("y", 0.0))
+            if bdr0 >= 0.72 or y0 < 28.0:
+                continue
+            best_j = -1
+            best_score = -1.0
+            max_dk = d0
+            for j in range(i + 1, n):
+                dur = times[j] - times[i]
+                if dur > 1.60:
+                    break
+                dj = float(looks[j].get("dk_in", 0.0))
+                if dj > max_dk:
+                    max_dk = dj
+                if dur < 0.35 or dj < 0.12 or (dj - d0) < 0.08:
+                    continue
+                # Check centroid stability and monotonic growth across [i..j].
+                cxs, cys = [], []
+                steps = 0
+                ok_steps = 0
+                prev_d = d0
+                for k in range(i, j + 1):
+                    lk = looks[k]
+                    dk_k = float(lk.get("dk_in", 0.0))
+                    if dk_k >= 0.025:
+                        cxs.append(float(lk.get("dk_cx", 0.5)))
+                        cys.append(float(lk.get("dk_cy", 0.5)))
+                    if k > i and not samples[k].get("hold"):
+                        steps += 1
+                        if dk_k >= prev_d - 0.02:
+                            ok_steps += 1
+                        prev_d = dk_k
+                if not cxs:
+                    continue
+                cx_avg = sum(cxs) / len(cxs)
+                cy_avg = sum(cys) / len(cys)
+                drift = max(((cx - cx_avg) ** 2 + (cy - cy_avg) ** 2) ** 0.5 for cx, cy in zip(cxs, cys))
+                if drift > 0.25:
+                    continue
+                mono = (ok_steps / steps) if steps else 1.0
+                if mono < 0.60:
+                    continue
+                growth = dj - d0
+                growth_s = min(1.0, max(0.0, (growth - 0.05) / 0.20))
+                size_s = min(1.0, dj / 0.30)
+                bdr_s = min(1.0, max(0.0, (0.75 - bdr0) / 0.40))
+                stab_s = max(0.0, 1.0 - drift / 0.25)
+                score = 0.35 * growth_s + 0.25 * size_s + 0.20 * mono + 0.10 * bdr_s + 0.10 * stab_s
+                if score > best_score:
+                    best_score = score
+                    best_j = j
+            if best_j >= 0:
+                cxs = [float(looks[k].get("dk_cx", 0.5)) for k in range(i, best_j + 1)
+                       if float(looks[k].get("dk_in", 0.0)) >= 0.025]
+                cys = [float(looks[k].get("dk_cy", 0.5)) for k in range(i, best_j + 1)
+                       if float(looks[k].get("dk_in", 0.0)) >= 0.025]
+                anchor_x = round(sum(cxs) / len(cxs), 3) if cxs else 0.5
+                anchor_y = round(sum(cys) / len(cys), 3) if cys else 0.5
+                dk_cands.append({
+                    "kind": "dark_portal",
+                    "t": round(times[i], 2),
+                    "end": round(min(seconds, times[best_j]) if seconds > 0 else times[best_j], 2),
+                    "anchor_xy": [anchor_x, anchor_y],
+                    "score": round(min(1.0, max(0.0, best_score)), 3),
+                    "direction": None,
+                })
+        raw_cues.extend(_dedup_cues(dk_cands))
+
+    # 2. bright_portal: expanding high-luma fire/explosion/energy blast.
+    if has_br:
+        br_cands = []
+        for i in range(n - 2):
+            b0 = float(looks[i].get("br_all", 0.0))
+            if not (0.05 <= b0 <= 0.38):
+                continue
+            best_j = -1
+            best_score = -1.0
+            for j in range(i + 1, n):
+                dur = times[j] - times[i]
+                if dur > 1.60:
+                    break
+                bj = float(looks[j].get("br_all", 0.0))
+                growth = bj - b0
+                if dur < 0.35 or bj < 0.40 or growth < 0.20:
+                    continue
+                steps = ok_steps = 0
+                prev_b = b0
+                for k in range(i + 1, j + 1):
+                    if not samples[k].get("hold"):
+                        bk = float(looks[k].get("br_all", 0.0))
+                        steps += 1
+                        if bk >= prev_b - 0.03:
+                            ok_steps += 1
+                        prev_b = bk
+                mono = (ok_steps / steps) if steps else 1.0
+                if mono < 0.55:
+                    continue
+                score = 0.45 * min(1.0, growth / 0.45) + 0.30 * min(1.0, bj / 0.75) + 0.25 * mono
+                if score > best_score:
+                    best_score = score
+                    best_j = j
+            if best_j >= 0:
+                lj = looks[best_j]
+                br_cands.append({
+                    "kind": "bright_portal",
+                    "t": round(times[i], 2),
+                    "end": round(min(seconds, times[best_j]) if seconds > 0 else times[best_j], 2),
+                    "anchor_xy": [round(float(lj.get("cx", 0.5)), 3), round(float(lj.get("cy", 0.5)), 3)],
+                    "score": round(min(1.0, max(0.0, best_score)), 3),
+                    "direction": None,
+                })
+        raw_cues.extend(_dedup_cues(br_cands))
+
+    # 3. silhouette_wipe: dark/foreground mass sweeping across frame center (0.25-0.70 s).
+    def _mass_pos(look):
+        fg_f = float(look.get("fg_fill", 0.0))
+        if fg_f >= 0.10 and "fg_cx" in look and "fg_cy" in look:
+            return float(look["fg_cx"]), float(look["fg_cy"])
+        return float(look.get("cx", 0.5)), float(look.get("cy", 0.5))
+
+    wipe_cands = []
+    for i in range(n - 1):
+        px0, py0 = _mass_pos(looks[i])
+        for j in range(i + 1, n):
+            dur = times[j] - times[i]
+            if dur > 0.70:
+                break
+            if dur < 0.25:
+                continue
+            peak_dk = max(float(looks[k].get("dk_all", 0.0)) for k in range(i, j + 1))
+            peak_fg = max(float(looks[k].get("fg_fill", 0.0)) for k in range(i, j + 1))
+            if peak_dk < 0.18 and peak_fg < 0.30:
+                continue
+            px1, py1 = _mass_pos(looks[j])
+            dx = px1 - px0
+            dy = py1 - py0
+            xs = [_mass_pos(looks[k])[0] for k in range(i, j + 1)]
+            ys = [_mass_pos(looks[k])[1] for k in range(i, j + 1)]
+            horiz = abs(dx) >= 0.35 and min(xs) < 0.5 < max(xs)
+            vert = abs(dy) >= 0.35 and min(ys) < 0.5 < max(ys)
+            if not horiz and not vert:
+                continue
+            if horiz and (not vert or abs(dx) >= abs(dy)):
+                direction = "right" if dx > 0 else "left"
+                disp = abs(dx)
+            else:
+                direction = "down" if dy > 0 else "up"
+                disp = abs(dy)
+            peak_mass = max(peak_dk, peak_fg)
+            score = 0.55 * min(1.0, disp / 0.65) + 0.45 * min(1.0, peak_mass / 0.55)
+            wipe_cands.append({
+                "kind": "silhouette_wipe",
+                "t": round(times[i], 2),
+                "end": round(min(seconds, times[j]) if seconds > 0 else times[j], 2),
+                "anchor_xy": [round(sum(xs) / len(xs), 3), round(sum(ys) / len(ys), 3)],
+                "score": round(min(1.0, max(0.0, score)), 3),
+                "direction": direction,
+            })
+    raw_cues.extend(_dedup_cues(wipe_cands))
+
+    # 4. negative_space: >= 1.2 s clean dark/uniform backdrop with clear foreground subject.
+    ns_cands = []
+    run_start = None
+    for idx in range(n + 1):
+        match = False
+        if idx < n:
+            lk = looks[idx]
+            dk_all = float(lk.get("dk_all", 0.0))
+            y_val = float(lk.get("y", 0.0))
+            contrast = float(lk.get("contrast", 0.0))
+            fg_fill = float(lk.get("fg_fill", 0.0))
+            bg_ok = dk_all >= 0.45 or (y_val < 55.0 and contrast >= 22.0)
+            fg_ok = 0.06 <= fg_fill <= 0.48 and contrast >= 20.0
+            match = bg_ok and fg_ok
+        if match:
+            if run_start is None:
+                run_start = idx
+        elif run_start is not None:
+            end_idx = idx - 1
+            dur = times[end_idx] - times[run_start]
+            if dur >= 1.2:
+                span = looks[run_start:end_idx + 1]
+                mean_bg = _avg([max(float(lk.get("dk_all", 0.0)), 0.50 if float(lk.get("y", 0.0)) < 55.0 else 0.0) for lk in span])
+                mean_c = _avg([float(lk.get("contrast", 0.0)) for lk in span])
+                ax = _avg([float(lk.get("fg_cx", lk.get("cx", 0.5))) for lk in span], 0.5)
+                ay = _avg([float(lk.get("fg_cy", lk.get("cy", 0.5))) for lk in span], 0.5)
+                score = 0.45 * min(1.0, dur / 2.5) + 0.30 * min(1.0, mean_bg / 0.70) + 0.25 * min(1.0, mean_c / 45.0)
+                ns_cands.append({
+                    "kind": "negative_space",
+                    "t": round(times[run_start], 2),
+                    "end": round(min(seconds, times[end_idx]) if seconds > 0 else times[end_idx], 2),
+                    "anchor_xy": [round(ax, 3), round(ay, 3)],
+                    "score": round(min(1.0, max(0.0, score)), 3),
+                    "direction": None,
+                })
+            run_start = None
+    raw_cues.extend(_dedup_cues(ns_cands))
+
+    raw_cues.sort(key=lambda c: (-c["score"], c["t"]))
+    return raw_cues
+
+
 def card_from_samples(samples, seconds):
     seconds = float(seconds or 0)
     if not samples:
@@ -447,6 +767,7 @@ def card_from_samples(samples, seconds):
             "shots": [{"t": 0.0, "end": round(seconds, 2), "technique": "hold",
                        "energy": 0.0, "dx": 0, "dy": 0}],
             "handles": [], "dead": [{"t": 0.0, "end": round(seconds, 2)}],
+            "portals": [],
         }
     dead = dead_ranges(samples, seconds)
     cuts = shot_cuts(samples, seconds)
@@ -495,6 +816,7 @@ def card_from_samples(samples, seconds):
         "shots": shots,
         "handles": slim,
         "dead": dead,
+        "portals": detect_portal_cues(samples, seconds),
     }
 
 
@@ -516,7 +838,7 @@ def cache_path(clip_path):
     return Path(DEFAULT) / entry["id"] / "handles.json"
 
 
-def load_card(clip_path):
+def load_card(clip_path, allow_legacy=False):
     path = cache_path(clip_path)
     if not path or not path.is_file():
         return None
@@ -524,7 +846,10 @@ def load_card(clip_path):
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return None
-    if data.get("schema") != HANDLES or data.get("handles") is None:
+    schema = data.get("schema")
+    if schema != HANDLES and not (allow_legacy and schema == 3):
+        return None
+    if data.get("handles") is None:
         return None
     source = Path(clip_path)
     if source.is_file() and data.get("size") not in (None, source.stat().st_size):
@@ -554,24 +879,38 @@ def save_features(clip_path, samples):
     slim = []
     for item in samples:
         look = item.get("look") or {}
+        slim_look = {key: round(float(look.get(key, 0)), 3) for key in (
+            "y", "cx", "cy", "contrast", "r", "g", "b", "fill",
+            "fg_cx", "fg_cy", "fg_fill", "bg_r", "bg_g", "bg_b",
+            "act_fill", "act_cx", "act_cy", "blob",
+            "dk_in", "dk_all", "dk_bdr", "dk_cx", "dk_cy", "br_all")}
+        raw_grid = look.get("fg_grid")
+        slim_look["fg_grid"] = (
+            [[int(v) for v in cell[:4]] for cell in raw_grid]
+            if isinstance(raw_grid, list) and len(raw_grid) == 12
+            else [list(c) for c in _EMPTY_FG_GRID]
+        )
+        raw_eoh = look.get("eoh")
+        slim_look["eoh"] = (
+            [round(float(v), 3) for v in raw_eoh]
+            if isinstance(raw_eoh, list) and len(raw_eoh) == 8
+            else list(_EMPTY_EOH)
+        )
         slim.append({
             "t": item["t"],
             "hold": bool(item.get("hold")),
-            "look": {key: round(float(look.get(key, 0)), 3) for key in (
-                "y", "cx", "cy", "contrast", "r", "g", "b", "fill",
-                "fg_cx", "fg_cy", "fg_fill", "bg_r", "bg_g", "bg_b",
-                "act_fill", "act_cx", "act_cy", "blob")},
+            "look": slim_look,
             "move": _round_move(item.get("move") or {}),
-            "camera": _round_move(item.get("camera") or {}),
+            "camera": _round_move_cam(item.get("camera") or {}),
             "subject": _round_move(item.get("subject") or {}),
         })
     source = Path(clip_path)
-    payload = {"schema": 9, "size": source.stat().st_size, "samples": slim}
+    payload = {"schema": MOTION_SCHEMA, "size": source.stat().st_size, "samples": slim}
     (folder / "motion.json").write_text(json.dumps(payload), encoding="utf-8")
 
 
-def load_features(clip_path):
-    """Return schema-9 motion samples if current and containing blob scale data."""
+def load_features(clip_path, allow_legacy=False):
+    """Return schema-10 motion samples (with blob+fg_grid), or schema-9 when allow_legacy=True."""
     entry = lookup(clip_path)
     if not entry:
         return None
@@ -582,7 +921,8 @@ def load_features(clip_path):
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return None
-    if data.get("schema") != 9:
+    schema = data.get("schema")
+    if schema != MOTION_SCHEMA and not (allow_legacy and schema == 9):
         return None
     source = Path(clip_path)
     try:
@@ -592,6 +932,8 @@ def load_features(clip_path):
         return None
     samples = data.get("samples") or []
     look = (samples[0].get("look") or {}) if samples else {}
+    if schema == MOTION_SCHEMA:
+        return samples if ("blob" in look and "fg_grid" in look) else None
     return samples if "blob" in look else None
 
 
@@ -1687,6 +2029,30 @@ def story_segments(samples, seconds, card=None, moments=None, max_segments=None,
                 t_out = max(t_in, span["t"])
         return t_in, t_out
 
+    def _moment_meta(m):
+        m = m or {}
+        raw_apex = m.get("apex_t")
+        apex_t = None
+        if raw_apex is not None:
+            try:
+                apex_t = round(float(raw_apex), 2)
+            except (TypeError, ValueError):
+                apex_t = None
+        raw_portal = m.get("portal_hint")
+        portal_hint = raw_portal if isinstance(raw_portal, (dict, str)) else ""
+        return {
+            "moment_id": str(m.get("id") or ""),
+            "action": str(m.get("action") or ""),
+            "mood": str(m.get("mood") or ""),
+            "tags": [str(x).strip().lower() for x in (m.get("tags") or []) if str(x).strip()],
+            "importance": round(min(1.0, max(0.0, float(m.get("importance") or 0.0))), 3),
+            "moment_role": str(m.get("role") or ""),
+            "apex_t": apex_t,
+            "motifs": [str(x).strip().lower() for x in (m.get("motifs") or []) if str(x).strip()],
+            "camera_axis": str(m.get("camera_axis") or ""),
+            "portal_hint": portal_hint,
+        }
+
     def make_seg(t_in, t_out, source, phase="", technique="", kinetic_q=None,
                  peak_offset=None, peak_strength=None, moment=None):
         t_in = round(max(0.0, float(t_in)), 2)
@@ -1713,8 +2079,6 @@ def story_segments(samples, seconds, card=None, moments=None, max_segments=None,
                 phase = "hold" if k_q < 0.25 else "follow"
             else:
                 phase = "follow"
-        m = moment or {}
-        tags = [str(x).strip().lower() for x in (m.get("tags") or []) if str(x).strip()]
         return {
             "in": t_in,
             "out": t_out,
@@ -1727,12 +2091,7 @@ def story_segments(samples, seconds, card=None, moments=None, max_segments=None,
             "peak_offset": round(float(peak_offset), 2),
             "peak_strength": round(float(peak_strength), 3),
             "source": source,
-            "moment_id": str(m.get("id") or ""),
-            "action": str(m.get("action") or ""),
-            "mood": str(m.get("mood") or ""),
-            "tags": tags,
-            "importance": round(min(1.0, max(0.0, float(m.get("importance") or 0.0))), 3),
-            "moment_role": str(m.get("role") or ""),
+            **_moment_meta(moment),
         }
 
     # Normalize vision moments for extraction and cross-annotation.
@@ -1895,12 +2254,7 @@ def story_segments(samples, seconds, card=None, moments=None, max_segments=None,
                     if key > best_key:
                         best_key, best_m = key, m
             if best_m is not None:
-                seg["moment_id"] = str(best_m.get("id") or "")
-                seg["action"] = str(best_m.get("action") or "")
-                seg["mood"] = str(best_m.get("mood") or "")
-                seg["tags"] = [str(x).strip().lower() for x in (best_m.get("tags") or []) if str(x).strip()]
-                seg["importance"] = round(min(1.0, max(0.0, float(best_m.get("importance") or 0.0))), 3)
-                seg["moment_role"] = str(best_m.get("role") or "")
+                seg.update(_moment_meta(best_m))
             candidates.append(seg)
 
     # Annotate visual_shot segments with overlapping moment metadata as well.
@@ -1918,12 +2272,7 @@ def story_segments(samples, seconds, card=None, moments=None, max_segments=None,
                 if key > best_key:
                     best_key, best_m = key, m
         if best_m is not None:
-            seg["moment_id"] = str(best_m.get("id") or "")
-            seg["action"] = str(best_m.get("action") or "")
-            seg["mood"] = str(best_m.get("mood") or "")
-            seg["tags"] = [str(x).strip().lower() for x in (best_m.get("tags") or []) if str(x).strip()]
-            seg["importance"] = round(min(1.0, max(0.0, float(best_m.get("importance") or 0.0))), 3)
-            seg["moment_role"] = str(best_m.get("role") or "")
+            seg.update(_moment_meta(best_m))
 
     # Deduplicate with IoU >= 0.65 (prefer moment-anchored and higher importance).
     candidates.sort(key=lambda item: (

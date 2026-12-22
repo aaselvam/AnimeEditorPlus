@@ -13,6 +13,7 @@ from .library import lookup
 from .media import ffmpeg_run
 
 MODEL = "clip-vit-b-32"
+EMBED_SCHEMA = 2
 ROLES = {"enter", "peak", "impact", "exit"}
 # Labels on almost every sakuga post. They do not say how two shots differ.
 STOP_TAGS = {
@@ -82,6 +83,8 @@ def load_record(source):
         return None
     if data.get("model") not in (None, MODEL):
         return None
+    if data.get("schema") not in (None, 1, 2):
+        return None
     handles = []
     for handle in data.get("handles") or []:
         vector = handle.get("vector")
@@ -91,7 +94,11 @@ def load_record(source):
             when = round(float(handle.get("t", 0)), 2)
         except (TypeError, ValueError):
             continue
-        handles.append({"t": when, "role": handle.get("role") or "", "vector": vector})
+        entry = {"t": when, "role": handle.get("role") or "", "vector": vector}
+        fg_vector = handle.get("fg_vector")
+        if fg_vector:
+            entry["fg_vector"] = fg_vector
+        handles.append(entry)
     return {"id": data.get("id"), "tags": _tag_list(data.get("tags")), "handles": handles}
 
 
@@ -161,6 +168,28 @@ def nearest_vector(track, when, roles=None, slack=0.15):
     return found["vector"]
 
 
+def nearest_fg_vector(track, when, roles=None, slack=0.15):
+    """Return the foreground-crop vector at the cut frame, falling back to the global vector."""
+    handles = [item for item in (track or {}).get("vectors") or []
+               if item.get("fg_vector") or item.get("vector")]
+    pool = [item for item in handles if not roles or item.get("role") in roles] or handles
+    if not pool or when is None:
+        return None
+    found = min(pool, key=lambda item: abs(float(item.get("t", 0)) - float(when)))
+    if abs(float(found.get("t", 0)) - float(when)) > slack:
+        return None
+    return found.get("fg_vector") or found.get("vector")
+
+
+def foreground_similarity(left, right, out_t, in_t):
+    """Cosine similarity of touching handle foreground-crop vectors, falling back to global."""
+    out_v = nearest_fg_vector(left, out_t, {"peak", "exit", "impact"})
+    in_v = nearest_fg_vector(right, in_t, {"enter", "peak", "impact"})
+    if not out_v or not in_v:
+        return None
+    return cosine(out_v, in_v)
+
+
 def tag_jaccard(left, right):
     a = set((left or {}).get("distinctive") or [])
     b = set((right or {}).get("distinctive") or [])
@@ -171,19 +200,26 @@ def tag_jaccard(left, right):
 
 
 def visual_cost(left, right, out_t, in_t):
-    """Lower is better. Tag overlap leads; cosine similarity breaks the tie. 0 without data."""
+    """Lower is better. Tag overlap nudges; foreground-weighted similarity leads. 0 without data."""
     cost = 0.0
     overlap = tag_jaccard(left, right)
     if overlap is not None:
         # Tags are a nudge. Motion at the cut decides the join.
         cost += 2 * (1 - overlap)
+    fg_sim = foreground_similarity(left, right, out_t, in_t)
     out_v = nearest_vector(left, out_t, {"peak", "exit", "impact"})
     in_v = nearest_vector(right, in_t, {"enter", "peak", "impact"})
-    if out_v and in_v:
-        sim = cosine(out_v, in_v)
+    global_sim = cosine(out_v, in_v) if (out_v and in_v) else None
+    if fg_sim is not None and global_sim is not None:
+        sim = 0.65 * fg_sim + 0.35 * global_sim
+    elif fg_sim is not None:
+        sim = fg_sim
+    else:
+        sim = global_sim
+    if sim is not None:
         cost += 14 * (1 - sim)
         # Near-duplicate frames are the eye/hand/shape matches a flow cut wants.
-        if sim >= 0.82:
+        if sim >= 0.80:
             cost -= 6
     return cost
 
@@ -280,19 +316,62 @@ def _load_clip():
     return model, preprocess, torch, Image
 
 
-def _encode_images(model, preprocess, torch, image_cls, paths):
-    """Batch up to 8 handle frames into a single CPU CLIP forward pass."""
+def _handle_center(handle):
+    """Extract normalized foreground center (fg_cx, fg_cy) with fallback to (cx, cy) or frame center."""
+    cx = handle.get("fg_cx")
+    cy = handle.get("fg_cy")
+    if cx is None:
+        cx = handle.get("cx")
+    if cy is None:
+        cy = handle.get("cy")
+    try:
+        return (
+            0.5 if cx is None else max(0.0, min(1.0, float(cx))),
+            0.5 if cy is None else max(0.0, min(1.0, float(cy))),
+        )
+    except (TypeError, ValueError):
+        return (0.5, 0.5)
+
+
+def _crop_foreground(image, center=(0.5, 0.5), ratio=0.6):
+    """Return a clamped 60% crop centered around the handle's subject coordinates."""
+    w, h = image.size
+    crop_w = max(1, round(w * ratio))
+    crop_h = max(1, round(h * ratio))
+    cx, cy = center
+    try:
+        cx = max(0.0, min(1.0, float(cx)))
+        cy = max(0.0, min(1.0, float(cy)))
+    except (TypeError, ValueError):
+        cx, cy = 0.5, 0.5
+    left = max(0, min(w - crop_w, round(cx * w - crop_w / 2)))
+    top = max(0, min(h - crop_h, round(cy * h - crop_h / 2)))
+    return image.crop((left, top, left + crop_w, top + crop_h))
+
+
+def _encode_images(model, preprocess, torch, image_cls, paths, centers=None):
+    """Batch handle frames (and optional foreground crops) into a single CPU CLIP forward pass."""
     if not paths:
-        return []
+        return ([], []) if centers is not None else []
     tensors = []
-    for path in paths:
+    fg_tensors = []
+    with_fg = centers is not None
+    for idx, path in enumerate(paths):
         with image_cls.open(path) as opened:
-            tensors.append(preprocess(opened.convert("RGB")))
-    batch = torch.stack(tensors, dim=0)
+            rgb = opened.convert("RGB")
+            tensors.append(preprocess(rgb))
+            if with_fg:
+                center = centers[idx] if idx < len(centers) else (0.5, 0.5)
+                fg_tensors.append(preprocess(_crop_foreground(rgb, center)))
+    batch = torch.stack(tensors + fg_tensors if with_fg else tensors, dim=0)
     with torch.no_grad():
         feats = model.encode_image(batch)
         feats = feats / feats.norm(dim=-1, keepdim=True).clamp(min=1e-8)
-    return [[round(float(value), 5) for value in row] for row in feats.tolist()]
+    rows = [[round(float(value), 5) for value in row] for row in feats.tolist()]
+    if not with_fg:
+        return rows
+    split = len(paths)
+    return rows[:split], rows[split:]
 
 
 def _remember_embeds(root, idents, clip_dir):
@@ -366,18 +445,22 @@ def encode_folder(clip_dir, ffmpeg, allow_low=True, force=False, root=None):
                     frame_path = frame_dir / f"f{h_idx}.jpg"
                     _extract_frame(ffmpeg, prepared, handle["t"], frame_path)
                     frame_paths.append(frame_path)
-                encoded_vecs = _encode_images(model, preprocess, torch, image_cls, frame_paths)
+                centers = [_handle_center(handle) for handle in handles]
+                full_vecs, fg_vecs = _encode_images(
+                    model, preprocess, torch, image_cls, frame_paths, centers=centers)
                 vectors = [
                     {
                         "t": round(float(handle["t"]), 2),
                         "role": handle["role"],
                         "vector": vec,
+                        "fg_vector": fg_vec,
                     }
-                    for handle, vec in zip(handles, encoded_vecs)
+                    for handle, vec, fg_vec in zip(handles, full_vecs, fg_vecs)
                 ]
                 clip_id = int(source.stem) if source.stem.isdigit() else source.stem
                 source_stamp, prepared_stamp = source.stat(), prepared.stat()
                 payload = {
+                    "schema": EMBED_SCHEMA,
                     "id": clip_id,
                     "model": MODEL,
                     "tags": read_sidecar_tags(source),

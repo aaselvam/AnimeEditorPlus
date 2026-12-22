@@ -1,6 +1,6 @@
 # Render, looks, and the older assembler
 
-Files: `src/editor/render.py`, `src/editor/looks.py`, `src/editor/edit.py`
+Files: `src/editor/render.py`, `src/editor/looks.py`, `src/editor/velocity.py`, `src/editor/transitions.py`, `src/editor/compositor.py`, `src/editor/finishing.py`, `src/editor/edit.py`
 
 ## Looks, transitions, and speed scaling
 
@@ -14,7 +14,17 @@ Transitions are quick (2–6 frames, `0.08–0.25s`) and include hard cut, match
 
 Clip-entry accents use cubic/quadratic easing (`zoom_settle`, `zoom_punch`, `impact_shake`, `exposure_pop`, `slow_push`, `punch_in`, `punch_out`).
 
-Speed scaling presets (`SPEED_PRESETS`) cover both constant speed scales (`fast_125`, `fast_140`, `fast_165`, `slow_80`) and eased piecewise speed ramps (`ramp_out`, `ramp_in`, `ramp_inout`, `impact_slowmo`, `beat_burst`). `shot_filter` applies a single-pass monotonic `setpts` expression before `fps=24`, then scales/crops to 1920×1080 and applies entry accents, directional blur, or edge treatments (`warm`, `bright`, `glitch`).
+`velocity.py` provides C1-smooth cubic Hermite time-remapping splines (`whip_u_curve`, `apex_lock_ramp`, `beat_pulse_ramp`, `riser_accel`, `dramatic_slowmo_drop`) with exact integral conservation between `[min_rate, max_rate]`. Speed scaling presets (`SPEED_PRESETS`) also remain supported for backward compatibility. `shot_filter` applies a single-pass monotonic `setpts` expression before `fps=24`, uses `minterpolate` motion blending on slow-mo ranges and `tmix` shutter blur on fast whip spans, then scales/crops to 1920×1080 and applies entry accents, directional blur, or edge treatments (`warm`, `bright`, `glitch`).
+
+## Localized micro-bridges & V2 compositor
+
+`transitions.py` renders localized micro-bridge FFmpeg filter graphs directly across the touching shot slices (`build_bridge_graph`, `render_bridge`) for whips, whip zooms, spins, shakes, flashes/leaks, glitches, dissolves, dips, and slides—with zero fake `xfade` placeholders.
+
+`compositor.py` composites bounded V2 overlap windows (`0.17–1.5s`) between two encoded shot slices for `luma_portal_dark`, `luma_portal_bright`, `double_exposure`, `silhouette_wipe`, and `echo_burst`.
+
+## Finishing pass
+
+`finishing.py` runs a single linear O(N) Adjustment Clip pass (`build_adjustment_graph`, `apply_adjustment_pass`) after concatenation: per-shot pre-normalization, curves S-curve, split-tone color balance, downscaled highlight halation/bloom, lineart unsharp, fine grain, vignette, beat-reactive micro-exposure drop pulses, and static `cinema_235` or per-frame `dynamic` letterbox bars. Available `ADJUSTMENT_LOOKS` include `cyberpunk_neon`, `cinema_halation`, `dark_trance`, `dream_romance`, `ember`, `ink`, `heat`, `night`, `bloom`, and `native`.
 
 ## Shot encode
 
@@ -22,7 +32,7 @@ Speed scaling presets (`SPEED_PRESETS`) cover both constant speed scales (`fast_
 
 ## Join
 
-`join` partitions shots into contiguous clusters connected by `xfade` transitions (`cluster_ranges`). Hard-cut shots stay standalone size-1 clusters (zero re-encodes). Multi-shot transition clusters run `xfade` strictly across the shots in that small cluster, never over the entire timeline built so far. All resulting segments are concatenated in linear time with FFmpeg's concat demuxer (`-f concat -safe 0 -c copy`).
+`join` partitions shots into contiguous clusters connected by localized micro-bridges or V2 composites (`cluster_ranges`). Hard-cut shots stay standalone size-1 clusters (zero re-encodes). Multi-shot clusters render strictly across their touching overlap frames, never over the entire timeline built so far. All resulting segments are concatenated in linear time with FFmpeg's concat demuxer (`-f concat -safe 0 -c copy`), followed by the single-pass `finishing.py` Adjustment Clip pass when enabled.
 
 Intermediate cluster files and `shots/shot-*.mp4` are removed once `edit.mp4` is written (`keep_shots=False` by default). For direct callers passing ungraded shots (`already_graded=False`), `join` still supports a single final linear grade pass.
 

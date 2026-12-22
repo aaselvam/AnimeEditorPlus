@@ -1,0 +1,39 @@
+{
+	Tools = ordered() {
+		AEP_DreamRomance = GroupOperator {
+			Inputs = ordered() {
+				MainInput1 = InstanceInput { SourceOp = "Grade", Source = "Input", },
+			},
+			Outputs = { MainOutput1 = InstanceOutput { SourceOp = "Halation", Source = "Output", } },
+			ViewInfo = GroupInfo { Pos = { 0, 0 } },
+			Tools = ordered() {
+				Grade = BrightnessContrast { Inputs = {
+					Contrast = Input { Value = 0.04, },
+					Saturation = Input { Value = 1.08, },
+					Gain = Input { Value = 1.03, },
+					Gamma = Input { Value = 1.05, },
+					Lift = Input { Value = 0.02, },
+				}, ViewInfo = OperatorInfo { Pos = { 0, 0 } }, },
+				Tone = ColorGain { Inputs = {
+					Input = Input { SourceOp = "Grade", Source = "Output", },
+					GainRed = Input { Value = 1.08, },
+					GainGreen = Input { Value = 1.04, },
+					GainBlue = Input { Value = 0.97, },
+					LiftRed = Input { Value = 0.03, },
+					LiftGreen = Input { Value = 0.01, },
+					LiftBlue = Input { Value = 0.0, },
+				}, ViewInfo = OperatorInfo { Pos = { 120, 0 } }, },
+				Halation = SoftGlow { Inputs = {
+					Input = Input { SourceOp = "Tone", Source = "Output", },
+					Threshold = Input { Value = 0.52, },
+					Gain = Input { Value = 1.15, },
+					XGlowSize = Input { Value = 24.0, },
+					RedScale = Input { Value = 1.2, },
+					GreenScale = Input { Value = 1.08, },
+					BlueScale = Input { Value = 0.96, },
+				}, ViewInfo = OperatorInfo { Pos = { 240, 0 } }, },
+			},
+		}
+	},
+	ActiveTool = "AEP_DreamRomance"
+}

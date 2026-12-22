@@ -8,9 +8,45 @@ from pathlib import Path
 from .library import DEFAULT, load, lookup, save
 from .media import ffmpeg_run
 
-STORY = 2
+STORY = 3
 
 VALID_ROLES = {"establishing", "setup", "build", "climax", "payoff", "breather"}
+MOTIF_VOCAB = (
+    "eyes_closeup",
+    "mouth_open",
+    "hands_gesture",
+    "blade_arc",
+    "flame_fire",
+    "chains_ribbons",
+    "silhouette_moon",
+    "grin_smile",
+    "hair_whip",
+    "hud_screen",
+    "explosion_cloud",
+    "falling_drop",
+    "energy_beam",
+    "portrait_face",
+    "kiss_contact",
+)
+CAMERA_AXES = (
+    "zoom_in",
+    "zoom_out",
+    "pan_left",
+    "pan_right",
+    "tilt_up",
+    "tilt_down",
+    "spin",
+    "static",
+)
+PORTAL_HINTS = (
+    "dark_cavity",
+    "bright_blast",
+    "foreground_wipe",
+    "double_exposure_friendly",
+    "none",
+)
+VALID_CAMERA_AXES = set(CAMERA_AXES)
+VALID_PORTAL_HINTS = set(PORTAL_HINTS)
 _TAG_CLEAN = re.compile(r"[^a-z0-9]+")
 
 
@@ -48,6 +84,147 @@ def _norm_role(role, default="build"):
 def _norm_mood(mood, default="neutral"):
     text = _norm_tag(mood)
     return text or default
+
+
+def _norm_motifs(raw_motifs, limit=6):
+    return _norm_tags(raw_motifs)[:limit]
+
+
+def _norm_camera_axis(value, default="static"):
+    text = _norm_tag(value)
+    return text if text in VALID_CAMERA_AXES else default
+
+
+def _norm_portal_hint(value, default="none"):
+    text = _norm_tag(value)
+    return text if text in VALID_PORTAL_HINTS else default
+
+
+def _norm_apex_t(raw_apex, t, end):
+    lo = float(t)
+    hi = max(lo, float(end))
+    if raw_apex is not None:
+        try:
+            val = float(raw_apex)
+            if math.isfinite(val):
+                return round(_clamp(val, lo, hi), 2)
+        except (TypeError, ValueError):
+            pass
+    return round((lo + hi) * 0.5, 2)
+
+
+def _norm_portal_kind(raw_kind):
+    text = _norm_tag(raw_kind)
+    if not text:
+        return "none"
+    if text in VALID_PORTAL_HINTS:
+        return text
+    if any(tok in text for tok in ("dark", "cavity", "mouth", "shadow", "void")):
+        return "dark_cavity"
+    if any(tok in text for tok in ("bright", "blast", "flash", "white", "bloom", "beam")):
+        return "bright_blast"
+    if any(tok in text for tok in ("wipe", "foreground", "silhouette", "occluder")):
+        return "foreground_wipe"
+    if any(tok in text for tok in ("double", "exposure", "soft")):
+        return "double_exposure_friendly"
+    return "none"
+
+
+def _infer_camera_axis(window):
+    zooms, rolls, dxs, dys = [], [], [], []
+    for item in window or []:
+        cam = item.get("camera")
+        if not isinstance(cam, dict):
+            continue
+        z = cam.get("zoom")
+        if isinstance(z, (int, float)) and not isinstance(z, bool) and math.isfinite(z):
+            zf = float(z)
+            if 0.5 <= zf <= 1.5:
+                zf -= 1.0
+            zooms.append(zf)
+        r = cam.get("roll")
+        if isinstance(r, (int, float)) and not isinstance(r, bool) and math.isfinite(r):
+            rolls.append(float(r))
+        dx = cam.get("dx")
+        if isinstance(dx, (int, float)) and not isinstance(dx, bool) and math.isfinite(dx):
+            dxs.append(float(dx))
+        dy = cam.get("dy")
+        if isinstance(dy, (int, float)) and not isinstance(dy, bool) and math.isfinite(dy):
+            dys.append(float(dy))
+    if not (zooms or rolls or dxs or dys):
+        return "static"
+    mean_z = sum(zooms) / len(zooms) if zooms else 0.0
+    mean_r = sum(rolls) / len(rolls) if rolls else 0.0
+    mean_dx = sum(dxs) / len(dxs) if dxs else 0.0
+    mean_dy = sum(dys) / len(dys) if dys else 0.0
+    candidates = [
+        (abs(mean_z) / 0.02, "zoom_in" if mean_z > 0 else "zoom_out"),
+        (abs(mean_r) / 0.02, "spin"),
+        (abs(mean_dx) / 1.5, "pan_right" if mean_dx > 0 else "pan_left"),
+        (abs(mean_dy) / 1.5, "tilt_down" if mean_dy > 0 else "tilt_up"),
+    ]
+    strength, axis = max(candidates, key=lambda pair: pair[0])
+    return axis if strength >= 1.0 else "static"
+
+
+def _infer_portal_hint(track, start, end):
+    portals = ((track or {}).get("card") or {}).get("portals") or []
+    if not isinstance(portals, (list, tuple)):
+        return "none"
+    best_hint = "none"
+    best_score = -1.0
+    for p in portals:
+        if not isinstance(p, dict):
+            continue
+        hint = _norm_portal_kind(p.get("hint") or p.get("kind") or p.get("type") or p.get("portal"))
+        if hint == "none":
+            continue
+        pt = p.get("t", p.get("start"))
+        pend = p.get("end", pt)
+        if pt is not None:
+            try:
+                pt_f = float(pt)
+                pend_f = float(pend if pend is not None else pt_f)
+            except (TypeError, ValueError):
+                continue
+            if pend_f < start - 0.15 or pt_f > end + 0.15:
+                continue
+        try:
+            score = float(p.get("score", p.get("strength", p.get("confidence", 0.5))) or 0.5)
+        except (TypeError, ValueError):
+            score = 0.5
+        if score > best_score:
+            best_score = score
+            best_hint = hint
+    return best_hint
+
+
+def _infer_local_motifs(window, tags, mag, contrast, y_max, portal_hint):
+    motifs = []
+    if "close_up" in set(tags or []):
+        motifs.append("portrait_face")
+    edges = []
+    for item in window or []:
+        look = item.get("look") or {}
+        for key in ("edge", "edges", "edge_density", "sharp"):
+            val = look.get(key)
+            if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val):
+                edges.append(float(val))
+                break
+    edge_peak = max(edges) if edges else 0.0
+    strong_edge = edge_peak >= 0.25 or contrast >= 40.0
+    if mag >= 18.0 and strong_edge:
+        if y_max >= 185.0 or portal_hint == "bright_blast":
+            motifs.append("energy_beam")
+            if mag >= 26.0 and contrast >= 48.0:
+                motifs.append("explosion_cloud")
+        else:
+            motifs.append("blade_arc")
+    if portal_hint == "dark_cavity":
+        motifs.append("mouth_open")
+    elif portal_hint == "bright_blast" and "energy_beam" not in motifs:
+        motifs.append("explosion_cloud")
+    return _norm_motifs(motifs)
 
 
 def _grid_dims(count):
@@ -362,18 +539,25 @@ def local_moments(track):
     samples = track.get("samples") or []
     seconds = float(track.get("seconds") or 0.0)
     if not samples:
+        portal_hint = _infer_portal_hint(track, 0.0, seconds)
+        motifs = _norm_motifs(["mouth_open"] if portal_hint == "dark_cavity"
+                              else ["explosion_cloud"] if portal_hint == "bright_blast" else [])
         return [{
             "id": "m1",
             "t": 0.0,
             "end": round(seconds, 2),
+            "apex_t": round(seconds * 0.5, 2),
             "action": "single shot",
             "mood": "calm",
             "tags": ["scene"],
+            "motifs": motifs,
+            "camera_axis": "static",
+            "portal_hint": portal_hint,
             "role": "setup",
             "importance": 0.3,
             "intensity": 0.3,
         }]
-    vcuts_fn, expr_fn, _sal_fn, _scuts_fn = _handles_helpers()
+    vcuts_fn, expr_fn, sal_fn, _scuts_fn = _handles_helpers()
     cuts = vcuts_fn(samples, seconds) if vcuts_fn else _fallback_cuts(samples, seconds)
     cuts = sorted(set([0.0] + [round(_clamp(float(c), 0.0, seconds), 2) for c in cuts] + [round(seconds, 2)]))
     if len(cuts) < 2:
@@ -381,6 +565,8 @@ def local_moments(track):
 
     expr_raw = expr_fn(samples) if expr_fn else _fallback_expressive(samples)
     expr_scores = _score_list(expr_raw, len(samples))
+    sal_raw = sal_fn(samples) if sal_fn else []
+    kin_scores = _kinetic_list(sal_raw, samples)
     moments = []
     for idx, (start, end) in enumerate(zip(cuts, cuts[1:]), 1):
         win_pairs = [(i, item) for i, item in enumerate(samples) if start <= float(item.get("t") or 0) < end]
@@ -393,7 +579,19 @@ def local_moments(track):
         contrast = sum(float((item.get("look") or {}).get("contrast") or 0) for item in window) / len(window)
         blob = max(float((item.get("look") or {}).get("blob") or 0) for item in window)
         fg_fill = max(float((item.get("look") or {}).get("fg_fill") or 0) for item in window)
+        y_max = max(float((item.get("look") or {}).get("y") or 0) for item in window)
         expr_peak = max((expr_scores[i] for i, _ in win_pairs), default=0.3)
+
+        def _apex_score(pair):
+            i, item = pair
+            y_val = _clamp(float((item.get("look") or {}).get("y") or 0.0) / 255.0, 0.0, 1.0)
+            mag_val = _clamp(float((item.get("move") or {}).get("mag") or 0.0) / 45.0, 0.0, 1.0)
+            return 0.40 * expr_scores[i] + 0.30 * max(kin_scores[i], mag_val) + 0.30 * y_val
+
+        _, apex_sample = max(win_pairs, key=_apex_score)
+        t_out = round(start, 2)
+        end_out = round(max(end, start + 0.2), 2)
+        apex_t = _norm_apex_t(apex_sample.get("t"), t_out, end_out)
 
         if abs(dx) < 2 and abs(dy) < 2:
             way = "holding"
@@ -404,21 +602,29 @@ def local_moments(track):
 
         role = "payoff" if mag >= 16 else "build" if mag >= 8 else "setup"
         mood, tags = _infer_local_mood_tags(window, mag, contrast, blob, fg_fill)
+        camera_axis = _infer_camera_axis(window)
+        portal_hint = _infer_portal_hint(track, t_out, end_out)
+        motifs = _infer_local_motifs(window, tags, mag, contrast, y_max, portal_hint)
         intensity = round(_clamp(mag / 24.0, 0.0, 1.0), 2)
         importance = round(_clamp(max(expr_peak, intensity * 0.8), 0.0, 1.0), 2)
         moments.append({
             "id": f"m{idx}",
-            "t": round(start, 2),
-            "end": round(max(end, start + 0.2), 2),
+            "t": t_out,
+            "end": end_out,
+            "apex_t": apex_t,
             "action": f"{role}, {way}",
             "mood": mood,
             "tags": tags,
+            "motifs": motifs,
+            "camera_axis": camera_axis,
+            "portal_hint": portal_hint,
             "role": role,
             "importance": importance,
             "intensity": intensity,
         })
         if len(moments) >= 12:
             moments[-1]["end"] = round(seconds, 2)
+            moments[-1]["apex_t"] = _norm_apex_t(moments[-1]["apex_t"], moments[-1]["t"], moments[-1]["end"])
             break
     return moments
 
@@ -466,13 +672,20 @@ def _normalize_moment(moment, idx, seconds, frame_map=None, id_prefix="m"):
         mid = raw_id
     else:
         mid = f"{id_prefix}{idx}"
+    t_out = round(t, 2)
+    end_out = round(end, 2)
+    apex_t = _norm_apex_t(moment.get("apex_t"), t_out, end_out)
     return {
         "id": mid,
-        "t": round(t, 2),
-        "end": round(end, 2),
+        "t": t_out,
+        "end": end_out,
+        "apex_t": apex_t,
         "action": str(moment.get("action", "") or "")[:200],
         "mood": _norm_mood(moment.get("mood"), "neutral"),
         "tags": _norm_tags(moment.get("tags")),
+        "motifs": _norm_motifs(moment.get("motifs")),
+        "camera_axis": _norm_camera_axis(moment.get("camera_axis"), "static"),
+        "portal_hint": _norm_portal_hint(moment.get("portal_hint"), "none"),
         "role": _norm_role(moment.get("role"), "build"),
         "importance": importance,
         "intensity": intensity,
@@ -492,13 +705,19 @@ def _normalize_legacy_story(data):
             continue
         imp_raw = item.get("importance")
         importance = round(_clamp(float(imp_raw if imp_raw is not None else max(0.35, intensity)), 0.0, 1.0), 2)
+        t_out = round(t, 2)
+        end_out = round(max(end, t + 0.1), 2)
         moments.append({
             "id": str(item.get("id") or f"m{i}"),
-            "t": round(t, 2),
-            "end": round(max(end, t + 0.1), 2),
+            "t": t_out,
+            "end": end_out,
+            "apex_t": _norm_apex_t(item.get("apex_t"), t_out, end_out),
             "action": str(item.get("action", "") or "")[:200],
             "mood": _norm_mood(item.get("mood"), "neutral"),
             "tags": _norm_tags(item.get("tags")),
+            "motifs": _norm_motifs(item.get("motifs")),
+            "camera_axis": _norm_camera_axis(item.get("camera_axis"), "static"),
+            "portal_hint": _norm_portal_hint(item.get("portal_hint"), "none"),
             "role": _norm_role(item.get("role"), "build"),
             "importance": importance,
             "intensity": intensity,
@@ -581,7 +800,7 @@ def load_story(clip_path, allow_legacy=False):
     except (OSError, json.JSONDecodeError):
         return None
     schema = data.get("schema")
-    if schema != STORY and not (allow_legacy and schema == 1):
+    if schema != STORY and not (allow_legacy and schema in (1, 2)):
         return None
     if not data.get("moments"):
         return None
@@ -667,7 +886,7 @@ def _dedupe_moments(moments):
 
 
 def watch_clips(tool, clips, tracks, work, see=None):
-    """Return a schema-2 story dict per clip. Vision is used when a caller is provided."""
+    """Return a schema-3 story dict per clip. Vision is used when a caller is provided."""
     work = Path(work)
     stories = []
     sheet_jobs = []
@@ -984,3 +1203,146 @@ def refine_moment_search(tool, clips, tracks, work, query, suspect_clips, finder
         save_story(clip.path, story)
 
     return found
+
+
+def pinpoint_apex(tool, clip, moment, work, find_fn):
+    """Pinpoint the exact peak frame (apex_t) of a moment on a 0.15s-spaced sheet.
+
+    Extracts up to 16 frames strictly over [max(0, t - 0.35), min(clip_sec, end + 0.35)]
+    (capped to a ~2.4 s span), calls find_fn(images, query, labels), and updates/returns
+    the refined apex_t rounded to 2 decimals and clamped to the clip.
+    """
+    if not isinstance(moment, dict):
+        return None
+    fallback = moment.get("apex_t")
+    try:
+        t0 = float(moment.get("t", 0.0) or 0.0)
+        t1 = float(moment.get("end", t0) or t0)
+        if t1 < t0:
+            t0, t1 = t1, t0
+    except (TypeError, ValueError):
+        return fallback
+
+    clip_sec = 0.0
+    try:
+        frames = float(getattr(clip, "frames", 0) or 0)
+        fps = float(getattr(clip, "fps", 0) or 0)
+        if frames > 0 and fps > 0:
+            clip_sec = frames / fps
+    except (TypeError, ValueError):
+        clip_sec = 0.0
+
+    if fallback is None:
+        mid = (t0 + t1) * 0.5
+        fallback = round(_clamp(mid, 0.0, clip_sec) if clip_sec > 0 else max(0.0, mid), 2)
+    else:
+        try:
+            fb_val = float(fallback)
+            if math.isfinite(fb_val):
+                fallback = round(_clamp(fb_val, 0.0, clip_sec) if clip_sec > 0 else max(0.0, fb_val), 2)
+            else:
+                fallback = round(_clamp((t0 + t1) * 0.5, 0.0, clip_sec) if clip_sec > 0 else max(0.0, (t0 + t1) * 0.5), 2)
+        except (TypeError, ValueError):
+            fallback = round(_clamp((t0 + t1) * 0.5, 0.0, clip_sec) if clip_sec > 0 else max(0.0, (t0 + t1) * 0.5), 2)
+
+    if not tool or not find_fn or not clip:
+        return fallback
+
+    try:
+        win_start = max(0.0, t0 - 0.35)
+        win_end = min(clip_sec, t1 + 0.35) if clip_sec > 0 else (t1 + 0.35)
+        max_span = 2.4
+        if win_end - win_start > max_span:
+            center = _clamp(float(fallback), win_start, win_end)
+            win_start = max(0.0, center - max_span * 0.5)
+            win_end = win_start + max_span
+            if clip_sec > 0 and win_end > clip_sec:
+                win_end = clip_sec
+                win_start = max(0.0, win_end - max_span)
+        if win_end < win_start:
+            return fallback
+
+        step = 0.15
+        safe_hi = max(0.0, clip_sec - 0.02) if clip_sec > 0 else win_end
+        raw_entries = []
+        cur = win_start
+        while cur <= win_end + 1e-6 and len(raw_entries) < 16:
+            ts = _clamp(cur, 0.0, safe_hi)
+            raw_entries.append({
+                "t": ts,
+                "shot_start": max(win_start, ts - step * 0.5),
+                "shot_end": min(win_end, ts + step * 0.5),
+            })
+            cur += step
+        if not raw_entries:
+            return fallback
+
+        descriptors = _format_frame_descriptors(raw_entries)
+        mid_slug = _norm_tag(moment.get("id") or "m") or "m"
+        sheet, _ = sheet_for(tool, clip, Path(work) / f"apex-{mid_slug}", descriptors)
+        images = [Path(sheet).read_bytes()]
+        rows, cols = _grid_dims(len(descriptors))
+        labels = [{
+            "clip": 1,
+            "seconds": round(clip_sec, 2) if clip_sec > 0 else round(win_end, 2),
+            "grid": f"{rows}x{cols}",
+            "frames": descriptors,
+        }]
+        action_text = str(moment.get("action") or "").strip()
+        hints = _norm_tags(list(moment.get("motifs") or []) + list(moment.get("tags") or []))
+        if action_text:
+            query = f"Exact peak apex frame of: {action_text}"[:120]
+        elif hints:
+            query = f"Exact peak apex frame of: {', '.join(hints[:4])}"[:120]
+        else:
+            query = "Exact peak apex frame"
+
+        raw_result = find_fn(images, query, labels)
+        hits = _parse_finder_hits(raw_result)
+        valid_hits = [h for h in hits if isinstance(h, dict)]
+        if not valid_hits:
+            return fallback
+
+        def _hit_rank(h):
+            try:
+                imp = float(h.get("importance", 0.5) or 0.5)
+            except (TypeError, ValueError):
+                imp = 0.5
+            has_apex = 1 if h.get("apex_t") is not None else 0
+            return (has_apex, imp)
+
+        best = max(valid_hits, key=_hit_rank)
+        frame_map = {int(f["idx"]): f for f in descriptors}
+        refined = None
+        if best.get("apex_t") is not None:
+            val = float(best["apex_t"])
+            if math.isfinite(val):
+                refined = val
+        if refined is None:
+            try:
+                fi = int(best["from_idx"]) if best.get("from_idx") is not None else None
+            except (TypeError, ValueError):
+                fi = None
+            try:
+                ti = int(best["to_idx"]) if best.get("to_idx") is not None else None
+            except (TypeError, ValueError):
+                ti = None
+            if fi is not None and fi in frame_map and ti is not None and ti in frame_map:
+                refined = (float(frame_map[fi]["t"]) + float(frame_map[ti]["t"])) * 0.5
+            elif fi is not None and fi in frame_map:
+                refined = float(frame_map[fi]["t"])
+            elif ti is not None and ti in frame_map:
+                refined = float(frame_map[ti]["t"])
+        if refined is None and best.get("t") is not None:
+            ht = float(best["t"])
+            hend = float(best.get("end", ht) or ht)
+            if math.isfinite(ht) and math.isfinite(hend):
+                refined = (ht + max(ht, hend)) * 0.5
+        if refined is None or not math.isfinite(refined):
+            return fallback
+
+        refined = round(_clamp(refined, 0.0, clip_sec) if clip_sec > 0 else max(0.0, refined), 2)
+        moment["apex_t"] = refined
+        return refined
+    except Exception:
+        return fallback
