@@ -1,23 +1,24 @@
-"""Build a versioned cut from a project folder: a song file plus a folder of clips.
+"""Build a versioned cut from a song and a footage folder.
 
-python -B -S build_project.py project2 "Polaris (Instrumental).m4a" sword_clips --seconds 20 --low --name POLARIS_SWORDS
+python -B -S build_project.py "Polaris (Instrumental).m4a" swords --seconds 20 --low --name POLARIS_SWORDS
 
-Song and clips are read from Documents/animeeditorplus_projects/_source/<project>/.
-Finished cuts are written to Documents/animeeditorplus_projects/<project>/.
+The song is read from Documents/animeeditorplus_projects/audio/.
+Clips are read from footage/<name>/. Clips that already have a description and
+embeddings are reused. Finished cuts are written to edits/.
 """
 import argparse
 import json
 import shutil
-import subprocess
 from array import array
 from pathlib import Path
 
-from src.editor import library, media
+from src.editor import library, limits, media, paths
 from src.editor.audio import RATE, analyze, suggest
 from src.editor.director import direct
+from src.editor.judge import review
+from src.editor.embed import read_sidecar_tags
+from src.editor.looks import STYLE_LOOK, STYLES
 from src.editor.render import render
-
-ROOT = Path.home() / "Documents" / "animeeditorplus_projects"
 
 
 def next_cut(folder, stem):
@@ -27,11 +28,45 @@ def next_cut(folder, stem):
     return folder / f"{stem}_{version}.mp4"
 
 
+def resolve_song(name):
+    path = Path(name)
+    if path.is_file():
+        return path
+    found = paths.AUDIO / name
+    if found.is_file():
+        return found
+    raise SystemExit(f"Put the song in {paths.AUDIO}")
+
+
+def resolve_clips(name):
+    path = Path(name)
+    if path.is_dir():
+        return path
+    found = paths.FOOTAGE / name
+    if found.is_dir():
+        return found
+    raise SystemExit(f"Put the clip folder in {paths.FOOTAGE}")
+
+
+def song_stamp(song):
+    info = song.stat()
+    return {"name": song.name, "size": info.st_size, "mtime": round(info.st_mtime, 3)}
+
+
 def decode(tool, song, work):
     raw = work / "song-12k.f32"
-    if not raw.is_file():
-        subprocess.run([str(tool), "-nostdin", "-y", "-v", "error", "-i", str(song), "-ac", "1",
-                        "-ar", str(RATE), "-f", "f32le", str(raw)], check=True, timeout=300)
+    stamp_path = work / "song-stamp.json"
+    mark = song_stamp(song)
+    current = {}
+    if stamp_path.is_file():
+        try:
+            current = json.loads(stamp_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            current = {}
+    if not raw.is_file() or current != mark:
+        media.ffmpeg_run([str(tool), "-nostdin", "-y", "-v", "error", "-i", str(song), "-ac", "1",
+                          "-ar", str(RATE), "-f", "f32le", str(raw)], check=True, timeout=300)
+        stamp_path.write_text(json.dumps(mark), encoding="utf-8")
     samples = array("f")
     samples.frombytes(raw.read_bytes())
     return samples
@@ -39,64 +74,90 @@ def decode(tool, song, work):
 
 def section(tool, song, start, seconds, work):
     dest = work / "song.wav"
-    subprocess.run([str(tool), "-nostdin", "-y", "-v", "error", "-ss", f"{start:.3f}", "-t", str(seconds),
-                    "-i", str(song), "-ac", "2", "-ar", "48000", "-c:a", "pcm_s16le", str(dest)],
-                   check=True, timeout=300)
+    media.ffmpeg_run([str(tool), "-nostdin", "-y", "-v", "error", "-ss", f"{start:.3f}", "-t", str(seconds),
+                      "-i", str(song), "-ac", "2", "-ar", "48000", "-c:a", "pcm_s16le", str(dest)],
+                     check=True, timeout=300)
     return dest
 
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("project")
     parser.add_argument("song")
     parser.add_argument("clips")
     parser.add_argument("--seconds", type=int, default=30)
     parser.add_argument("--start", type=float, help="Song start in seconds; defaults to the highlight.")
-    parser.add_argument("--low", action="store_true", help="Allow clips under 720p.")
+    parser.add_argument("--low", action="store_true", help="Allow new clips under 720p.")
+    parser.add_argument("--style", default="flow", choices=STYLES,
+                        help="flow, ink, leak, zoom, whip, or mix.")
+    parser.add_argument("--note", default="", help="The cut to make. Flow follows this, it does not replace it.")
     parser.add_argument("--name", default="edit")
+    parser.add_argument("--no-director", action="store_true",
+                        help="Skip the model and keep the ranked sequence.")
+    parser.add_argument("--review-joins", action="store_true",
+                        help="Write full-resolution outgoing/incoming join stills to work/<name>/joins/.")
     args = parser.parse_args()
+    try:
+        limits.arm()
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
+    print(limits.banner(), flush=True)
     tool = media.ffmpeg()
     if not tool:
         raise SystemExit("FFmpeg was not found.")
-    project = ROOT / args.project
-    source = ROOT / "_source" / args.project
-    work = ROOT / "_work" / args.project
+    song = resolve_song(args.song)
+    clip_dir = resolve_clips(args.clips)
+    paths.EDITS.mkdir(parents=True, exist_ok=True)
+    work = paths.WORK / args.name
     work.mkdir(parents=True, exist_ok=True)
-    song = source / args.song
-    clip_dir = source / args.clips
-    if not song.is_file() or not clip_dir.is_dir():
-        raise SystemExit(f"Put the song and clip folder in {source}")
-    clips, skipped = [], []
+    clips, skipped, seen = [], [], set()
     for path in sorted(clip_dir.iterdir()):
         if path.suffix.lower() not in media.VIDEO:
             continue
+        if library.unfinished(read_sidecar_tags(path)):
+            skipped.append(f"{path.name}: unfinished production material")
+            continue
+        mark = library.fingerprint(path)
+        if mark in seen:
+            skipped.append(f"{path.name}: same footage already in the pool")
+            continue
         try:
-            clips.append(library.admit(path, args.low, ROOT / "_library")[0])
+            clips.append(library.take(path, args.low, paths.LIBRARY)[0])
+            seen.add(mark)
         except ValueError as exc:
             skipped.append(f"{path.name}: {exc}")
     if not clips:
         raise SystemExit("No usable clips.\n" + "\n".join(skipped))
     samples = decode(tool, song, work)
-    beats = analyze(samples)["beats"]
+    heard = analyze(samples)
+    beats = heard["beats"]
     length = len(samples) / RATE
     start = args.start if args.start is not None else suggest(beats, length, args.seconds)
-    plan, report = direct(tool, clips, beats, args.seconds, start, work)
+    plan, report = direct(tool, clips, beats, args.seconds, start, work,
+                          heard.get("kicks"), heard.get("downbeats"), heard.get("bpm"),
+                          style=args.style, note=args.note, use_model=not args.no_director,
+                          save_joins=args.review_joins)
+    look = STYLE_LOOK[args.style]
     music = section(tool, song, start, args.seconds, work)
-    timeline, video, _ = render(work, clips, plan, music, args.seconds, f"{args.name} • {args.seconds}s")
-    final = next_cut(project, args.name)
+    timeline, video, _ = render(work, clips, plan, music, args.seconds,
+                                f"{args.name} • {args.seconds}s", look)
+    review(tool, video, plan, clips, report.get("tracks") or [], args.seconds, work)
+    final = next_cut(paths.EDITS, args.name)
     shutil.copy2(video, final)
     notes = {
-        "song": args.song, "start": start, "duration": args.seconds, "clips": len(clips),
+        "song": song.name, "start": start, "duration": args.seconds, "clips": len(clips),
+        "style": args.style, "look": look, "note": args.note,
+        "embeddings": report.get("embeddings", 0),
         "skipped": skipped, "shots": len(plan), "director": report["source"], "error": report["error"],
         "arc": report.get("arc", []),
-        "sequence": [{"at": item["start"], "clip": clips[item["excerpt"]["clip"] - 1].path.name[:60],
+        "sequence": [{"at": item["start"], "in": item["excerpt"]["start"],
+                      "clip": clips[item["excerpt"]["clip"] - 1].path.name[:60],
                       "transition": item["transition"], "effect": item["effect"]} for item in plan],
         "output": str(final), "xml": str(timeline),
     }
     (work / "edit-notes.json").write_text(json.dumps(notes, indent=2), encoding="utf-8")
     print(json.dumps({k: v for k, v in notes.items() if k != "sequence"}, indent=2))
     for item in notes["sequence"]:
-        print(f"{item['at']:6.2f}s  {item['transition']:<13} {item['effect']:<9} {item['clip']}")
+        print(f"{item['at']:6.2f}s  in {item['in']:5.2f}  {item['transition']:<13} {item['effect']:<9} {item['clip']}")
 
 
 if __name__ == "__main__":

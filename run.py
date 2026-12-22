@@ -3,6 +3,7 @@ import json
 import math
 import os
 import secrets
+import shutil
 import subprocess
 import threading
 import wave
@@ -14,15 +15,15 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
-from src.editor import audio, library, media
+from src.editor import audio, library, limits, media, paths
 from src.editor.director import direct
-from src.editor.edit import assemble
+from src.editor.judge import review
+from src.editor.looks import STYLE_LOOK, STYLES
 from src.editor.render import render
-from src.resolve.xml import export
 
 ROOT = Path(__file__).resolve().parent
 UI = ROOT / "src" / "app"
-OUT = Path.home() / "Documents" / "animeeditorplus_projects"
+OUT = paths.ROOT
 MAX_CLIP = 2 * 1024**3
 STATIC = {"/": ("index.html", "text/html; charset=utf-8"),
           "/app.js": ("app.js", "text/javascript; charset=utf-8"),
@@ -67,7 +68,9 @@ class Project:
         self.last_export = None
         self.last_video = None
         self.lock = threading.Lock()
-        self.library = self.master / "_library"
+        self.library = self.master / "library"
+        self.idents = set()
+        self.labels = set()
 
     def analyze(self, raw):
         samples = array("f", raw)
@@ -77,6 +80,27 @@ class Project:
         return {**self.analysis, "starts": {
             seconds: audio.suggest(info["beats"], length, seconds) for seconds in range(15, 61)}}
 
+    def remember(self, name, clip, entry=None):
+        entry = entry or {}
+        mark = entry.get("fingerprint") or (library.fingerprint(clip.path) if Path(clip.path).is_file() else "")
+        label = (name or entry.get("name") or Path(clip.path).name).lower()
+        size = entry.get("size") or (Path(clip.path).stat().st_size if Path(clip.path).is_file() else 0)
+        self.idents.update({mark, str(Path(clip.path).resolve())})
+        if entry.get("source"):
+            self.idents.add(str(Path(entry["source"]).resolve()))
+        for alias in entry.get("aliases") or []:
+            self.idents.add(str(Path(alias).resolve()))
+        self.labels.add((label, size))
+
+    def known_clip(self, path, name=None, entry=None):
+        path = Path(path)
+        mark = (entry or {}).get("fingerprint")
+        if not mark and path.is_file():
+            mark = library.fingerprint(path)
+        label = (name or path.name).lower()
+        size = path.stat().st_size if path.is_file() else 0
+        return (mark and mark in self.idents) or str(path.resolve()) in self.idents or (label, size) in self.labels
+
     def register(self, name, clip, entry=None):
         code = uid()
         self.clips[code] = clip
@@ -84,11 +108,15 @@ class Project:
         thumb = Path(entry["thumb"]) if entry.get("thumb") else None
         if thumb and thumb.is_file():
             self.thumbs[code] = thumb
-        return {"id": code, "name": name, "width": clip.width, "height": clip.height,
-                "seconds": clip.frames / clip.fps, "fps": round(clip.fps, 3),
-                "description": entry.get("description", ""),
-                "motion": entry.get("motion", 0),
-                "thumb": f"/thumb/{code}" if code in self.thumbs else ""}
+        self.remember(name, clip, entry)
+        row = {"id": code, "name": name, "width": clip.width, "height": clip.height,
+               "seconds": clip.frames / clip.fps, "fps": round(clip.fps, 3),
+               "description": entry.get("description", ""),
+               "motion": entry.get("motion", 0),
+               "thumb": f"/thumb/{code}" if code in self.thumbs else ""}
+        if entry.get("reused"):
+            row["cached"] = True
+        return row
 
     def add(self, name, write, allow_low=False):
         code = uid()
@@ -97,7 +125,13 @@ class Project:
         path = folder / f"{code}.mp4"
         try:
             write(path)
-            clip, entry = library.admit(path, allow_low, self.library)
+            if self.known_clip(path, name):
+                path.unlink(missing_ok=True)
+                raise ValueError("This clip is already added.")
+            clip, entry = library.admit(path, allow_low, self.library, name)
+            if self.known_clip(clip.path, entry.get("name") or name, entry):
+                path.unlink(missing_ok=True)
+                raise ValueError("This clip is already added.")
         except Exception:
             path.unlink(missing_ok=True)
             raise
@@ -108,22 +142,47 @@ class Project:
         folder = Path(folder)
         if not folder.is_dir():
             raise ValueError("Choose an existing folder of clips.")
-        files = sorted(p for p in folder.iterdir() if p.is_file() and p.suffix.lower() in media.VIDEO)
+        files = sorted((p for p in folder.iterdir() if p.is_file() and p.suffix.lower() in media.VIDEO),
+                       key=lambda path: (library.hashed_name(path.name), path.name.lower()))
         if not files:
             raise ValueError("No videos found in that folder.")
-        known = {clip.path.resolve() for clip in self.clips.values()}
-        clips, issues = [], []
+        clips, issues, skipped = [], [], 0
         for path in files:
             try:
-                clip, entry = library.admit(path, allow_low, self.library)
-                source = Path(entry["source"]).resolve()
-                if clip.path.resolve() not in known and source not in known:
-                    clips.append(self.register(path.name, clip, entry))
-                    known.add(clip.path.resolve())
-                    known.add(source)
+                if self.known_clip(path, path.name):
+                    skipped += 1
+                    continue
+                clip, entry = library.admit(path, allow_low, self.library, path.name)
+                if self.known_clip(path, path.name, entry) or self.known_clip(clip.path, entry.get("name"), entry):
+                    skipped += 1
+                    continue
+                clips.append(self.register(entry.get("name") or path.name, clip, entry))
             except ValueError as exc:
                 issues.append(f"{path.name}: {exc}")
-        return {"folder": str(folder), "clips": clips, "issues": issues}
+        return {"folder": str(folder), "clips": clips, "issues": issues, "skipped": skipped}
+
+    def load_ready(self):
+        """Add clips that already have a description and a playable file. Do not describe or encode them."""
+        found, skipped, issues = [], 0, []
+        entries, reasons = library.ready_report(self.library)
+        issues.extend(reasons)
+        for entry in entries:
+            label = entry.get("name") or Path(entry.get("source") or "clip").name
+            media_file = entry.get("prepared") or entry.get("source") or ""
+            if self.known_clip(media_file, label, entry):
+                skipped += 1
+                continue
+            try:
+                clip, stored = library.reuse(entry, True)
+            except ValueError as exc:
+                issues.append(f"{label}: {exc}")
+                continue
+            row = self.register(label, clip, stored)
+            row["cached"] = True
+            found.append(row)
+        if not found and not skipped and not issues:
+            issues.append("No described clips are in the library yet.")
+        return {"folder": "library", "clips": found, "issues": issues, "skipped": skipped}
 
     def action(self, route, data):
         if route == "/folder" and self.last_export:
@@ -134,7 +193,21 @@ class Project:
             if not folder:
                 return {"folder": "", "clips": [], "issues": []}
             return self.scan(folder, bool(data.get("low")))
+        if route == "/ready":
+            return self.load_ready()
+        if route == "/sakuga":
+            return self.download_sakuga(data)
         raise ValueError("Unknown operation.")
+
+    def download_sakuga(self, data):
+        """Save a small Sakugabooru batch, then add it like any other footage folder."""
+        from fetch_sakuga import collect
+
+        saved = collect(data.get("tags"), data.get("count", 10))
+        scanned = self.scan(saved["folder"], True)
+        scanned["downloaded"] = saved["count"]
+        scanned["query"] = saved["query"]
+        return scanned
 
     def generate(self, options, pcm):
         track = self.analysis
@@ -149,44 +222,44 @@ class Project:
             if code not in self.clips or not math.isfinite(motion):
                 raise ValueError("Reselect your footage.")
             clips.append(replace(self.clips[code], motion=motion))
-        mode = options["mode"]
+        style = options.get("style") if options.get("style") in STYLES else "flow"
+        note = " ".join(str(options.get("direction") or "").split())[:800]
+        look = STYLE_LOOK[style]
+        if not media.can_render():
+            raise ValueError("FFmpeg with libx264 is required to build a timeline.")
         dest = self.directory / f"edit-{uid()[:8]}"
         dest.mkdir(parents=True)
         music = dest / "song.wav"
         with wave.open(str(music), "wb") as output:
             output.setparams((2, 2, 48000, 0, "NONE", "not compressed"))
             output.writeframes(pcm)
-        if media.can_render() and mode != "off":
-            plan, report = direct(media.ffmpeg(), clips, track["beats"], seconds, start, dest)
-            timeline, video, shots = render(dest, clips, plan, music, seconds,
-                                            f"AnimeEditor+ • {seconds}s • {dest.name}")
-            finished = next_cut(self.master / "edits")
-            finished.write_bytes(video.read_bytes())
-            (dest / "director.json").write_text(json.dumps({
-                "source": report["source"], "error": report["error"],
-                "effects": sorted({item["effect"] for item in plan}),
-                "transitions": sorted({item["transition"] for item in plan}),
-                "joins": report.get("joins", [])[:12],
-                "output": str(finished),
-            }, indent=2), encoding="utf-8")
-            self.last_export = finished
-            self.last_video = finished
-            return {"path": str(finished), "video": str(finished), "shots": len(shots),
-                    "punches": sum(item["effect"] != "none" for item in plan),
-                    "director": report["source"],
-                    "transitions": sorted({item["transition"] for item in plan})}
-        shots = assemble(clips, track["beats"], start, seconds, mode != "off")
-        punches = sum(s.punch for s in shots)
-        if mode == "bake":
-            if not media.converters():
-                raise ValueError("Baked effects require the optional FFmpeg tools.")
-            shots = [media.bake(s, dest / f"impact-{i}.mp4") if s.punch else s
-                     for i, s in enumerate(shots)]
-        timeline = dest / "AnimeEditorPlus.xml"
-        export(timeline, shots, music, f"AnimeEditor+ • {seconds}s • {dest.name}")
-        self.last_export = timeline
-        self.last_video = None
-        return {"path": str(timeline), "shots": len(shots), "punches": punches}
+        plan, report = direct(media.ffmpeg(), clips, track["beats"], seconds, start, dest,
+                              track.get("kicks"), track.get("downbeats"), track.get("bpm"),
+                              style=style, note=note)
+        timeline, video, shots = render(dest, clips, plan, music, seconds,
+                                        f"AnimeEditor+ • {seconds}s • {dest.name}", look)
+        verdict = review(media.ffmpeg(), video, plan, clips, report.get("tracks") or [],
+                         seconds, dest)
+        finished = next_cut(self.master / "edits")
+        shutil.copy2(video, finished)
+        (dest / "director.json").write_text(json.dumps({
+            "source": report["source"], "error": report["error"],
+            "style": style, "look": look, "direction": note,
+            "effects": sorted({item["effect"] for item in plan}),
+            "transitions": sorted({item["transition"] for item in plan}),
+            "joins": report.get("joins", [])[:12],
+            "stories": report.get("stories", []),
+            "arc": report.get("arc", []),
+            "judge": {"ok": verdict.get("ok"), "issues": verdict.get("issues", [])[:12],
+                      "source": verdict.get("source"), "repair": verdict.get("repair")},
+            "output": str(finished),
+        }, indent=2), encoding="utf-8")
+        self.last_export = finished
+        self.last_video = finished
+        return {"path": str(finished), "video": str(finished), "shots": len(shots),
+                "punches": sum(item["effect"] != "none" for item in plan),
+                "director": report["source"],
+                "transitions": sorted({item["transition"] for item in plan})}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -310,8 +383,13 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
+    try:
+        limits.arm()
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
+    print(limits.banner(), flush=True)
     OUT.mkdir(parents=True, exist_ok=True)
-    folder = OUT / "_work" / (datetime.now().strftime("%Y%m%d-%H%M%S-") + uid()[:6])
+    folder = paths.WORK / (datetime.now().strftime("%Y%m%d-%H%M%S-") + uid()[:6])
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
         server.address = f"127.0.0.1:{server.server_port}"
         server.token = secrets.token_hex(32)

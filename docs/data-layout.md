@@ -1,0 +1,48 @@
+# Data layout
+
+Project media lives outside the git repo, in `Documents/animeeditorplus_projects/`.
+
+```
+Documents/animeeditorplus_projects/
+  audio/                  songs
+  footage/<set>/          source clips and optional Sakuga JSON sidecars
+  library/
+    index.json            one record per clip
+    <id>/
+      describe.json       framing, motion, description
+      handles.json        cut handles and shot phases
+      motion.json         10 fps feature samples
+      motion.rgb          legacy raw proxies, schema 1 only
+      story.json          what happens in the clip
+      embed.json          CLIP vectors for handle frames
+      thumb.jpg
+      *-24.mp4            converted constant-rate copy, when needed
+  edits/                  finished MP4s
+  work/                   scratch for one build or preview
+```
+
+`src/editor/paths.py` is the only place those roots are named.
+
+## Library identity
+
+`library.clip_id` is a CRC of the resolved source path. `fingerprint` uses file size plus the first and last 256 KB. A renamed file with the same bytes can still be recognized.
+
+## Cache validity
+
+| File | Fresh when |
+|---|---|
+| `describe.json` | schema matches and source size matches |
+| `handles.json` | `schema == 3` and source size matches |
+| `motion.json` | `schema == 9` and the first sample look contains `blob` |
+| `story.json` | `schema == 1` and source size matches |
+| `embed.json` | model is `clip-vit-b-32` and source size matches |
+
+A handles cache is reused only when `features_ready` is also true. That forces a rescan after a motion-schema change.
+
+## Work folders
+
+A build writes `cuts.json`, join stills, shot MP4s, `song.wav`, XML, and `edit.mp4` under `work/<name>/`. Scratch is safe to delete. Finished cuts are copied to `edits/`.
+
+## Secrets
+
+`grok_api_key` and `sakugabooru_api_key` stay in the repo `.env`. CLIP weights stay in the local PyTorch cache. Neither belongs in git.

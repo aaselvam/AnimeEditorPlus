@@ -1,0 +1,47 @@
+{
+	Tools = ordered() {
+		AEP_LightLeak = GroupOperator {
+			Inputs = ordered() {
+				MainInput1 = InstanceInput { SourceOp = "Outgoing", Source = "Input", },
+				MainInput2 = InstanceInput { SourceOp = "Incoming", Source = "Input", },
+			},
+			Outputs = { MainOutput1 = InstanceOutput { SourceOp = "LeakMerge", Source = "Output", } },
+			ViewInfo = GroupInfo { Pos = { 0, 0 } },
+			Tools = ordered() {
+				Progress = LUTLookup { Inputs = { Scale = Input { Value = 1, }, Offset = Input { Value = 0, }, }, },
+				Outgoing = Transform { Inputs = { Center = Input { SourceOp = "OutgoingPath", Source = "Value", }, Size = Input { Value = 1.04, }, }, ViewInfo = OperatorInfo { Pos = { 0, 0 } }, },
+				OutgoingPath = XYPath { ShowKeyPoints = false, DrawMode = "ModifyOnly", Inputs = {
+					X = Input { SourceOp = "OutgoingPathX", Source = "Value", },
+					Y = Input { Value = 0.5, },
+				}, },
+				OutgoingPathX = LUTLookup { Inputs = { Scale = Input { Value = 0.02, }, Offset = Input { Value = 0.5, }, }, },
+				Incoming = Transform { Inputs = { Center = Input { SourceOp = "IncomingPath", Source = "Value", }, Size = Input { Value = 1.04, }, }, ViewInfo = OperatorInfo { Pos = { 0, 0 } }, },
+				IncomingPath = XYPath { ShowKeyPoints = false, DrawMode = "ModifyOnly", Inputs = {
+					X = Input { SourceOp = "IncomingPathX", Source = "Value", },
+					Y = Input { Value = 0.5, },
+				}, },
+				IncomingPathX = LUTLookup { Inputs = { Scale = Input { Value = 0.02, }, Offset = Input { Value = 0.48, }, }, },
+				Mix = Dissolve { Inputs = {
+					Background = Input { SourceOp = "Outgoing", Source = "Output", },
+					Foreground = Input { SourceOp = "Incoming", Source = "Output", },
+					Mix = Input { SourceOp = "Progress", Source = "Value", },
+				}, ViewInfo = OperatorInfo { Pos = { 220, 20 } }, },
+				Leak = Background { Inputs = {
+					UseFrameFormatSettings = Input { Value = 1, },
+					TopLeftRed = Input { Value = 1, },
+					TopLeftGreen = Input { Value = 0.42, },
+					TopLeftBlue = Input { Value = 0.12, },
+					TopLeftAlpha = Input { Value = 1, },
+				}, ViewInfo = OperatorInfo { Pos = { 220, 80 } }, },
+				LeakMerge = Merge { Inputs = {
+					Background = Input { SourceOp = "Mix", Source = "Output", },
+					Foreground = Input { SourceOp = "Leak", Source = "Output", },
+					ApplyMode = Input { Value = FuID { "Screen" }, },
+					Blend = Input { Value = 0, Expression = "0.9*sin(pi*Progress.Value)", },
+					PerformDepthMerge = Input { Value = 0, },
+				}, ViewInfo = OperatorInfo { Pos = { 330, 20 } }, },
+			},
+		}
+	},
+	ActiveTool = "AEP_LightLeak"
+}

@@ -13,13 +13,13 @@
 					X = Input { SourceOp = "OutgoingPathX", Source = "Value", },
 					Y = Input { Value = 0.5, },
 				}, },
-				OutgoingPathX = LUTLookup { Inputs = { Scale = Input { Value = 1.0, }, Offset = Input { Value = 0.5, }, }, },
+				OutgoingPathX = LUTLookup { Inputs = { Scale = Input { Value = 1, }, Offset = Input { Value = 0.5, }, }, },
 				IncomingMove = Transform { Inputs = { Center = Input { SourceOp = "IncomingPath", Source = "Value", }, }, ViewInfo = OperatorInfo { Pos = { 0, 50 } }, },
 				IncomingPath = XYPath { ShowKeyPoints = false, DrawMode = "ModifyOnly", Inputs = {
 					X = Input { SourceOp = "IncomingPathX", Source = "Value", },
 					Y = Input { Value = 0.5, },
 				}, },
-				IncomingPathX = LUTLookup { Inputs = { Scale = Input { Value = 1.0, }, Offset = Input { Value = -0.5, }, }, },
+				IncomingPathX = LUTLookup { Inputs = { Scale = Input { Value = 1, }, Offset = Input { Value = -0.5, }, }, },
 				SwooshMerge = Merge { Inputs = {
 					Background = Input { SourceOp = "OutgoingMove", Source = "Output", },
 					Foreground = Input { SourceOp = "IncomingMove", Source = "Output", },

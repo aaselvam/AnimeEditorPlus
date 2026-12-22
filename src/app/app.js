@@ -74,11 +74,6 @@ function update() {
     btn.setAttribute("aria-pressed", parseInt(btn.textContent) === duration);
     btn.disabled = !!track && parseInt(btn.textContent) > track.length;
   }
-  $("effectNote").textContent = {
-    xml: "Director plans story and action flow. The backend adds match cuts, swooshes, and dissolves.",
-    off: "Change shots with the rhythm, without directed transitions.",
-    bake: "Render accented shots separately. Originals are kept."
-  }[$("effects").value];
   $("ready").textContent = !track ? "Choose a song to get started." :
     frames < duration * 24 ? `Add ${Math.ceil(duration - frames / 24)}s more footage or shorten the edit.` :
     "Ready to build an editable timeline.";
@@ -149,8 +144,6 @@ $("duration").oninput = e => setDuration(Number(e.target.value));
 for (const btn of $("presets").children) btn.onclick = () => setDuration(parseInt(btn.textContent));
 $("start").onchange = e => position(Number(e.target.value) || 0);
 $("suggest").onclick = () => position(track.starts[duration], true);
-$("effects").querySelector('[value="bake"]').disabled = !tools;
-$("effects").onchange = update;
 new ResizeObserver(draw).observe($("waveform"));
 const wave = $("waveform");
 let grab = 0;
@@ -332,8 +325,10 @@ function issue(text) {
 }
 
 async function addClip(clip, progress) {
-  notice(`Measuring motion · ${progress}…`, true);
-  await measure(clip);
+  if (!clip.cached && !clip.thumb) {
+    notice(`Measuring motion · ${progress}…`, true);
+    await measure(clip);
+  }
   if (clip.motion == null) clip.motion = 0;
   // A readable container alone doesn't guarantee the frames can be decoded.
   // Keep unpreviewable footage opt-in so it cannot silently spoil the edit.
@@ -360,23 +355,71 @@ async function importClips(items) {
   });
 }
 
+async function loadReady() {
+  let added = 0, skipped = 0;
+  await task("Loading clips that already have descriptions and embeddings…", async () => {
+    const result = await api("/ready", {});
+    result.issues.forEach(issue);
+    skipped = result.skipped || 0;
+    added = result.clips.length;
+    if (added) $("folderPath").textContent = "Library";
+    for (const [i, clip] of result.clips.entries()) {
+      await addClip(clip, `${i + 1} of ${result.clips.length}`);
+    }
+  });
+  if (!added && skipped) notice(`${skipped} clips already added.`);
+  else if (added) notice(`Loaded ${added} ready clip${added === 1 ? "" : "s"}.`);
+}
+
 async function chooseFolder() {
+  let added = 0, skipped = 0;
   await task("Choose a clip folder in the window that opened…", async () => {
     const result = await api("/pick", {low: $("lowRes").checked});
     if (!result.folder) return;
     $("folderPath").textContent = result.folder;
     result.issues.forEach(issue);
+    skipped = result.skipped || 0;
+    added = result.clips.length;
     for (const [i, clip] of result.clips.entries()) {
       await addClip(clip, `${i + 1} of ${result.clips.length}`);
     }
-    if (!result.clips.length && !result.issues.length) notice("Those clips are already added.");
   });
+  if (!added && skipped) notice(`${skipped} clips already added.`);
+  else if (skipped) notice(`Added ${added} new clip${added === 1 ? "" : "s"}. ${skipped} already in the list.`);
 }
 
 $("songBtn").onclick = () => $("song").click();
 $("song").onchange = e => { selectSong(e.target.files[0]); e.target.value = ""; };
 $("localBtn").onclick = () => $("local").click();
+$("readyBtn").onclick = loadReady;
 $("folderBtn").onclick = chooseFolder;
+$("sakugaBtn").onclick = () => $("sakuga").showModal();
+$("sakugaCancel").onclick = () => $("sakuga").close();
+$("sakugaGo").onclick = () => {
+  const tags = $("sakugaTags").value.trim();
+  const count = Math.min(20, Math.max(1, parseInt($("sakugaCount").value, 10) || 1));
+  if (!tags) {
+    notice("Enter at least one Sakugabooru tag.");
+    return;
+  }
+  $("sakuga").close();
+  let added = 0, skipped = 0, got = 0;
+  task(`Downloading up to ${count} Sakugabooru clips…`, async () => {
+    const result = await api("/sakuga", {tags, count});
+    if (result.folder) $("folderPath").textContent = result.folder;
+    result.issues.forEach(issue);
+    skipped = result.skipped || 0;
+    added = result.clips.length;
+    got = result.downloaded ?? added;
+    for (const [i, clip] of result.clips.entries()) {
+      await addClip(clip, `${i + 1} of ${result.clips.length}`);
+    }
+  }).then(() => {
+    if (got && got < count) notice(`Saved ${got} of ${count} clips. The rest were too long, too short, or already here.`);
+    else if (!added && skipped) notice(`${skipped} clips already added.`);
+    else if (added) notice(`Added ${added} Sakugabooru clip${added === 1 ? "" : "s"}.`);
+  });
+};
 $("lowRes").onchange = () => {
   $("resNote").textContent = $("lowRes").checked ? "Low-res clips allowed · upscaled to 1080p" :
     "720p minimum · 1080p preferred";
@@ -401,9 +444,12 @@ window.ondragover = window.ondrop = e => e.preventDefault();
 $("helpBtn").onclick = () => $("help").showModal();
 $("generate").onclick = () => {
   stop();
-  task("Building timeline and writing stereo audio…", async () => {
+  const direction = ($("direction") && $("direction").value || "").trim();
+  task(direction ? "Following the director note and cutting the timeline…" : "Building timeline and writing stereo audio…", async () => {
     const selected = [...clips.values()].filter(c => c.selected);
-    const options = {duration, start, mode: $("effects").value, track: track.id,
+    const options = {duration, start,
+                     style: ($("style") && $("style").value) || "flow",
+                     direction: ($("direction") && $("direction").value || "").trim(), track: track.id,
                      clips: Object.fromEntries(selected.map(c => [c.id, c.motion]))};
     const result = await api("/export", pcmSection(), {"X-Edit": JSON.stringify(options)});
     $("done").hidden = false;

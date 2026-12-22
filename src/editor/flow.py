@@ -1,0 +1,539 @@
+"""Search shot sequences by how the touching frames move. The beat is a bonus."""
+from bisect import bisect_left
+
+from .embed import cosine as vector_cosine, nearest_vector, tag_jaccard
+from .eye import cosine
+from .handles import in_dead, live_end
+
+FPS = 24
+_EMPTY_SAMPLE = {
+    "t": 0.0,
+    "look": {"r": 0, "g": 0, "b": 0, "y": 0, "cx": 0.5, "cy": 0.5, "contrast": 0},
+    "move": {"dx": 0, "dy": 0, "mag": 0},
+}
+
+
+def _nearest_sample(times, samples, when):
+    """O(log N) lookup matching min(samples, key=abs(t - when)) tie-breaking."""
+    if not samples:
+        return dict(_EMPTY_SAMPLE, t=when)
+    target = float(when)
+    idx = bisect_left(times, target)
+    if idx == 0:
+        return samples[0]
+    if idx >= len(times):
+        return samples[-1]
+    if abs(times[idx - 1] - target) <= abs(times[idx] - target):
+        return samples[idx - 1]
+    return samples[idx]
+
+
+def frame_at(track, when):
+    samples = (track or {}).get("samples") or []
+    if not samples:
+        return dict(_EMPTY_SAMPLE, t=when)
+    times = track.get("_times")
+    if times is not None and len(times) == len(samples):
+        return _nearest_sample(times, samples, when)
+    return min(samples, key=lambda item: abs(float(item.get("t", 0)) - float(when)))
+
+
+def travel(sample):
+    """The motion a cut should continue: the subject when it is moving, otherwise the camera."""
+    sample = sample or {}
+    subject = sample.get("subject") or {}
+    camera = sample.get("camera") or {}
+    move = sample.get("move") or {}
+    if float(subject.get("mag") or 0) >= max(float(camera.get("mag") or 0), 0.5):
+        base = subject
+    elif float(camera.get("mag") or 0) >= 0.5:
+        base = camera
+    else:
+        base = move
+    return {
+        "dx": base.get("dx", 0),
+        "dy": base.get("dy", 0),
+        "mag": base.get("mag", move.get("mag", 0)),
+    }
+
+
+def segments_for(track):
+    """Ins at the wind-up. Outs at the impact or the end of the follow-through."""
+    card = track.get("card") or {}
+    seconds = float(track.get("seconds") or 0)
+    limit = live_end(card, seconds) if card else seconds
+    dead = card.get("dead") or []
+    found = []
+    for shot in card.get("shots") or []:
+        if shot.get("technique") == "dead":
+            continue
+        start, end = float(shot.get("t") or 0), float(shot.get("end") or 0)
+        if end - start < 0.3:
+            continue
+        phases = shot.get("phases") or []
+        wind = next((item for item in phases if item.get("phase") == "windup"), None)
+        impact = next((item for item in phases if item.get("phase") == "impact"), None)
+        follow = next((item for item in phases if item.get("phase") == "follow"), None)
+        inn = float(wind["t"] if wind else start)
+        if in_dead(dead, inn):
+            continue
+        outs = []
+        if impact and impact.get("spike"):
+            outs.append(("impact", float(impact.get("end") or impact.get("t") or inn)))
+        if follow:
+            outs.append(("follow", float(follow.get("end") or end)))
+        if not outs:
+            cap = min(end, limit, seconds)
+            outs.append((shot.get("technique") or "hold", cap))
+            # A hold can leave early. A moving swing cannot.
+            if not wind and not impact:
+                for length in (1.0, 2.0, 4.0):
+                    if inn + 0.45 < inn + length < cap - 0.15:
+                        outs.append(("hold", inn + length))
+        seen = set()
+        for phase, out in outs:
+            out = min(float(out), limit, seconds)
+            if out < inn + 0.35 or in_dead(dead, max(inn, out - 0.05)):
+                continue
+            key = (round(inn, 2), round(out, 2))
+            if key in seen:
+                continue
+            seen.add(key)
+            found.append({
+                "in": round(inn, 2), "out": round(out, 2), "phase": phase,
+                "technique": shot.get("technique") or "",
+            })
+    if found:
+        return found
+    if seconds < 0.4:
+        return []
+    ends = [seconds]
+    for length in (2.0, 4.0):
+        if 0.45 < length < seconds - 0.25:
+            ends.append(length)
+    return [{"in": 0.0, "out": round(min(end, seconds), 2), "phase": "move", "technique": ""} for end in ends]
+
+
+USE_CLIP = False
+
+
+def scale_of(sample):
+    look = (sample or {}).get("look") or {}
+    if "blob" in look:
+        return float(look["blob"])
+    if "act_fill" in look:
+        return float(look["act_fill"])
+    if "fg_fill" in look:
+        return float(look["fg_fill"])
+    if "fill" in look:
+        return float(look["fill"])
+    if "fill" in (sample or {}):
+        return float(sample["fill"])
+    return min(1.0, float(look.get("contrast") or 0) / 70.0)
+
+
+def scale_gap(left_track, out_t, right_track, in_t):
+    return abs(scale_of(frame_at(left_track, out_t)) - scale_of(frame_at(right_track, in_t)))
+
+
+def pair_cost(left_track, out_t, right_track, in_t, out_phase="", in_phase=""):
+    """Lower is better. Scored on the frames that actually touch."""
+    out_s, in_s = frame_at(left_track, out_t), frame_at(right_track, in_t)
+    outgoing, incoming = travel(out_s), travel(in_s)
+    out_mag, in_mag = float(outgoing.get("mag") or 0), float(incoming.get("mag") or 0)
+    # Two still frames have no direction to disagree about. A moving frame into a still one does.
+    if out_mag < 3 and in_mag < 3:
+        direction = 0.0
+    else:
+        direction = 22 * (1 - cosine(outgoing, incoming))
+    speed = abs(out_mag - in_mag) * 0.4
+    left, right = out_s.get("look") or {}, in_s.get("look") or {}
+    # Foreground action position. The sky and the floor are allowed to change.
+    framing = 40 * (
+        abs(left.get("act_cx", left.get("fg_cx", left.get("cx", 0.5))) - right.get("act_cx", right.get("fg_cx", right.get("cx", 0.5))))
+        + abs(left.get("act_cy", left.get("fg_cy", left.get("cy", 0.5))) - right.get("act_cy", right.get("fg_cy", right.get("cy", 0.5))))
+    )
+    cam = 4 * (1 - cosine(out_s.get("camera") or {"dx": 0, "dy": 0}, in_s.get("camera") or {"dx": 0, "dy": 0}))
+    gap = abs(scale_of(out_s) - scale_of(in_s))
+    scale_cost = 48 * gap + (20 if gap >= 0.18 else 0)
+    cost = direction + speed + framing + cam + scale_cost
+    # A moving action that lands on a held frame stops dead. That is the flying shot into a close-up.
+    if out_mag >= 12 and (in_s.get("hold") or in_mag < 4):
+        cost += 22
+    if gap < 0.18 and out_phase in {"impact", "follow", "clash"} and in_phase in {"impact", "follow", "clash", "effects"}:
+        # The hit, then the debris. The background may change. The action finishes.
+        cost -= 8
+    if USE_CLIP:
+        out_v = nearest_vector(left_track, out_t, {"peak", "exit", "impact"})
+        in_v = nearest_vector(right_track, in_t, {"enter", "peak", "impact"})
+        if out_v and in_v:
+            sim = vector_cosine(out_v, in_v)
+            cost += 2 * (1 - sim)
+    overlap = tag_jaccard(left_track, right_track)
+    if overlap is not None:
+        cost += 1 * (1 - overlap)
+    # A clean join is a bonus, so the search will take it. A broken join stays expensive,
+    # which is what keeps a long action from being chopped up to manufacture cuts.
+    return cost - 16
+
+
+def _pair_metrics(out_feat, in_feat, out_phase, in_phase, tag_cost, use_clip):
+    """Compute (flow_cost, gap, stopped) once from precomputed frame features."""
+    out_mag, in_mag = out_feat[1], in_feat[1]
+    if out_mag < 3 and in_mag < 3:
+        direction = 0.0
+    else:
+        direction = 22 * (1 - cosine(out_feat[0], in_feat[0]))
+    speed = abs(out_mag - in_mag) * 0.4
+    framing = 40 * (abs(out_feat[3] - in_feat[3]) + abs(out_feat[4] - in_feat[4]))
+    cam = 4 * (1 - cosine(out_feat[5], in_feat[5]))
+    gap = abs(out_feat[2] - in_feat[2])
+    scale_cost = 48 * gap + (20 if gap >= 0.18 else 0)
+    cost = direction + speed + framing + cam + scale_cost
+    stopped = out_mag >= 12 and (in_feat[6] or in_mag < 4)
+    if stopped:
+        cost += 22
+    if gap < 0.18 and out_phase in {"impact", "follow", "clash"} and in_phase in {"impact", "follow", "clash", "effects"}:
+        cost -= 8
+    if use_clip and out_feat[7] and in_feat[7]:
+        cost += 2 * (1 - vector_cosine(out_feat[7], in_feat[7]))
+    cost += tag_cost
+    return cost - 16, gap, stopped
+
+
+def _sample_feat(sample, track, when, roles, use_clip):
+    look = sample.get("look") or {}
+    mv = travel(sample)
+    vec = nearest_vector(track, when, roles) if use_clip else None
+    return (
+        mv,
+        float(mv.get("mag") or 0),
+        scale_of(sample),
+        look.get("act_cx", look.get("fg_cx", look.get("cx", 0.5))),
+        look.get("act_cy", look.get("fg_cy", look.get("cy", 0.5))),
+        sample.get("camera") or {"dx": 0, "dy": 0},
+        bool(sample.get("hold")),
+        vec,
+    )
+
+
+def beat_bonus(when, marks, phase, mark_times=None):
+    """A kick is worth more than a weak beat. Sustained motion barely notices either."""
+    if not marks:
+        return 0.0
+    if mark_times is not None and len(mark_times) == len(marks):
+        idx = bisect_left(mark_times, when)
+        if idx == 0:
+            mark = marks[0]
+        elif idx >= len(mark_times):
+            mark = marks[-1]
+        elif abs(mark_times[idx - 1] - when) <= abs(mark_times[idx] - when):
+            mark = marks[idx - 1]
+        else:
+            mark = marks[idx]
+    else:
+        mark = min(marks, key=lambda item: abs(item["t"] - when))
+    dist = abs(mark["t"] - when)
+    if dist > 0.12:
+        return 0.0
+    accent = float(mark.get("accent") or 0)
+    if mark.get("kick"):
+        weight = 6.0
+    elif mark.get("bar") or accent >= 0.75:
+        weight = 3.5
+    else:
+        weight = 1.2
+    if phase in {"follow", "windup"}:
+        weight *= 0.35
+    return weight * (1 - dist / 0.12)
+
+
+def excerpt_from(track, seg, play):
+    inn = float(seg["in"])
+    out = min(float(seg["out"]), inn + play)
+    head = frame_at(track, inn + 0.04)
+    tail = frame_at(track, max(inn, out - 0.04))
+    enter, exit_move = travel(head), travel(tail)
+    return {
+        "clip": track["clip"],
+        "start": round(inn, 2),
+        "dur": round(max(0.35, out - inn), 2),
+        "head": head.get("look") or {},
+        "tail": tail.get("look") or {},
+        "enter": enter,
+        "exit": exit_move,
+        "energy": round((float(enter.get("mag") or 0) + float(exit_move.get("mag") or 0)) / 2, 2),
+        "phase": seg["phase"],
+    }
+
+
+def _fit(plan, duration):
+    if not plan:
+        raise ValueError("Could not place any shots.")
+    target = max(1, int(round(float(duration) * FPS)))
+    cursor = 0
+    kept = []
+    for index, shot in enumerate(plan):
+        legal = max(1, int(round(float(shot["excerpt"]["dur"]) * FPS)))
+        room = target - cursor
+        if room <= 0:
+            break
+        last = index == len(plan) - 1 or legal >= room
+        source = min(legal, room)
+        timeline = room if last else source
+        if not last and legal > room:
+            timeline = room
+            source = min(legal, room)
+        nxt = dict(shot)
+        nxt["excerpt"] = dict(shot["excerpt"], dur=round(source / FPS, 3))
+        nxt["start"] = round(cursor / FPS, 3)
+        nxt["end"] = round((cursor + timeline) / FPS, 3)
+        kept.append(nxt)
+        cursor += timeline
+        if cursor >= target:
+            break
+    if not kept:
+        raise ValueError("Could not place any shots.")
+    if cursor < target:
+        kept[-1]["end"] = round(target / FPS, 3)
+    kept[0]["start"] = 0.0
+    kept[0]["transition"] = "cut"
+    kept[-1]["end"] = round(target / FPS, 3)
+    return kept
+
+
+def search(tracks, beats, duration, start, kicks=None, downbeats=None, note="", width=8):
+    """Beam search. A step keeps its action length, including across more than one beat."""
+    from .director import direction_bias, phrase_marks
+
+    marks = sorted(phrase_marks(beats, start, duration, kicks, downbeats), key=lambda item: item["t"])
+    mark_times = [item["t"] for item in marks]
+    use_clip = bool(USE_CLIP)
+
+    # Index sample timestamps once for O(log N) lookups without mutating caller tracks.
+    track_times = {}
+    track_samples = {}
+    bias_by_clip = {}
+    tags_by_clip = {}
+    for track in tracks:
+        clip_id = track["clip"]
+        samples = track.get("samples") or []
+        track_samples[clip_id] = samples
+        track_times[clip_id] = [float(item.get("t", 0)) for item in samples]
+        bias_by_clip[clip_id] = direction_bias(track, note) * 0.35 if note else 0.0
+        tags_by_clip[clip_id] = frozenset(track.get("distinctive") or ())
+
+    tag_cost_cache = {}
+
+    def _tag_cost(left_clip, right_clip):
+        key = (left_clip, right_clip)
+        cached = tag_cost_cache.get(key)
+        if cached is not None:
+            return cached
+        a = tags_by_clip[left_clip]
+        b = tags_by_clip[right_clip]
+        if not a or not b:
+            val = 0.0
+        else:
+            val = 1.0 - (len(a & b) / len(a | b))
+        tag_cost_cache[key] = val
+        tag_cost_cache[(right_clip, left_clip)] = val
+        return val
+
+    # Precompute immutable per-segment features once.
+    out_roles = {"peak", "exit", "impact"}
+    in_roles = {"enter", "peak", "impact"}
+    catalog = []
+    for track in tracks:
+        clip_id = track["clip"]
+        times = track_times[clip_id]
+        samples = track_samples[clip_id]
+        for seg in segments_for(track):
+            dur = float(seg["out"]) - float(seg["in"])
+            if dur < 0.35:
+                continue
+            seg_in = seg["in"]
+            seg_out = float(seg_in) + dur
+            in_sample = _nearest_sample(times, samples, seg_in)
+            out_sample = _nearest_sample(times, samples, seg_out)
+            in_feat = _sample_feat(in_sample, track, seg_in, in_roles, use_clip)
+            out_feat = _sample_feat(out_sample, track, seg_out, out_roles, use_clip)
+            black_penalty = 25.0 if (in_sample.get("look") or {}).get("y", 80) < 22 else 0.0
+            catalog.append((
+                track, clip_id, seg, dur, seg_in, seg_out, seg["phase"],
+                in_feat, out_feat, black_penalty,
+            ))
+
+    if not catalog:
+        raise ValueError("Could not place any shots.")
+
+    total_clips = len(tracks)
+    pair_cache = {}
+    out_feat_cache = {}
+
+    def _get_out_feat(track, clip_id, out_t):
+        key = (clip_id, out_t)
+        cached = out_feat_cache.get(key)
+        if cached is None:
+            sample = _nearest_sample(track_times[clip_id], track_samples[clip_id], out_t)
+            cached = _sample_feat(sample, track, out_t, out_roles, use_clip)
+            out_feat_cache[key] = cached
+        return cached
+
+    beam = [{"cost": 0.0, "t": 0.0, "last": None, "used": frozenset(), "shots": []}]
+    done = []
+    for _ in range(32):
+        pool = []
+        for state in beam:
+            if state["t"] >= duration - 0.3:
+                done.append(state)
+                continue
+            remain = duration - state["t"]
+            used = state["used"]
+            has_unused = len(used) < total_clips
+            last = state["last"]
+            last_clip = last["clip"] if last else None
+            last_out = last["out"] if last else None
+            last_phase = last["phase"] if last else ""
+            last_feat = last["out_feat"] if last else None
+            state_t = state["t"]
+            state_cost = state["cost"]
+            step = []
+            for entry in catalog:
+                track, clip_id, seg, dur, seg_in, seg_out, phase, in_feat, seg_out_feat, black_penalty = entry
+                if has_unused and clip_id in used:
+                    continue
+                if last_clip is not None and clip_id == last_clip:
+                    continue
+                if dur > remain + 0.05:
+                    if remain < 0.4:
+                        continue
+                    play = remain
+                    shortest = min(dur * 0.65, dur - 0.25)
+                    if phase in {"follow", "impact"} and play < shortest and remain > 1.2:
+                        continue
+                    out_t = float(seg_in) + play
+                    out_feat = None
+                else:
+                    play = dur
+                    out_t = seg_out
+                    out_feat = seg_out_feat
+                if last_feat is not None:
+                    pkey = (last_clip, last_out, last_phase, clip_id, seg_in, phase)
+                    cached = pair_cache.get(pkey)
+                    if cached is None:
+                        cached = _pair_metrics(
+                            last_feat, in_feat, last_phase, phase,
+                            _tag_cost(last_clip, clip_id), use_clip,
+                        )
+                        pair_cache[pkey] = cached
+                    flow, gap, stopped = cached
+                    bonus = 0.0 if gap >= 0.18 or stopped else beat_bonus(state_t + play, marks, phase, mark_times)
+                else:
+                    flow = 0.0
+                    bonus = beat_bonus(state_t + play, marks, phase, mark_times)
+                repeat = 50 if clip_id in used else 0
+                cost = state_cost + flow - bonus + bias_by_clip[clip_id] + repeat + black_penalty
+                step.append({
+                    "cost": cost, "flow": flow, "bonus": bonus, "play": play, "out": out_t,
+                    "out_feat": out_feat, "track": track, "seg": seg, "state": state,
+                })
+            step.sort(key=lambda item: (item["cost"], 0 if item["seg"]["phase"] == "follow" else 1, -item["play"]))
+            top_five = step[:5]
+            for item in top_five:
+                parent = item["state"]
+                excerpt = excerpt_from(item["track"], item["seg"], item["play"])
+                reason = (
+                    f"{item['seg']['phase']} {item['seg']['in']:.2f}-{item['out']:.2f}s, "
+                    f"flow {item['flow']:.1f}, beat bonus {item['bonus']:.1f}"
+                )
+                if item["bonus"] < 0.4 and item["play"] >= 0.8:
+                    reason += "; held the action past a weak beat"
+                candidates = []
+                for other in top_five:
+                    if other["flow"] > item["flow"] + 0.5:
+                        why = "higher flow cost"
+                    elif other["bonus"] + 0.3 < item["bonus"]:
+                        why = "weaker beat bonus"
+                    elif other is item:
+                        why = "chosen"
+                    else:
+                        why = "ranked lower"
+                    candidates.append({
+                        "clip": other["track"]["clip"],
+                        "in": other["seg"]["in"],
+                        "out": round(other["out"], 2),
+                        "phase": other["seg"]["phase"],
+                        "flow": round(other["flow"], 1),
+                        "beat": round(other["bonus"], 2),
+                        "reason": why,
+                    })
+                shot = {
+                    "excerpt": excerpt,
+                    "start": round(parent["t"], 3),
+                    "end": round(parent["t"] + item["play"], 3),
+                    "transition": "cut",
+                    "effect": "none",
+                    "flow": round(item["flow"], 1),
+                    "beat": round(item["bonus"], 2),
+                    "phase": item["seg"]["phase"],
+                    "reason": reason,
+                    "candidates": candidates,
+                }
+                clip_id = item["track"]["clip"]
+                next_out_feat = item["out_feat"]
+                if next_out_feat is None:
+                    next_out_feat = _get_out_feat(item["track"], clip_id, item["out"])
+                pool.append({
+                    "cost": item["cost"],
+                    "t": parent["t"] + item["play"],
+                    "last": {
+                        "clip": clip_id, "track": item["track"],
+                        "out": item["out"], "out_feat": next_out_feat,
+                        "shot": shot, "phase": item["seg"]["phase"],
+                    },
+                    "used": parent["used"] | {clip_id},
+                    "shots": parent["shots"] + [shot],
+                })
+        if not pool:
+            break
+        pool.sort(key=lambda item: item["cost"])
+        beam, seen = [], set()
+        for item in pool:
+            key = tuple(
+                (shot["excerpt"]["clip"], round(shot["excerpt"]["start"], 1), round(shot["end"] - shot["start"], 1))
+                for shot in item["shots"]
+            )
+            if key in seen:
+                continue
+            seen.add(key)
+            beam.append(item)
+            if len(beam) >= width:
+                break
+        if beam and min(item["t"] for item in beam) >= duration - 0.3:
+            done.extend(beam)
+            break
+    done.extend(beam)
+    ranked = sorted(done, key=lambda item: (item["cost"] + max(0.0, duration - item["t"]) * 8, -item["t"]))
+    sequences, seen = [], set()
+    for item in ranked:
+        if not item["shots"]:
+            continue
+        plan = _fit(item["shots"], duration)
+        key = tuple(
+            (shot["excerpt"]["clip"], round(shot["excerpt"]["start"], 1), round(shot["excerpt"]["dur"], 1))
+            for shot in plan
+        )
+        if key in seen:
+            continue
+        seen.add(key)
+        sequences.append({"plan": plan, "cost": round(item["cost"], 2)})
+        if len(sequences) >= 3:
+            break
+    if not sequences:
+        raise ValueError("Could not place any shots.")
+    return sequences
+
+
+def beam_plan(tracks, beats, duration, start, kicks=None, downbeats=None, note=""):
+    return search(tracks, beats, duration, start, kicks, downbeats, note)[0]["plan"]

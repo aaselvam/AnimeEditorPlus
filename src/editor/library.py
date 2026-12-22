@@ -1,15 +1,27 @@
-"""Persistent clip library: converted media, thumbnails, and a JSON description of each clip."""
+"""Persistent clip library: one folder per clip, with its description and embedding."""
+import copy
 import json
 import subprocess
 import zlib
 from pathlib import Path
 
 from .edit import Clip
-from .eye import describe, grab, motion
-from .media import check_size, ffmpeg, prepare
+from .eye import W, H, describe, grab, motion
+from .media import check_size, ffmpeg, ffmpeg_run, ffmpeg_stream_frames, prepare
+from .paths import LIBRARY
 
-DEFAULT = Path.home() / "Documents" / "animeeditorplus_projects" / "_library"
+_INDEX_CACHE = {}
+
+DEFAULT = LIBRARY
 SCHEMA = 4
+# Drawings and layout sheets, not finished animation.
+UNFINISHED = {"genga", "production_materials"}
+
+
+def unfinished(tags):
+    if isinstance(tags, str):
+        tags = tags.split()
+    return bool(UNFINISHED.intersection(str(tag) for tag in (tags or []) if tag))
 
 
 def clip_id(path):
@@ -21,41 +33,195 @@ def stamp(path):
     return {"size": info.st_size, "mtime": round(info.st_mtime, 3)}
 
 
+def fingerprint(path):
+    """Identify a clip by size and the head/tail bytes, independent of filename."""
+    path = Path(path)
+    size = path.stat().st_size
+    crc = 0
+    with path.open("rb") as source:
+        crc = zlib.crc32(source.read(256 * 1024), crc)
+        if size > 512 * 1024:
+            source.seek(max(0, size - 256 * 1024))
+            crc = zlib.crc32(source.read(256 * 1024), crc)
+    return f"{size:x}-{crc:08x}"
+
+
+def hashed_name(name):
+    stem = Path(name).stem.lower()
+    return len(stem) >= 16 and all(c in "0123456789abcdef" for c in stem)
+
+
+def entry_paths(entry):
+    paths = [entry.get("source"), entry.get("prepared"), *(entry.get("aliases") or [])]
+    found = []
+    for item in paths:
+        if not item:
+            continue
+        path = Path(item)
+        if path not in found:
+            found.append(path)
+    return found
+
+
+def find_fingerprint(catalog, mark):
+    for entry in catalog["clips"].values():
+        current = entry.get("fingerprint")
+        if not current:
+            for path in entry_paths(entry):
+                if path.is_file():
+                    current = fingerprint(path)
+                    entry["fingerprint"] = current
+                    break
+        if current == mark:
+            return entry
+    return None
+
+
 def catalog_path(root):
-    return Path(root) / "catalog.json"
+    return Path(root) / "index.json"
 
 
 def load(root):
     path = catalog_path(root)
-    if not path.is_file():
+    try:
+        if not path.is_file():
+            return {"clips": {}}
+        stat = path.stat()
+    except OSError:
         return {"clips": {}}
+    key = str(path.resolve())
+    stamp_key = (stat.st_mtime_ns, stat.st_size)
+    cached = _INDEX_CACHE.get(key)
+    if cached and cached[0] == stamp_key:
+        return copy.deepcopy(cached[1])
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return {"clips": {}}
     data.setdefault("clips", {})
+    _INDEX_CACHE[key] = (stamp_key, copy.deepcopy(data))
     return data
 
 
 def save(root, catalog):
     root = Path(root)
     root.mkdir(parents=True, exist_ok=True)
-    catalog_path(root).write_text(json.dumps(catalog, indent=2), encoding="utf-8")
+    path = catalog_path(root)
+    path.write_text(json.dumps(catalog, indent=2), encoding="utf-8")
+    try:
+        stat = path.stat()
+        _INDEX_CACHE[str(path.resolve())] = ((stat.st_mtime_ns, stat.st_size), copy.deepcopy(catalog))
+    except OSError:
+        _INDEX_CACHE.pop(str(path.resolve()), None)
 
 
 def folder(root, ident):
-    dest = Path(root) / "clips" / ident
+    dest = Path(root) / ident
     dest.mkdir(parents=True, exist_ok=True)
     return dest
 
 
-def fresh(entry, source):
+def embed_path(root, entry):
+    if not entry or not entry.get("id"):
+        return None
+    return Path(root) / entry["id"] / "embed.json"
+
+
+def media_path(entry):
+    prepared = Path((entry or {}).get("prepared") or "")
+    if prepared.is_file():
+        return prepared
+    source = Path((entry or {}).get("source") or "")
+    return source if source.is_file() else None
+
+
+def _tag_values(value):
+    if isinstance(value, str):
+        return [tag for tag in value.split() if tag]
+    if isinstance(value, list):
+        return [str(tag) for tag in value if tag]
+    return []
+
+
+def clip_tags(root, entry):
+    """Tags from the catalog, the embedding file, or the Sakuga sidecar. Embeddings are optional."""
+    tags = _tag_values((entry or {}).get("tags"))
+    if tags:
+        return tags
+    path = embed_path(root, entry)
+    if path and path.is_file():
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            data = None
+        if data and data.get("tags"):
+            return _tag_values(data.get("tags"))
+    source = Path((entry or {}).get("source") or "")
+    sidecar = source.with_suffix(".json") if source.suffix else None
+    if sidecar and sidecar.is_file():
+        try:
+            data = json.loads(sidecar.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return []
+        if data.get("model") == "clip-vit-b-32":
+            return []
+        return _tag_values(data.get("tags"))
+    return []
+
+
+def skip_reason(root, entry):
+    """Why a library clip cannot be loaded. Empty when the clip is ready to reuse."""
+    label = (entry or {}).get("name") or (entry or {}).get("id") or "clip"
     if not entry:
+        return f"{label}: missing file"
+    if unfinished(clip_tags(root, entry)):
+        return f"{label}: unfinished production material"
+    if not entry.get("description"):
+        return f"{label}: not described"
+    if media_path(entry) is None:
+        return f"{label}: missing file"
+    source = Path(entry.get("source") or "")
+    try:
+        if source.is_file() and entry.get("size") not in (None, source.stat().st_size):
+            return f"{label}: source size changed"
+    except OSError:
+        return f"{label}: missing file"
+    return ""
+
+
+def is_ready(root, entry):
+    """A clip is ready when it has a description and a playable file. Embeddings are optional."""
+    return not skip_reason(root, entry)
+
+
+def ready(root=None):
+    root = Path(root or DEFAULT)
+    return [entry for entry in load(root)["clips"].values() if is_ready(root, entry)]
+
+
+def ready_report(root=None):
+    """Playable described clips, plus a reason for each clip that was left out."""
+    root = Path(root or DEFAULT)
+    found, skipped = [], []
+    for entry in load(root)["clips"].values():
+        reason = skip_reason(root, entry)
+        if reason:
+            skipped.append(reason)
+        else:
+            found.append(entry)
+    return found, skipped
+
+
+def fresh(entry, source):
+    """Reuse a description when the source still has the same size. A copied file keeps it."""
+    if not entry or entry.get("schema") != SCHEMA:
         return False
-    mark = stamp(source)
     prepared = Path(entry.get("prepared", ""))
-    return (entry.get("size") == mark["size"] and entry.get("mtime") == mark["mtime"]
-            and entry.get("schema") == SCHEMA and prepared.is_file())
+    try:
+        size = Path(source).stat().st_size
+    except OSError:
+        return False
+    return entry.get("size") == size and prepared.is_file()
 
 
 def pace(motion_level):
@@ -165,14 +331,23 @@ def summarize(clip, samples):
 
 
 def sample(tool, clip, probe):
+    """Sample a clip every ~0.7s using one FFmpeg stream instead of one process per frame."""
     seconds = clip.frames / clip.fps
-    samples, prev, t = [], None, 0.08
-    while t < seconds - 0.05:
-        raw = grab(tool, clip.path, t, probe)
-        samples.append({"t": round(t, 2), "look": describe(raw),
+    step = 0.7
+    max_frames = max(2, int(seconds / step) + 4)
+    samples, prev = [], None
+    frame_size = W * H * 3
+    stream = ffmpeg_stream_frames(
+        [str(tool), "-nostdin", "-v", "error", "-i", str(clip.path),
+         "-vf", f"fps=1/{step:.2f},scale={W}:{H}",
+         "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
+        frame_size, timeout=180, max_frames=max_frames,
+    )
+    for index, raw in enumerate(stream):
+        when = min(max(0.0, seconds - 0.05), round(index * step, 2))
+        samples.append({"t": round(when, 2), "look": describe(raw),
                         "move": motion(prev, raw) if prev else {"dx": 0, "dy": 0, "mag": 0, "sad": 0}})
         prev = raw
-        t += 0.7
     if not samples:
         raw = grab(tool, clip.path, 0, probe)
         samples.append({"t": 0.0, "look": describe(raw), "move": {"dx": 0, "dy": 0, "mag": 0, "sad": 0}})
@@ -180,7 +355,7 @@ def sample(tool, clip, probe):
 
 
 def thumbnail(tool, clip, dest):
-    subprocess.run(
+    ffmpeg_run(
         [str(tool), "-nostdin", "-y", "-v", "error", "-ss", f"{min(0.4, clip.frames / clip.fps / 3):.3f}",
          "-i", str(clip.path), "-frames:v", "1", "-vf", "scale=320:-2", "-update", "1", str(dest)],
         check=True, timeout=30)
@@ -207,26 +382,68 @@ def describe_clip(root, source, clip):
     return info, thumb if thumb.is_file() else None
 
 
-def admit(path, allow_low=False, root=None):
+def remember(entry, path, name, mark):
+    aliases = [str(Path(item).resolve()) for item in entry.get("aliases") or []]
+    resolved = str(Path(path).resolve())
+    if resolved not in aliases and resolved != entry.get("source"):
+        aliases.append(resolved)
+    names = list(entry.get("names") or [])
+    label = name or Path(path).name
+    if label and label not in names:
+        names.append(label)
+    current = entry.get("name") or label
+    if hashed_name(current) and label and not hashed_name(label):
+        current = label
+    entry.update(fingerprint=mark, aliases=aliases, names=names, name=current)
+    return entry
+
+
+def reuse(entry, allow_low):
+    prepared = Path(entry["prepared"])
+    clip = Clip(prepared, entry["width"], entry["height"],
+                entry["frames"], entry["fps"], entry.get("motion", 0))
+    check_size(clip.width, clip.height, allow_low)
+    return clip, entry
+
+
+def admit(path, allow_low=False, root=None, name=None):
     """Reuse a cached conversion and description when the source file has not changed."""
     path = Path(path)
     root = Path(root or DEFAULT)
     catalog = load(root)
     ident = clip_id(path)
-    entry = catalog["clips"].get(ident)
-    if fresh(entry, path):
-        clip = Clip(Path(entry["prepared"]), entry["width"], entry["height"],
-                    entry["frames"], entry["fps"], entry.get("motion", 0))
-        check_size(clip.width, clip.height, allow_low)
-        return clip, entry
+    mark = fingerprint(path)
+    label = name or path.name
+    entry = catalog["clips"].get(ident) or find_fingerprint(catalog, mark)
+    if entry and Path(entry.get("prepared", "")).is_file() and entry.get("schema") == SCHEMA:
+        same_source = Path(entry.get("source", "")).resolve() == path.resolve()
+        stored = entry.get("fingerprint")
+        if not stored:
+            for candidate in entry_paths(entry):
+                if candidate.is_file():
+                    stored = fingerprint(candidate)
+                    break
+        if (same_source and fresh(entry, path)) or (not same_source and stored == mark):
+            before = dict(entry)
+            remember(entry, path, label, mark)
+            if entry != before:
+                catalog["clips"][entry["id"]] = entry
+                save(root, catalog)
+            clip, stored_entry = reuse(entry, allow_low)
+            shown = dict(stored_entry)
+            shown["reused"] = True
+            return clip, shown
+    if entry and entry.get("id"):
+        ident = entry["id"]
     prepared = Path(entry["prepared"]) if entry and Path(entry.get("prepared", "")).is_file() else None
-    same_file = entry and entry.get("size") == stamp(path)["size"] and entry.get("mtime") == stamp(path)["mtime"]
+    same_file = bool(entry and prepared and entry.get("size") == stamp(path)["size"])
     clip = (Clip(prepared, entry["width"], entry["height"], entry["frames"], entry["fps"])
             if same_file and prepared else prepare(path, folder(root, ident), allow_low))
     check_size(clip.width, clip.height, allow_low)
     info, thumb = describe_clip(root, path, clip)
     entry = {
-        "id": ident, "schema": SCHEMA, "source": str(path.resolve()), "name": path.name,
+        "id": ident, "schema": SCHEMA, "source": str(path.resolve()), "name": label,
+        "names": [label], "aliases": [str(path.resolve())], "fingerprint": mark,
         "prepared": str(clip.path), **stamp(path),
         "width": clip.width, "height": clip.height, "frames": clip.frames, "fps": clip.fps,
         "seconds": round(clip.frames / clip.fps, 3),
@@ -242,15 +459,34 @@ def admit(path, allow_low=False, root=None):
     return clip, entry
 
 
+def take(path, allow_low=False, root=None, name=None):
+    """Use a stored description and embedding when the source file has not changed."""
+    path = Path(path)
+    root = Path(root or DEFAULT)
+    entry = lookup(path, root)
+    source = Path((entry or {}).get("source") or "")
+    try:
+        unchanged = bool(entry) and source.is_file() and entry.get("size") == source.stat().st_size
+    except OSError:
+        unchanged = False
+    if unchanged and is_ready(root, entry):
+        return reuse(entry, True)
+    return admit(path, allow_low, root, name)
+
+
 def lookup(path, root=None):
     path = Path(path).resolve()
     catalog = load(root or DEFAULT)
     entry = catalog["clips"].get(clip_id(path))
-    if entry and Path(entry.get("source", "")).is_file() and fresh(entry, entry["source"]):
-        return entry
-    for entry in catalog["clips"].values():
-        prepared = Path(entry.get("prepared", ""))
+    if entry and Path(entry.get("prepared", "")).is_file():
         source = Path(entry.get("source", ""))
-        if prepared.resolve() == path and source.is_file() and fresh(entry, source):
+        if source.is_file() and fresh(entry, source):
             return entry
+        if Path(entry.get("prepared", "")).is_file():
+            return entry
+    for entry in catalog["clips"].values():
+        if any(item.exists() and item.resolve() == path for item in entry_paths(entry)):
+            return entry
+    if path.is_file():
+        return find_fingerprint(catalog, fingerprint(path))
     return None

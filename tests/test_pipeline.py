@@ -1,5 +1,6 @@
 """Offline contract tests. MP4 fixtures model metadata; they are not playable video."""
 import json
+import math
 import struct
 import tempfile
 import unittest
@@ -11,8 +12,17 @@ from xml.etree import ElementTree as ET
 
 from run import Project, ROOT
 from src.editor import audio, media
-from src.editor.edit import Clip, Shot, assemble
+from src.editor.director import dress, merge_runs, window
+from src.editor.flow import beam_plan
+from src.editor.judge import inspect_plan, repair
+from src.editor.edit import Clip, Shot
+from src.editor.handles import (best_handle_pair, card_from_samples, entry_points,
+                               live_end, snap_in)
+from src.editor import library
+from src.editor.embed import load_record
 from src.editor.library import summarize
+from src.editor.render import handles, overlap_offsets
+from src.editor.watch import handle_times, local_moments, parse_watch
 from src.resolve.xml import export
 
 
@@ -24,18 +34,62 @@ def clicks(seconds, bpm=120):
     return pcm
 
 
+def thumps(seconds, bpm=120):
+    pcm = array("f", [0.0]) * (seconds * audio.RATE)
+    for i in range(round(seconds * bpm / 60)):
+        start = round(i * 60 * audio.RATE / bpm)
+        for k in range(700):
+            if start + k >= len(pcm):
+                break
+            pcm[start + k] += 0.95 * math.sin(2 * math.pi * 70 * k / audio.RATE) * math.exp(-k / 160)
+    return pcm
+
+
+def action_track(clip, seconds=3.0):
+    """A swing that rises, hits, and follows through. The early beats fall inside the wind-up."""
+    samples = []
+    for i in range(max(3, int(seconds * 10))):
+        t = round(i / 10, 2)
+        if t < 1.2:
+            mag, dx = 18 + t * 16, 3
+        elif t < 1.7:
+            mag, dx = 55, 3
+        elif t < 2.7:
+            mag, dx = 32, 3
+        else:
+            mag, dx = 3, 0
+        look = {"r": 80, "g": 70, "b": 60, "y": 90, "cx": 0.42, "cy": 0.5, "contrast": 28}
+        samples.append({"t": t, "hold": False, "look": look,
+                        "move": {"dx": dx, "dy": 0, "mag": mag, "sad": 4}})
+    card = card_from_samples(samples, seconds)
+    return {"clip": clip, "seconds": seconds, "samples": samples, "path": Path(f"{clip}.mp4"), "card": card}
+
+
+def fake_track(clip, seconds=6):
+    look = {"r": 80, "g": 70, "b": 60, "y": 72, "cx": 0.5, "cy": 0.5, "contrast": 30}
+    raw = bytes([90, 80, 70] * (32 * 18))
+    samples, t = [], 0.08
+    while t < seconds - 0.05:
+        samples.append({"t": round(t, 2), "look": look,
+                        "move": {"dx": 1, "dy": 0, "mag": 9, "sad": 2}, "raw": raw})
+        t += 0.35
+    return {"clip": clip, "seconds": seconds, "samples": samples, "path": Path(f"{clip}.mp4")}
+
+
 def box(kind, data):
     return struct.pack(">I4s", len(data) + 8, kind) + data
 
 
-def mp4(width=1920, height=1080, frames=960, delta=1000):
+def mp4(width=1920, height=1080, frames=960, delta=1000, tag=0):
     description = box(b"stsd", bytes(12) + b"avc1" + bytes(24) + struct.pack(">HH", width, height))
     timing = box(b"stts", struct.pack(">IIII", 0, 1, frames, delta))
     table = box(b"minf", box(b"stbl", description + timing))
     header = box(b"mdhd", bytes(12) + struct.pack(">I", 24000))
     handler = box(b"hdlr", bytes(8) + b"vide")
     movie = box(b"moov", box(b"trak", box(b"mdia", header + handler + table)))
-    return box(b"mdat", bytes(40)) + movie
+    payload = bytearray(40)
+    payload[0] = tag
+    return box(b"mdat", bytes(payload)) + movie
 
 
 class ProjectTest(unittest.TestCase):
@@ -52,64 +106,7 @@ class ProjectTest(unittest.TestCase):
         offline.start()
         self.addCleanup(offline.stop)
 
-    def test_song_to_xml(self):
-        track = self.project.analyze(clicks(60).tobytes())
-        self.assertEqual(track["bpm"], 120)
-        self.assertEqual([b[0] for b in track["beats"]], [i / 2 for i in range(120)])
-        ids = [self.project.add(f"source-{i}.mp4", lambda path: path.write_bytes(mp4()))["id"]
-               for i in range(2)]
-        for seconds in (15, 30, 60):
-            with self.subTest(duration=seconds):
-                config = {"duration": seconds, "start": 0 if seconds == 60 else 1.5,
-                          "track": track["id"], "clips": {ids[0]: 1, ids[1]: 10}, "mode": "xml"}
-                result = self.project.generate(config, bytes(48000 * 4 * seconds))
-                path = Path(result["path"])
-                root = ET.parse(path).getroot()
-                self.assertEqual(root.tag, "xmeml")
-                self.assertEqual(root.findtext("sequence/duration"), str(seconds * 24))
-                shots = root.findall("sequence/media/video/track/clipitem")
-                position, refs, consumed = 0, set(), {}
-                for clip in shots:
-                    start, end, a, b = [int(clip.findtext(k)) for k in ("start", "end", "in", "out")]
-                    self.assertEqual(position, start)
-                    self.assertEqual(start % 12, 0)
-                    self.assertGreater(end, start)
-                    self.assertEqual(end - start, b - a)
-                    self.assertLessEqual(b, 960)
-                    file = clip.find("file")
-                    ref = file.get("id")
-                    if ref not in refs:
-                        self.assertIn("%20", file.findtext("pathurl"))
-                        refs.add(ref)
-                    self.assertGreaterEqual(a, consumed.get(ref, 0))
-                    consumed[ref] = b
-                    position = end
-                self.assertEqual(position, seconds * 24)
-                self.assertEqual(len(refs), 2)
-                self.assertGreater(result["punches"], 0)
-                self.assertEqual(len(root.findall(".//keyframe")), result["punches"] * 2)
-                channels = root.findall("sequence/media/audio/track/clipitem")
-                self.assertEqual([c.findtext("sourcetrack/trackindex") for c in channels], ["1", "2"])
-                for c in channels:
-                    self.assertEqual(int(c.findtext("end")), position)
-                with wave.open(str(path.with_name("song.wav"))) as song:
-                    self.assertEqual(song.getnframes(), seconds * 48000)
-                    self.assertEqual(song.getnchannels(), 2)
-
-    def test_noninteger_beat_grid_and_mixed_rate(self):
-        beats = audio.analyze(clicks(60, 137))["beats"]
-        clip = Clip(self.folder / "a.mp4", 1920, 1080, 1800, 24000 / 1001)
-        shots = assemble([clip], beats, 0, 60, punches=False)
-        self.assertGreater(len(shots), 85)
-        for shot in shots:
-            index = round(shot.start * 137 / (24 * 60))
-            self.assertLessEqual(abs(shot.start - index * 24 * 60 / 137), 1)
-            self.assertFalse(shot.punch)
-            self.assertLessEqual(shot.source_out, clip.frames)
-        self.assertEqual(shots[-1].end, 1440)
-        self.assertGreater(shots[1].source_in, shots[0].source_out)
-
-    def test_media_checks_and_footage_shortage(self):
+    def test_media_checks(self):
         with self.assertRaisesRegex(ValueError, "minimum"):
             self.project.add("tiny", lambda path: path.write_bytes(mp4(960, 540)))
         self.assertFalse(list(self.folder.rglob("*.mp4")))
@@ -117,8 +114,6 @@ class ProjectTest(unittest.TestCase):
             self.project.add("invalid", lambda path: path.write_bytes(b"broken media"))
         data = self.project.add("valid", lambda path: path.write_bytes(mp4(1280, 720, 240, 1001)))
         self.assertAlmostEqual(data["fps"], 23.976, places=3)
-        with self.assertRaisesRegex(ValueError, "Not enough"):
-            assemble(list(self.project.clips.values()), [(i, 1, 1) for i in range(15)], 0, 15)
 
     def test_short_and_silent(self):
         with self.assertRaisesRegex(ValueError, "15 seconds"):
@@ -126,15 +121,9 @@ class ProjectTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "distinct beats"):
             audio.analyze([0] * 180000)
 
-    def test_highlight_and_motion(self):
+    def test_highlight(self):
         beats = [(i / 2, 5 if i >= 30 else 1, 1.0) for i in range(60)]
         self.assertEqual(audio.suggest(beats, 30, 15), 15)
-        clips = [Clip(self.folder / str(i), 1920, 1080, 960, 24, i) for i in range(4)]
-        shots = assemble(clips, beats, 0, 30)
-        quiet = [s.clip.motion for s in shots if s.start < 360]
-        loud = [s.clip.motion for s in shots if s.start >= 360]
-        self.assertGreater(len(loud), len(quiet))
-        self.assertGreater(min(loud), max(quiet))
 
     def test_folder_scan_and_low_res_toggle(self):
         clips = self.folder / "clips"
@@ -147,15 +136,112 @@ class ProjectTest(unittest.TestCase):
         loose = self.project.scan(clips, allow_low=True)
         self.assertEqual([c["height"] for c in loose["clips"]], [480])
         self.assertTrue(loose["clips"][0]["description"])
-        catalog = self.folder / "_library" / "catalog.json"
+        catalog = self.folder / "library" / "index.json"
         self.assertTrue(catalog.is_file())
         again = self.project.scan(clips, allow_low=True)
         self.assertEqual(again["clips"], [])
+        self.assertEqual(again["skipped"], 1)
         self.assertEqual(next(iter(self.project.clips.values())).path, clips / "sd.mp4")
         cached = json.loads(catalog.read_text(encoding="utf-8"))
         self.assertEqual(len(cached["clips"]), 1)
+        with self.assertRaisesRegex(ValueError, "already added"):
+            self.project.add("sd.mp4", lambda path: path.write_bytes(mp4(854, 480)), allow_low=True)
+        self.assertEqual(len(self.project.clips), 1)
+        copy = self.folder / "copy"
+        copy.mkdir()
+        (copy / "sd.mp4").write_bytes(mp4(854, 480))
+        third = self.project.scan(copy, allow_low=True)
+        self.assertEqual(third["clips"], [])
+        self.assertEqual(third["skipped"], 1)
+        self.assertEqual(len(json.loads(catalog.read_text(encoding="utf-8"))["clips"]), 1)
         with self.assertRaisesRegex(ValueError, "existing folder"):
             self.project.scan(self.folder / "missing")
+
+    def test_ready_clips_load_without_describing(self):
+        root = self.folder / "library"
+        media_file = self.folder / "cube.mp4"
+        media_file.write_bytes(mp4(854, 480, frames=48))
+        ident = "ready01"
+        dest = root / ident
+        dest.mkdir(parents=True)
+        (dest / "embed.json").write_text(json.dumps({
+            "model": "clip-vit-b-32",
+            "handles": [{"t": 0.2, "role": "enter", "vector": [1, 0]}],
+        }), encoding="utf-8")
+        (dest / "describe.json").write_text("{}", encoding="utf-8")
+        library.save(root, {"clips": {ident: {
+            "id": ident, "schema": 4, "source": str(media_file.resolve()),
+            "name": "cube.mp4", "prepared": str(media_file.resolve()),
+            "description": "already described",
+            "width": 854, "height": 480, "frames": 48, "fps": 24, "motion": 4,
+            "size": media_file.stat().st_size, "fingerprint": library.fingerprint(media_file),
+        }}})
+        self.project.library = root
+        with patch("src.editor.library.DEFAULT", root):
+            record = load_record(media_file)
+        self.assertEqual(record["handles"][0]["role"], "enter")
+        with patch.object(library, "describe_clip", side_effect=AssertionError("regenerated")):
+            result = self.project.load_ready()
+        self.assertEqual(len(result["clips"]), 1)
+        self.assertTrue(result["clips"][0]["cached"])
+        self.assertEqual(result["clips"][0]["description"], "already described")
+        again = self.project.load_ready()
+        self.assertEqual(again["clips"], [])
+        self.assertEqual(again["skipped"], 1)
+
+    def test_described_clip_loads_without_embeddings(self):
+        root = self.folder / "library"
+        media_file = self.folder / "sword.mp4"
+        media_file.write_bytes(mp4(854, 480, frames=48))
+        ident = "plain01"
+        (root / ident).mkdir(parents=True)
+        library.save(root, {"clips": {ident: {
+            "id": ident, "schema": 4, "source": str(media_file.resolve()),
+            "name": "sword.mp4", "prepared": str(media_file.resolve()),
+            "description": "a sword swing",
+            "width": 854, "height": 480, "frames": 48, "fps": 24, "motion": 4,
+            "size": media_file.stat().st_size, "fingerprint": library.fingerprint(media_file),
+        }}})
+        self.project.library = root
+        with patch.object(library, "describe_clip", side_effect=AssertionError("regenerated")):
+            result = self.project.load_ready()
+        self.assertEqual(len(result["clips"]), 1)
+        self.assertTrue(result["clips"][0]["cached"])
+        self.assertEqual(result["clips"][0]["description"], "a sword swing")
+        self.assertEqual(result["issues"], [])
+
+        grown = self.folder / "grown.mp4"
+        grown.write_bytes(mp4(854, 480, frames=48, tag=3))
+        rough = self.folder / "rough.mp4"
+        rough.write_bytes(mp4(854, 480, frames=48, tag=4))
+        (rough.with_suffix(".json")).write_text(json.dumps({"tags": "animated genga"}), encoding="utf-8")
+        missing = root / "gone.mp4"
+        library.save(root, {"clips": {
+            ident: library.load(root)["clips"][ident],
+            "grown": {
+                "id": "grown", "schema": 4, "source": str(grown.resolve()),
+                "name": "grown.mp4", "prepared": str(grown.resolve()),
+                "description": "resized", "width": 854, "height": 480,
+                "frames": 48, "fps": 24, "size": 1,
+            },
+            "rough": {
+                "id": "rough", "schema": 4, "source": str(rough.resolve()),
+                "name": "rough.mp4", "prepared": str(rough.resolve()),
+                "description": "a layout", "width": 854, "height": 480,
+                "frames": 48, "fps": 24, "size": rough.stat().st_size,
+            },
+            "gone": {
+                "id": "gone", "schema": 4, "source": str(missing),
+                "name": "gone.mp4", "prepared": str(missing),
+                "description": "deleted", "width": 854, "height": 480,
+                "frames": 48, "fps": 24, "size": 10,
+            },
+        }})
+        listed = self.project.load_ready()
+        self.assertEqual(listed["clips"], [])
+        self.assertTrue(any("source size changed" in item for item in listed["issues"]))
+        self.assertTrue(any("unfinished" in item for item in listed["issues"]))
+        self.assertTrue(any("missing file" in item for item in listed["issues"]))
 
     def test_action_description(self):
         clip = Clip(self.folder / "a.mp4", 852, 480, 48, 24)
@@ -187,3 +273,557 @@ class ProjectTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Unknown"):
             self.project.action("/search", {"title": "Series"})
         self.assertEqual(self.project.add("local", lambda p: p.write_bytes(mp4()))["height"], 1080)
+
+    def test_kicks_follow_bass_hits(self):
+        info = audio.analyze(thumps(30))
+        self.assertGreaterEqual(len(info["kicks"]), 20)
+        beats = [t for t, _, _ in info["beats"] if 1 <= t <= 10]
+        kicks = [t for t, _ in info["kicks"] if 1 <= t <= 10]
+        misses = 0
+        for t in beats:
+            if min(abs(t - k) for k in kicks) > 0.04:
+                misses += 1
+        self.assertLessEqual(misses, 2)
+        self.assertTrue(info["downbeats"])
+
+    def test_directed_cuts_can_leave_the_grid(self):
+        info = audio.analyze(clicks(30))
+        tracks = [action_track(1), fake_track(2, 1.2), fake_track(3, 1.2)]
+        plan = beam_plan(tracks, info["beats"], 4, 0, kicks=info["kicks"], downbeats=info["downbeats"])
+        self.assertEqual(plan[0]["start"], 0)
+        self.assertEqual(plan[-1]["end"], 4)
+        action = next(shot for shot in plan if shot["excerpt"]["clip"] == 1)
+        self.assertGreaterEqual(action["excerpt"]["dur"], 1.5)
+        self.assertEqual(len({shot["excerpt"]["clip"] for shot in plan}), len(plan))
+        for left, right in zip(plan, plan[1:]):
+            self.assertNotEqual(left["excerpt"]["clip"], right["excerpt"]["clip"])
+
+    def test_same_clip_runs_merge_and_judge_repairs_reuse(self):
+        tracks = [fake_track(1, 8), fake_track(2, 8), fake_track(3, 8)]
+        plan = [
+            {"excerpt": {"clip": 1, "start": 0.0, "dur": 0.8}, "start": 0.0, "end": 0.8,
+             "transition": "cut", "effect": "none"},
+            {"excerpt": {"clip": 1, "start": 0.8, "dur": 0.7}, "start": 0.8, "end": 1.5,
+             "transition": "swoosh_left", "effect": "none"},
+            {"excerpt": {"clip": 1, "start": 1.5, "dur": 0.7}, "start": 1.5, "end": 2.2,
+             "transition": "cut", "effect": "none"},
+            {"excerpt": {"clip": 1, "start": 0.0, "dur": 1.0}, "start": 2.2, "end": 3.2,
+             "transition": "flash", "effect": "none"},
+        ]
+        issues = inspect_plan(plan, 3)
+        self.assertTrue(any(item["kind"] == "same_clip" for item in issues))
+        self.assertTrue(any(item["kind"] == "false_transition" for item in issues))
+        merged = merge_runs(plan, tracks)
+        self.assertEqual(len(merged), 1)
+        self.assertEqual(merged[0]["excerpt"]["clip"], 1)
+        self.assertEqual(merged[0]["end"], 3.2)
+        reused = plan + [{"excerpt": {"clip": 2, "start": 0.0, "dur": 1.0}, "start": 3.2, "end": 4.2,
+                          "transition": "cut", "effect": "none"},
+                         {"excerpt": {"clip": 1, "start": 0.0, "dur": 1.0}, "start": 4.2, "end": 5.2,
+                          "transition": "cut", "effect": "none"}]
+        fixed = repair(reused, tracks, 5.2)
+        clips = [shot["excerpt"]["clip"] for shot in fixed]
+        self.assertEqual(clips[0], 1)
+        self.assertEqual(len(clips), len(set(clips)))
+        self.assertFalse(any(item["kind"] == "same_clip" for item in inspect_plan(fixed, 3)))
+
+    def test_local_story_and_watch_json(self):
+        moments = local_moments(fake_track(1, 4))
+        self.assertGreaterEqual(len(moments), 1)
+        self.assertIn("role", moments[0])
+        parsed = parse_watch('noise {"clips":[{"clip":2,"about":"a punch","moments":[]}]}')
+        self.assertEqual(parsed[0]["clip"], 2)
+
+    def test_transition_handles_center_on_the_cut(self):
+        plan = [
+            {"start": 0, "end": 2, "transition": "cut", "excerpt": {"start": 0.4, "clip": 1}},
+            {"start": 2, "end": 4, "transition": "dissolve", "excerpt": {"start": 1.0, "clip": 2}},
+        ]
+        preroll, tail, fade = handles(plan)
+        self.assertGreater(preroll[1], 0)
+        self.assertEqual(fade[1], preroll[1] + tail[0])
+        self.assertEqual(preroll[1], tail[0])
+        lengths = [48, 48, 48]
+        many = [{"transition": "cut"}, {"transition": "whip_right"}, {"transition": "whip_left"}]
+        offsets, stream = overlap_offsets(lengths, [0, 3, 3], [3, 3, 0], many)
+        self.assertEqual(offsets, [None, 45, 93])
+        self.assertEqual(stream, sum(lengths))
+
+
+def fake_samples(seconds, kind="hold", fps=10):
+    samples = []
+    count = max(3, int(seconds * fps))
+    for i in range(count):
+        t = round(i / fps, 2)
+        look = {"r": 80, "g": 70, "b": 60, "y": 72, "cx": 0.5, "cy": 0.5, "contrast": 30}
+        move = {"dx": 0, "dy": 0, "mag": 3, "sad": 2}
+        if kind == "chase":
+            swirl = ((-3, -3), (3, -3), (3, 3), (-3, 3))[i % 4]
+            move = {"dx": swirl[0], "dy": swirl[1], "mag": 42, "sad": 8}
+            look = dict(look, contrast=48, y=70 + (i % 3) * 4)
+        elif kind == "impact" and i == count // 2:
+            move = {"dx": 1, "dy": 0, "mag": 48, "sad": 22}
+            look = dict(look, y=140, contrast=60)
+        elif kind == "fade" and t >= seconds - 1.2:
+            look = dict(look, y=max(4, 40 - (t - (seconds - 1.2)) * 30), contrast=12)
+            move = {"dx": 0, "dy": 0, "mag": 4, "sad": 2}
+        elif kind == "fade":
+            swirl = ((3, -3), (-3, 3))[i % 2]
+            move = {"dx": swirl[0], "dy": swirl[1], "mag": 46, "sad": 9}
+            look = dict(look, contrast=50)
+        samples.append({"t": t, "look": look, "move": move})
+    return samples
+
+
+class HandleCardTest(unittest.TestCase):
+    def test_hold_chase_impact_and_fade_cards(self):
+        hold = card_from_samples(fake_samples(2.0, "hold"), 2.0)
+        chase = card_from_samples(fake_samples(3.0, "chase"), 3.0)
+        impact = card_from_samples(fake_samples(2.0, "impact"), 2.0)
+        fade = card_from_samples(fake_samples(4.0, "fade"), 4.0)
+        self.assertEqual(hold["technique"], "hold")
+        self.assertEqual(chase["technique"], "chase")
+        self.assertTrue(any(shot["technique"] == "impact" for shot in impact["shots"])
+                        or impact["technique"] in {"impact", "clash", "effects"})
+        self.assertTrue(fade["dead"])
+        self.assertGreaterEqual(fade["dead"][-1]["t"], 2.4)
+        self.assertLess(live_end(fade, 4.0), 3.8)
+        self.assertTrue(chase["handles"])
+        self.assertTrue(all(handle["t"] < live_end(fade, 4.0) + 0.05 for handle in fade["handles"]))
+
+    def test_mid_action_handles_beat_head_and_tail(self):
+        left = card_from_samples(fake_samples(3.0, "chase"), 3.0)
+        right = card_from_samples(fake_samples(3.0, "chase"), 3.0)
+        matched = best_handle_pair(left, right)
+        self.assertIsNotNone(matched)
+        score, outgoing, incoming = matched
+        self.assertLess(score, 20)
+        self.assertGreaterEqual(outgoing["mag"], 18)
+        self.assertGreaterEqual(incoming["mag"], 18)
+        self.assertNotEqual(outgoing["role"], "enter")
+
+    def test_dead_tail_is_not_an_entry_or_out_point(self):
+        card = card_from_samples(fake_samples(4.0, "fade"), 4.0)
+        starts = entry_points(card, 0.0, 0.6, 4.0)
+        self.assertTrue(starts)
+        self.assertTrue(all(start < live_end(card, 4.0) for start in starts))
+        aligned = entry_points({
+            "dead": [],
+            "handles": [
+                {"t": 0.2, "role": "enter", "mag": 20, "technique": "slash"},
+                {"t": 2.4, "role": "exit", "mag": 22, "technique": "slash"},
+            ],
+        }, 0.0, 0.8, 4.0)
+        self.assertTrue(any(abs(start - 1.6) < 0.05 for start in aligned))
+        snapped = snap_in(card, 3.7, 4.0, 0.4)
+        self.assertLess(snapped, live_end(card, 4.0))
+
+    def test_handle_times_prefer_cut_candidates(self):
+        card = card_from_samples(fake_samples(3.0, "chase"), 3.0)
+        times = handle_times(card, 3.0)
+        handle_set = {round(item["t"], 2) for item in card["handles"]}
+        self.assertGreaterEqual(len(times), 3)
+        self.assertTrue(any(any(abs(when - t) < 0.06 for t in handle_set) for when in times))
+
+
+class EmbeddingFlowTest(unittest.TestCase):
+    def test_shared_tags_and_closer_frames_score_lower(self):
+        from src.editor.embed import cosine, mark_distinctive, select_handles, visual_cost
+
+        self.assertAlmostEqual(cosine([1.0, 0.0], [1.0, 0.0]), 1.0)
+        self.assertAlmostEqual(cosine([1.0, 0.0], [0.0, 1.0]), 0.0)
+        chosen = select_handles({
+            "dead": [{"t": 2.0, "end": 3.0}],
+            "handles": [
+                {"t": 0.2, "role": "enter"}, {"t": 0.8, "role": "peak"},
+                {"t": 1.2, "role": "impact"}, {"t": 2.4, "role": "exit"},
+            ],
+        })
+        self.assertEqual([item["t"] for item in chosen], [0.2, 0.8, 1.2])
+        left = {"distinctive": ["smears", "impact_frames"], "vectors": [
+            {"t": 1.0, "role": "peak", "vector": [1.0, 0.0]}]}
+        close = {"distinctive": ["smears", "lightning"], "vectors": [
+            {"t": 0.4, "role": "enter", "vector": [0.98, 0.2]}]}
+        far = {"distinctive": ["fire"], "vectors": [
+            {"t": 0.4, "role": "enter", "vector": [0.0, 1.0]}]}
+        self.assertLess(visual_cost(left, close, 1.0, 0.4), visual_cost(left, far, 1.0, 0.4))
+        tracks = []
+        for index, extra in enumerate(("smears", "smears", "fire", "ice"), 1):
+            tracks.append({"clip": index, "tags": ["yutapon_cubes", "animated", extra, f"only{index}"]})
+        mark_distinctive(tracks)
+        self.assertEqual(tracks[0]["distinctive"], ["smears"])
+        self.assertNotIn("only1", tracks[0]["distinctive"])
+        self.assertEqual(tracks[2]["distinctive"], [])
+
+
+def shot_pair(left, right):
+    return [
+        {"excerpt": left, "start": 0.0, "end": 2.0, "transition": "cut", "effect": "none"},
+        {"excerpt": right, "start": 2.0, "end": 4.0, "transition": "cut", "effect": "none"},
+    ]
+
+
+def moving(clip, dx=3, mag=12, contrast=40, cx=0.5, y=80):
+    look = {"r": 90, "g": 80, "b": 70, "y": y, "cx": cx, "cy": 0.5, "contrast": contrast}
+    move = {"dx": dx, "dy": 0, "mag": mag}
+    return {"clip": clip, "start": 0.2, "dur": 1.6, "head": look, "tail": dict(look),
+            "enter": dict(move), "exit": dict(move), "energy": mag}
+
+
+class DirectorToolTest(unittest.TestCase):
+    def test_sakuga_request_is_bounded(self):
+        from fetch_sakuga import clamp_count, clean_tags, folder_name, safe_name
+
+        self.assertEqual(clamp_count(50), 20)
+        self.assertEqual(clamp_count("3"), 3)
+        self.assertEqual(clamp_count(0), 1)
+        self.assertEqual(clean_tags("  flcl  -genga "), "flcl -genga")
+        self.assertEqual(folder_name("FLCL yutaka_nakamura"), "flcl_yutaka_nakamura")
+        self.assertEqual(safe_name("../../windows", "flcl"), "windows")
+        self.assertEqual(safe_name("", "flcl logo"), "flcl_logo")
+        with self.assertRaises(ValueError):
+            clean_tags("flcl; rm")
+        with self.assertRaises(ValueError):
+            clamp_count("many")
+
+
+class UnfinishedClipTest(unittest.TestCase):
+    def test_genga_and_production_materials_are_rejected(self):
+        from src.editor.library import unfinished
+        self.assertTrue(unfinished("animated genga yutaka_nakamura"))
+        self.assertTrue(unfinished(["production_materials", "layout"]))
+        self.assertFalse(unfinished("animated smears fighting yutaka_nakamura"))
+
+
+class FlowDressTest(unittest.TestCase):
+    def setUp(self):
+        self.beats = [(0.0, 0.4, 0.3), (2.0, 1.0, 0.95), (3.6, 0.3, 0.2)]
+        self.kicks = [(2.0, 1.0)]
+
+    def dress(self, left, right, style):
+        return dress(shot_pair(left, right), self.beats, 0, 4, kicks=self.kicks, style=style)
+
+    def test_matching_pictures_stay_hard_cuts(self):
+        plan = self.dress(moving(1), moving(2), "flow")
+        self.assertEqual(plan[1]["transition"], "match")
+        self.assertEqual(plan[0]["look"], "ember")
+        self.assertFalse(plan[1]["transition"].startswith("swoosh"))
+
+    def test_continued_motion_smears_instead_of_sliding(self):
+        left = moving(1, contrast=14, cx=0.15, y=70)
+        right = moving(2, contrast=14, cx=0.85, y=72)
+        plan = self.dress(left, right, "flow")
+        self.assertEqual(plan[1]["transition"], "whip_right")
+        whipped = self.dress(left, right, "whip")
+        self.assertEqual(whipped[1]["transition"], "whip_right")
+        self.assertEqual(whipped[0]["look"], "bloom")
+
+    def test_ink_flashes_the_hit_and_leak_blows_out_brightness(self):
+        plan = self.dress(moving(1), moving(2), "ink")
+        self.assertIn(plan[1]["transition"], {"flash", "impact"})
+        self.assertEqual(plan[1]["effect"], "punch_in")
+        self.assertEqual(plan[0]["look"], "ink")
+        leaked = self.dress(moving(1, y=24, contrast=16, cx=0.2),
+                            moving(2, y=96, contrast=16, cx=0.8), "leak")
+        self.assertEqual(leaked[1]["transition"], "leak")
+        self.assertEqual(leaked[0]["look"], "heat")
+
+    def test_zoom_style_punches_through_the_hit(self):
+        plan = self.dress(moving(1), moving(2), "zoom")
+        self.assertEqual(plan[1]["transition"], "zoom")
+        self.assertEqual(plan[1]["effect"], "punch_out")
+        self.assertEqual(plan[0]["look"], "night")
+        mixed = self.dress(moving(1, y=20, contrast=16, cx=0.2),
+                           moving(2, y=90, contrast=16, cx=0.8), "mix")
+        self.assertEqual(mixed[1]["transition"], "leak")
+        self.assertEqual(mixed[0]["look"], "ember")
+        from src.editor.director import pick_join
+        quiet = {"kick": False, "accent": 0.2, "bar": False, "loop": False, "energy": 0.3}
+        smeared = pick_join("mix", moving(1, contrast=12, cx=0.2, y=40, mag=14),
+                            moving(2, contrast=12, cx=0.8, y=44, mag=14), quiet, "", False, False)
+        self.assertEqual(smeared, "whip_right")
+        from src.editor.director import direction_bias
+        fight = {"tags": ["smears", "fighting"], "card": {"technique": "slash"}}
+        stare = {"tags": ["character_acting"], "card": {"technique": "hold"}}
+        self.assertLess(direction_bias(fight, "favor combat"), direction_bias(stare, "favor combat"))
+        self.assertEqual(direction_bias(fight, ""), 0)
+        logo = {"name": "logo", "about": "FLCL logo flashes", "tags": [], "card": {}}
+        other = {"name": "brawl", "about": "a punch", "tags": ["fighting"], "card": {"technique": "slash"}}
+        self.assertLess(direction_bias(logo, "Flash the FLCL logo"),
+                        direction_bias(other, "Flash the FLCL logo"))
+
+    def test_opposing_motion_smears_into_the_oncoming_shot(self):
+        left = moving(1, dx=6, contrast=14, cx=0.2, y=40, mag=16)
+        right = moving(2, dx=-6, contrast=14, cx=0.8, y=48, mag=16)
+        plan = self.dress(left, right, "flow")
+        self.assertEqual(plan[1]["transition"], "whip_right")
+        quiet = [(0.0, 0.3, 0.2), (2.0, 0.3, 0.2), (4.0, 0.2, 0.1)]
+        stills = dress(shot_pair(moving(1, dx=0, mag=1, contrast=10, cx=0.2, y=30),
+                                 moving(2, dx=0, mag=1, contrast=10, cx=0.8, y=90)),
+                       quiet, 0, 4, kicks=[], style="flow")
+        self.assertEqual(stills[1]["transition"], "cut")
+        flashed = dress(shot_pair(moving(1), moving(2)), self.beats, 0, 4, kicks=self.kicks,
+                        style="flow", flow=[{"from": 1, "to": 2, "bridge": "flash"}])
+        self.assertEqual(flashed[1]["transition"], "flash")
+
+    def test_settle_keeps_beam_shots_and_clamps_bounds(self):
+        from src.editor.director import settle
+
+        info = audio.analyze(clicks(30))
+        tracks = [fake_track(1, 6), fake_track(2, 6), fake_track(3, 6)]
+        plan = [
+            {"excerpt": window(tracks[0], 0.1, 1.5), "start": 0.05, "end": 2.0,
+             "transition": "cut", "effect": "none"},
+            {"excerpt": window(tracks[1], 0.1, 1.5), "start": 2.0, "end": 3.9,
+             "transition": "cut", "effect": "none"},
+        ]
+        kept = settle(plan, tracks, info["beats"], 0, 4, info["kicks"], info["downbeats"], "flow")
+        self.assertEqual([shot["excerpt"]["clip"] for shot in kept], [1, 2])
+        self.assertEqual(kept[0]["start"], 0.0)
+        self.assertEqual(kept[-1]["end"], 4.0)
+
+    def test_held_frames_do_not_count_as_stopped_motion(self):
+        from src.editor.eye import W, H
+        from src.editor.handles import samples_from_raw
+
+        still = bytes([30, 40, 50]) * (W * H)
+        moved = bytes([220, 180, 40]) * (W * H)
+        samples = samples_from_raw([still, still, still, moved], fps=10)
+        self.assertTrue(samples[1]["hold"])
+        self.assertTrue(samples[2]["hold"])
+        self.assertFalse(samples[3]["hold"])
+        self.assertEqual(samples[1]["move"]["mag"], 0)
+        self.assertGreater(samples[3]["move"]["mag"], 20)
+
+    def test_rising_swing_is_not_an_out_point(self):
+        from src.editor.flow import segments_for
+
+        segments = segments_for(action_track(1))
+        self.assertTrue(segments)
+        self.assertTrue(all(segment["in"] < 0.35 for segment in segments))
+        self.assertTrue(all(segment["out"] >= 1.4 for segment in segments))
+        self.assertTrue(any(segment["phase"] in {"impact", "follow"} for segment in segments))
+
+    def test_close_up_does_not_match_a_distant_figure(self):
+        from src.editor.director import picture_continues, pick_join, scale_jump
+        from src.editor.flow import pair_cost
+
+        close = moving(1, contrast=46, cx=0.5, y=70)
+        close["tail"] = dict(close["tail"], fill=0.62)
+        close["head"] = dict(close["head"], fill=0.62)
+        wide = moving(2, contrast=44, cx=0.5, y=68)
+        wide["head"] = dict(wide["head"], fill=0.18)
+        wide["tail"] = dict(wide["tail"], fill=0.18)
+        same = moving(3, contrast=45, cx=0.5, y=70)
+        same["head"] = dict(same["head"], fill=0.58)
+        same["tail"] = dict(same["tail"], fill=0.58)
+        self.assertTrue(scale_jump(close, wide))
+        self.assertFalse(picture_continues(close, wide))
+        quiet = {"kick": True, "accent": 1.0, "bar": True, "loop": False, "energy": 1}
+        self.assertEqual(pick_join("flow", close, wide, quiet, "", True, False), "dissolve")
+        self.assertTrue(picture_continues(close, same))
+
+        def track(clip, fill):
+            look = {"r": 40, "g": 40, "b": 50, "y": 42, "cx": 0.5, "cy": 0.5, "contrast": 40, "fill": fill}
+            sample = {"t": 1.0, "look": look, "move": {"dx": 0, "dy": 0, "mag": 1}}
+            return {"clip": clip, "seconds": 2, "samples": [sample], "vectors": []}
+
+        self.assertLess(
+            pair_cost(track(1, 0.62), 1.0, track(2, 0.58), 1.0),
+            pair_cost(track(1, 0.62), 1.0, track(3, 0.18), 1.0),
+        )
+
+        def tinted(clip, red):
+            look = {"r": red, "g": 40, "b": 180, "y": 70, "cx": 0.5, "cy": 0.5, "contrast": 40,
+                    "fill": 0.5, "fg_cx": 0.5, "fg_cy": 0.5, "fg_fill": 0.5}
+            sample = {"t": 1.0, "look": look, "move": {"dx": 3, "dy": 0, "mag": 16},
+                      "subject": {"dx": 3, "dy": 0, "mag": 4}}
+            return {"clip": clip, "seconds": 2, "samples": [sample], "vectors": []}
+
+        same_action = pair_cost(tinted(1, 30), 1.0, tinted(2, 200), 1.0)
+        turned = tinted(3, 30)
+        turned["samples"][0]["move"] = {"dx": -3, "dy": 0, "mag": 16}
+        turned["samples"][0]["subject"] = {"dx": -3, "dy": 0, "mag": 4}
+        self.assertLess(same_action, pair_cost(tinted(1, 30), 1.0, turned, 1.0))
+
+    def test_sequence_choice_does_not_invent_times(self):
+        from src.editor import grok
+
+        sequences = [{"cost": 3.0, "plan": [{
+            "excerpt": {"clip": 4, "start": 0.4, "dur": 1.8, "phase": "follow"},
+            "start": 0.0, "end": 1.8, "flow": 6.0, "beat": 0.4, "reason": "held the action",
+        }]}]
+
+        def fake(text, images=None, name="AnimeEditor sequence"):
+            self.assertIn("Do not invent", text)
+            self.assertIn("\"in\":0.4", text.replace(" ", ""))
+            return '{"sequence":0,"why":"the follow-through finishes"}', {"model": "test"}
+
+        with patch.object(grok, "run_prompt", fake):
+            index, why, usage, _raw = grok.pick_sequence(sequences, "hold the swing")
+        self.assertEqual(index, 0)
+        self.assertIn("follow-through", why)
+        self.assertEqual(usage["model"], "test")
+
+    def test_resolve_presets_include_whips_and_grades(self):
+        from src.editor.looks import LOOKS, shot_filter, transition_spec
+        from src.resolve.presets import write
+
+        self.assertEqual(transition_spec("whip_up")["axis"], "y")
+        self.assertEqual(transition_spec("leak")["edge"], "warm")
+        self.assertEqual(transition_spec("swoosh_left")["resolve"], "Edge Wipe")
+        self.assertIn("hue=s=0", LOOKS["ink"])
+        self.assertIn("gblur", shot_filter("none", 24, "x", None))
+        self.assertIn("colorbalance", shot_filter("none", 24, tint_out=True))
+        with tempfile.TemporaryDirectory() as tmp:
+            written = write(Path(tmp))
+            names = {path.name for path in written}
+            self.assertIn("AEP Whip Left.setting", names)
+            self.assertIn("AEP Light Leak.setting", names)
+            self.assertIn("AEP Zoom Through.setting", names)
+            self.assertIn("AEP Ink.setting", names)
+            text = {path.name: path.read_text(encoding="utf-8") for path in written}
+            self.assertIn("DirectionalBlur", text["AEP Whip Left.setting"])
+            self.assertIn("MainInput2", text["AEP Whip Left.setting"])
+            self.assertIn("Screen", text["AEP Light Leak.setting"])
+            self.assertIn("BrightnessContrast", text["AEP Ink.setting"])
+            self.assertNotIn("MainInput2", text["AEP Ink.setting"])
+            self.assertIn("OutgoingPath", text["AEP Swoosh Left.setting"])
+
+
+class OptimizationTest(unittest.TestCase):
+    def test_load_motion_accepts_schema9_without_motion_rgb(self):
+        from src.editor.director import load_motion
+
+        with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
+            root = Path(tmp) / "library"
+            clip_path = Path(tmp) / "clip.mp4"
+            clip_path.write_bytes(mp4(854, 480, frames=48))
+            ident = "opt01"
+            clip_dir = root / ident
+            clip_dir.mkdir(parents=True)
+            samples = [{
+                "t": 0.0, "hold": False,
+                "look": {"y": 80, "cx": 0.5, "cy": 0.5, "contrast": 30, "blob": 0.25},
+                "move": {"dx": 2, "dy": 0, "mag": 12, "sad": 3},
+                "camera": {"dx": 0, "dy": 0, "mag": 0, "sad": 0},
+                "subject": {"dx": 2, "dy": 0, "mag": 2, "sad": 0},
+            }]
+            (clip_dir / "motion.json").write_text(json.dumps({
+                "schema": 9, "size": clip_path.stat().st_size, "samples": samples,
+            }), encoding="utf-8")
+            library.save(root, {"clips": {ident: {
+                "id": ident, "schema": 4, "source": str(clip_path.resolve()),
+                "name": "clip.mp4", "prepared": str(clip_path.resolve()),
+                "description": "ok", "width": 854, "height": 480, "frames": 48,
+                "fps": 24, "size": clip_path.stat().st_size,
+                "fingerprint": library.fingerprint(clip_path),
+            }}})
+            with patch("src.editor.director.DEFAULT", root), patch("src.editor.library.DEFAULT", root):
+                loaded = load_motion(clip_path)
+            self.assertEqual(loaded, samples)
+            self.assertFalse((clip_dir / "motion.rgb").exists())
+
+    def test_library_index_cache_invalidates_on_save(self):
+        with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
+            root = Path(tmp) / "library"
+            library.save(root, {"clips": {"a": {"id": "a", "name": "first"}}})
+            self.assertEqual(library.load(root)["clips"]["a"]["name"], "first")
+            # Mutate returned copy without affecting cached data.
+            copy_one = library.load(root)
+            copy_one["clips"]["a"]["name"] = "mutated"
+            self.assertEqual(library.load(root)["clips"]["a"]["name"], "first")
+            library.save(root, {"clips": {"a": {"id": "a", "name": "second"}}})
+            self.assertEqual(library.load(root)["clips"]["a"]["name"], "second")
+
+    def test_block_shift_coarse_to_fine_recovers_shift(self):
+        from src.editor.eye import split_motion
+
+        w, h = 64, 36
+        # Create a frame with a bright high-contrast square and shift it right by 4, down by 2.
+        def frame(ox, oy):
+            buf = bytearray(w * h * 3)
+            for y in range(h):
+                for x in range(w):
+                    val = 20
+                    if ox <= x < ox + 10 and oy <= y < oy + 8:
+                        val = 220
+                    # Add faint diagonal texture so edge blocks carry the camera shift too.
+                    if (x - ox) % 12 == 0 or (y - oy) % 12 == 0:
+                        val = max(val, 110)
+                    i = (y * w + x) * 3
+                    buf[i] = buf[i + 1] = buf[i + 2] = val
+            return bytes(buf)
+
+        prev_raw = frame(24, 12)
+        curr_raw = frame(28, 14)
+        move, camera, _subject = split_motion(prev_raw, curr_raw, search=6, width=w, height=h)
+        # In _block_shift, matching a[x] against b[x + ox] returns the positive shift (dx=4, dy=2).
+        self.assertEqual((move["dx"], move["dy"]), (4, 2))
+        self.assertEqual((camera["dx"], camera["dy"]), (4, 2))
+
+    def test_flow_search_matches_pair_cost_and_respects_order(self):
+        from src.editor.flow import pair_cost, search
+
+        info = audio.analyze(clicks(20))
+        tracks = [action_track(i, 3.0) for i in range(1, 5)]
+        results = search(tracks, info["beats"], 6.0, 0.0, info["kicks"], info["downbeats"])
+        self.assertTrue(results)
+        plan = results[0]["plan"]
+        self.assertEqual(plan[0]["start"], 0.0)
+        self.assertEqual(plan[-1]["end"], 6.0)
+        for left, right in zip(plan, plan[1:]):
+            self.assertNotEqual(left["excerpt"]["clip"], right["excerpt"]["clip"])
+            expected = pair_cost(
+                tracks[left["excerpt"]["clip"] - 1], left["excerpt"]["start"] + left["excerpt"]["dur"],
+                tracks[right["excerpt"]["clip"] - 1], right["excerpt"]["start"],
+                left.get("phase") or "", right.get("phase") or "",
+            )
+            self.assertAlmostEqual(right["flow"], round(expected, 1), places=1)
+
+    def test_render_cluster_ranges_and_join_commands(self):
+        from src.editor import render as render_mod
+
+        plan = [
+            {"transition": "cut"},
+            {"transition": "match"},
+            {"transition": "whip_right"},
+            {"transition": "cut"},
+            {"transition": "dissolve"},
+            {"transition": "flash"},
+        ]
+        offsets = [None, None, 45, None, 93, 120]
+        self.assertEqual(render_mod.cluster_ranges(plan, offsets), [[0], [1, 2], [3, 4, 5]])
+
+        calls = []
+
+        def fake_run(args, timeout=600):
+            calls.append(list(args))
+
+        with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
+            folder = Path(tmp)
+            parts = [folder / f"s{i}.mp4" for i in range(3)]
+            for p in parts:
+                p.write_bytes(b"mp4")
+            dest = folder / "picture.mp4"
+            hard_plan = [{"transition": "cut"}, {"transition": "match"}, {"transition": "cut"}]
+            with patch.object(render_mod, "run", side_effect=fake_run):
+                render_mod.join(parts, hard_plan, [24, 24, 24], [0, 0, 0], [0, 0, 0], dest, 72,
+                                look="ember", already_graded=True)
+            # Hard cuts only must execute exactly 1 concat -c copy call with zero re-encoding.
+            self.assertEqual(len(calls), 1)
+            self.assertIn("concat", calls[0])
+            self.assertIn("copy", calls[0])
+            self.assertNotIn("libx264", calls[0])
+            self.assertFalse((folder / "_concat.txt").exists())
+
+            calls.clear()
+            mixed_plan = [{"transition": "cut"}, {"transition": "whip_right"}, {"transition": "cut"}]
+            with patch.object(render_mod, "run", side_effect=fake_run):
+                render_mod.join(parts, mixed_plan, [24, 24, 24], [0, 2, 0], [2, 0, 0], dest, 72,
+                                look="ember", already_graded=True)
+            # 1 localized 2-shot xfade cluster + 1 concat -c copy = 2 calls total (not O(N^2)).
+            self.assertEqual(len(calls), 2)
+            self.assertIn("xfade=transition=fade", " ".join(calls[0]))
+            self.assertIn("concat", calls[1])
+            self.assertIn("copy", calls[1])

@@ -1,0 +1,387 @@
+"""Hard caps for RAM, CPU, and GPU memory.
+
+The editor, FFmpeg children, and CLIP encoding share one job. Windows kills a
+process that tries to grow past the job limit, so a runaway encode cannot take
+the rest of the machine with it.
+"""
+import os
+import sys
+import threading
+from contextlib import contextmanager
+
+# Companion, preview, and project builds. CLIP encoding gets a little more room.
+JOB_MEMORY = 2 * 1024 ** 3
+ENCODE_MEMORY = 3 * 1024 ** 3
+PROCESS_MEMORY = 1536 * 1024 ** 2
+ENCODE_PROCESS_MEMORY = 2560 * 1024 ** 2
+CPU_PERCENT = 25
+THREADS = 2
+MAX_PROCESSES = 12
+MIN_FREE_RAM = 1536 * 1024 ** 2
+MIN_FREE_COMMIT = 2 * 1024 ** 3
+MAX_CAPTURE = 64 * 1024 ** 2
+VRAM_BYTES = 0
+MUTEX_NAME = "Local\\AnimeEditorPlus.Instance"
+
+_armed = False
+_job = None
+_job_note = ""
+_mutex = None
+_lock = threading.Lock()
+_run_lock = threading.Lock()
+_encode = False
+
+
+def _exe_name(value):
+    text = str(value).replace("\\", "/").rsplit("/", 1)[-1]
+    return text.lower()
+
+
+def banner():
+    memory = ENCODE_MEMORY if _encode else JOB_MEMORY
+    note = f" ({_job_note})" if _job_note else ""
+    return (f"Resource caps: {memory // (1024 ** 3)} GB RAM, {CPU_PERCENT}% CPU, "
+            f"{THREADS} threads, {VRAM_BYTES} bytes of GPU memory, one job at a time.{note}")
+
+
+def available_ram():
+    if sys.platform == "win32":
+        return _windows_memory()[0]
+    try:
+        pages = os.sysconf("SC_AVPHYS_PAGES")
+        size = os.sysconf("SC_PAGE_SIZE")
+        return int(pages) * int(size)
+    except (AttributeError, OSError, ValueError):
+        return MIN_FREE_RAM
+
+
+def available_commit():
+    if sys.platform == "win32":
+        return _windows_memory()[1]
+    return available_ram()
+
+
+def ensure_headroom():
+    free = available_ram()
+    commit = available_commit()
+    if free < MIN_FREE_RAM:
+        raise ValueError(
+            f"Only {free // (1024 ** 2)} MB of RAM is free. "
+            f"AnimeEditor+ needs {MIN_FREE_RAM // (1024 ** 2)} MB free before it starts FFmpeg.")
+    if commit < MIN_FREE_COMMIT:
+        raise ValueError(
+            f"Only {commit // (1024 ** 2)} MB of commit is free. "
+            f"AnimeEditor+ needs {MIN_FREE_COMMIT // (1024 ** 2)} MB of commit before it starts FFmpeg.")
+
+
+def ffmpeg_args(argv):
+    """Force software decode on every input, cap filter threads, and bound x264."""
+    args = [str(part) for part in argv]
+    if not args:
+        return args
+    if "ffprobe" in _exe_name(args[0]):
+        return args
+    out = [args[0]]
+    if "-nostdin" not in args:
+        out.append("-nostdin")
+    if "-filter_threads" not in args:
+        out += ["-filter_threads", "1"]
+    if "-filter_complex_threads" not in args:
+        out += ["-filter_complex_threads", "1"]
+
+    last_input = max((idx for idx, token in enumerate(args) if token == "-i"), default=-1)
+    has_out_threads = any(token == "-threads" for token in args[last_input + 1:]) if last_input >= 0 else ("-threads" in args)
+    has_x264_params = "-x264-params" in args
+    x264_added = False
+
+    i = 1
+    prev_was_hwaccel = False
+    prev_was_threads = False
+    while i < len(args):
+        token = args[i]
+        if token == "-i":
+            # Apply software decode and input thread cap to every -i input.
+            if not prev_was_hwaccel:
+                out += ["-hwaccel", "none"]
+            if not prev_was_threads:
+                out += ["-threads", str(THREADS)]
+            out.append(token)
+            if i + 1 < len(args):
+                out.append(args[i + 1])
+                i += 2
+            else:
+                i += 1
+            prev_was_hwaccel = False
+            prev_was_threads = False
+            continue
+        if token == "-hwaccel" and i + 1 < len(args):
+            out += [token, args[i + 1]]
+            prev_was_hwaccel = True
+            i += 2
+            continue
+        if token == "-threads" and i + 1 < len(args):
+            out += [token, args[i + 1]]
+            prev_was_threads = True
+            i += 2
+            continue
+        if token == "libx264" and i > 0 and args[i - 1] in ("-c:v", "-vcodec", "-codec:v"):
+            out.append(token)
+            if not has_out_threads:
+                out += ["-threads", str(THREADS)]
+                has_out_threads = True
+            if not has_x264_params and not x264_added:
+                out += ["-x264-params", f"threads={THREADS}:lookahead-threads=1:sliced-threads=0:rc-lookahead=20"]
+                x264_added = True
+            prev_was_hwaccel = False
+            prev_was_threads = False
+            i += 1
+            continue
+        out.append(token)
+        if token not in ("-safe",):
+            prev_was_hwaccel = False
+            prev_was_threads = False
+        i += 1
+
+    # Fallback if libx264 appeared without a standard -c:v/-vcodec flag.
+    if not has_x264_params and not x264_added and "libx264" in args:
+        insert_at = max(1, len(out) - 1)
+        extra = []
+        if not has_out_threads:
+            extra += ["-threads", str(THREADS)]
+        extra += ["-x264-params", f"threads={THREADS}:lookahead-threads=1:sliced-threads=0:rc-lookahead=20"]
+        out[insert_at:insert_at] = extra
+    return out
+
+
+def arm(encode=False):
+    """Apply the process, job, CPU, and GPU caps once."""
+    global _armed, _encode
+    with _lock:
+        if _armed:
+            return
+        _encode = bool(encode)
+        _hide_gpu()
+        _limit_threads()
+        if sys.platform == "win32":
+            _claim_instance()
+            _arm_windows(encode)
+        _armed = True
+
+
+def attach(pid):
+    """Put a child process in the same job when the parent could not join it."""
+    if sys.platform != "win32" or not _job or not pid:
+        return
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+    kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    PROCESS_SET_QUOTA = 0x0100
+    PROCESS_TERMINATE = 0x0001
+    PROCESS_SET_INFORMATION = 0x0200
+    handle = kernel32.OpenProcess(
+        PROCESS_SET_QUOTA | PROCESS_TERMINATE | PROCESS_SET_INFORMATION, False, int(pid))
+    if not handle:
+        return
+    kernel32.AssignProcessToJobObject(_job, handle)
+    kernel32.CloseHandle(handle)
+
+
+@contextmanager
+def exclusive():
+    """One FFmpeg or encode step on this machine at a time."""
+    arm(_encode)
+    ensure_headroom()
+    if not _run_lock.acquire(blocking=False):
+        raise ValueError("AnimeEditor+ is already running a capped job. Wait for it to finish.")
+    try:
+        yield
+    finally:
+        _run_lock.release()
+
+
+def _hide_gpu():
+    os.environ["CUDA_VISIBLE_DEVICES"] = "-1"
+    os.environ["HIP_VISIBLE_DEVICES"] = "-1"
+    os.environ["NVIDIA_VISIBLE_DEVICES"] = ""
+    os.environ["GPU_DEVICE_ORDINAL"] = "-1"
+    os.environ["OPENCV_OPENCL_RUNTIME"] = "disabled"
+
+
+def _limit_threads():
+    value = str(THREADS)
+    for key in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS",
+                "NUMEXPR_NUM_THREADS", "TORCH_NUM_THREADS", "VECLIB_MAXIMUM_THREADS"):
+        os.environ[key] = value
+
+
+def _windows_memory():
+    import ctypes
+    from ctypes import wintypes
+
+    class MEMORYSTATUSEX(ctypes.Structure):
+        _fields_ = [
+            ("dwLength", wintypes.DWORD),
+            ("dwMemoryLoad", wintypes.DWORD),
+            ("ullTotalPhys", ctypes.c_uint64),
+            ("ullAvailPhys", ctypes.c_uint64),
+            ("ullTotalPageFile", ctypes.c_uint64),
+            ("ullAvailPageFile", ctypes.c_uint64),
+            ("ullTotalVirtual", ctypes.c_uint64),
+            ("ullAvailVirtual", ctypes.c_uint64),
+            ("ullAvailExtendedVirtual", ctypes.c_uint64),
+        ]
+
+    status = MEMORYSTATUSEX()
+    status.dwLength = ctypes.sizeof(MEMORYSTATUSEX)
+    if not ctypes.WinDLL("kernel32", use_last_error=True).GlobalMemoryStatusEx(ctypes.byref(status)):
+        return MIN_FREE_RAM, MIN_FREE_COMMIT
+    return int(status.ullAvailPhys), int(status.ullAvailPageFile)
+
+
+def _arm_windows(encode):
+    global _job, _job_note
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+    kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+    kernel32.CreateJobObjectW.argtypes = [wintypes.LPVOID, wintypes.LPCWSTR]
+    kernel32.SetInformationJobObject.argtypes = [
+        wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD]
+    kernel32.SetInformationJobObject.restype = wintypes.BOOL
+    kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+    kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
+    kernel32.SetPriorityClass.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    kernel32.SetPriorityClass.restype = wintypes.BOOL
+    kernel32.SetProcessAffinityMask.argtypes = [wintypes.HANDLE, ctypes.c_size_t]
+    kernel32.SetProcessAffinityMask.restype = wintypes.BOOL
+
+    BELOW_NORMAL_PRIORITY_CLASS = 0x00004000
+    process = kernel32.GetCurrentProcess()
+    kernel32.SetPriorityClass(process, BELOW_NORMAL_PRIORITY_CLASS)
+
+    job = kernel32.CreateJobObjectW(None, None)
+    if job:
+        memory = ENCODE_MEMORY if encode else JOB_MEMORY
+        process_memory = ENCODE_PROCESS_MEMORY if encode else PROCESS_MEMORY
+        if _set_job_memory(kernel32, job, memory, process_memory):
+            cpu_ok = _set_job_cpu(kernel32, job)
+            if kernel32.AssignProcessToJobObject(job, process):
+                _job = job
+                if not cpu_ok:
+                    _job_note = "warning: CPU rate cap unavailable; RAM cap active"
+                return
+        kernel32.CloseHandle(job)
+    # Nested jobs or missing rights: pin the process to two logical CPUs.
+    kernel32.SetProcessAffinityMask(process, (1 << THREADS) - 1)
+    _job_note = "warning: Windows Job Object unavailable; pinned to CPU affinity only"
+
+
+def _set_job_memory(kernel32, job, job_memory, process_memory):
+    import ctypes
+    from ctypes import wintypes
+
+    class IO_COUNTERS(ctypes.Structure):
+        _fields_ = [
+            ("ReadOperationCount", ctypes.c_uint64),
+            ("WriteOperationCount", ctypes.c_uint64),
+            ("OtherOperationCount", ctypes.c_uint64),
+            ("ReadTransferCount", ctypes.c_uint64),
+            ("WriteTransferCount", ctypes.c_uint64),
+            ("OtherTransferCount", ctypes.c_uint64),
+        ]
+
+    class JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
+        _fields_ = [
+            ("PerProcessUserTimeLimit", ctypes.c_int64),
+            ("PerJobUserTimeLimit", ctypes.c_int64),
+            ("LimitFlags", wintypes.DWORD),
+            ("MinimumWorkingSetSize", ctypes.c_size_t),
+            ("MaximumWorkingSetSize", ctypes.c_size_t),
+            ("ActiveProcessLimit", wintypes.DWORD),
+            ("Affinity", ctypes.c_size_t),
+            ("PriorityClass", wintypes.DWORD),
+            ("SchedulingClass", wintypes.DWORD),
+        ]
+
+    class JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
+        _fields_ = [
+            ("BasicLimitInformation", JOBOBJECT_BASIC_LIMIT_INFORMATION),
+            ("IoInfo", IO_COUNTERS),
+            ("ProcessMemoryLimit", ctypes.c_size_t),
+            ("JobMemoryLimit", ctypes.c_size_t),
+            ("PeakProcessMemoryUsed", ctypes.c_size_t),
+            ("PeakJobMemoryUsed", ctypes.c_size_t),
+        ]
+
+    JobObjectExtendedLimitInformation = 9
+    JOB_OBJECT_LIMIT_PROCESS_MEMORY = 0x00000100
+    JOB_OBJECT_LIMIT_JOB_MEMORY = 0x00000200
+    JOB_OBJECT_LIMIT_ACTIVE_PROCESS = 0x00000008
+    JOB_OBJECT_LIMIT_PRIORITY_CLASS = 0x00000020
+    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
+    BELOW_NORMAL_PRIORITY_CLASS = 0x00004000
+
+    info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+    info.BasicLimitInformation.LimitFlags = (
+        JOB_OBJECT_LIMIT_PROCESS_MEMORY | JOB_OBJECT_LIMIT_JOB_MEMORY
+        | JOB_OBJECT_LIMIT_ACTIVE_PROCESS | JOB_OBJECT_LIMIT_PRIORITY_CLASS
+        | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)
+    info.BasicLimitInformation.ActiveProcessLimit = MAX_PROCESSES
+    info.BasicLimitInformation.PriorityClass = BELOW_NORMAL_PRIORITY_CLASS
+    info.ProcessMemoryLimit = process_memory
+    info.JobMemoryLimit = job_memory
+    return bool(kernel32.SetInformationJobObject(
+        job, JobObjectExtendedLimitInformation, ctypes.byref(info), ctypes.sizeof(info)))
+
+
+def _set_job_cpu(kernel32, job):
+    import ctypes
+    from ctypes import wintypes
+
+    class JOBOBJECT_CPU_RATE_CONTROL_INFORMATION(ctypes.Structure):
+        _fields_ = [
+            ("ControlFlags", wintypes.DWORD),
+            ("CpuRate", wintypes.DWORD),
+        ]
+
+    JobObjectCpuRateControlInformation = 15
+    JOB_OBJECT_CPU_RATE_CONTROL_ENABLE = 0x1
+    JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP = 0x4
+    info = JOBOBJECT_CPU_RATE_CONTROL_INFORMATION()
+    info.ControlFlags = JOB_OBJECT_CPU_RATE_CONTROL_ENABLE | JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP
+    info.CpuRate = CPU_PERCENT * 100
+    kernel32.SetInformationJobObject.argtypes = [
+        wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD]
+    return bool(kernel32.SetInformationJobObject(
+        job, JobObjectCpuRateControlInformation, ctypes.byref(info), ctypes.sizeof(info)))
+
+
+def _claim_instance():
+    """Only one AnimeEditor+ process may hold the machine caps at a time."""
+    global _mutex
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateMutexW.restype = wintypes.HANDLE
+    kernel32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
+    kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    kernel32.WaitForSingleObject.restype = wintypes.DWORD
+    handle = kernel32.CreateMutexW(None, False, MUTEX_NAME)
+    if not handle:
+        raise ValueError("Could not create the AnimeEditor+ resource lock.")
+    WAIT_OBJECT_0 = 0
+    WAIT_ABANDONED = 0x00000080
+    result = kernel32.WaitForSingleObject(handle, 0)
+    if result not in (WAIT_OBJECT_0, WAIT_ABANDONED):
+        kernel32.CloseHandle(handle)
+        raise ValueError("AnimeEditor+ is already running. Close the other copy first.")
+    _mutex = handle

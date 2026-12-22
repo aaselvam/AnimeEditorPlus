@@ -1,0 +1,27 @@
+{
+	Tools = ordered() {
+		AEP_Heat = GroupOperator {
+			Inputs = ordered() {
+				MainInput1 = InstanceInput { SourceOp = "Grade", Source = "Input", },
+			},
+			Outputs = { MainOutput1 = InstanceOutput { SourceOp = "Tint", Source = "Output", } },
+			ViewInfo = GroupInfo { Pos = { 0, 0 } },
+			Tools = ordered() {
+				Grade = BrightnessContrast { Inputs = {
+					Contrast = Input { Value = 0.16, },
+					Saturation = Input { Value = 1.25, },
+					Gain = Input { Value = 1.04, },
+					Gamma = Input { Value = 0.94, },
+					Lift = Input { Value = 0.0, },
+				}, ViewInfo = OperatorInfo { Pos = { 0, 0 } }, },
+				Tint = ColorGain { Inputs = {
+					Input = Input { SourceOp = "Grade", Source = "Output", },
+					GainRed = Input { Value = 1.18, },
+					GainGreen = Input { Value = 0.96, },
+					GainBlue = Input { Value = 0.82, },
+				}, ViewInfo = OperatorInfo { Pos = { 120, 0 } }, },
+			},
+		}
+	},
+	ActiveTool = "AEP_Heat"
+}

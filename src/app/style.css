@@ -9,7 +9,8 @@
 * { box-sizing: border-box }
 [hidden], .sprites { display: none !important }
 body, h1, h2, p { margin: 0 }
-button, input, select { font: inherit; color: inherit; accent-color: var(--accent) }
+button, input, select, textarea { font: inherit; color: inherit; accent-color: var(--accent) }
+textarea { width: 100%; min-height: 72px; resize: vertical; border: 1px solid #d5d9e5; border-radius: 9px; padding: 8px 13px; }
 button, select, input:not([type=range]), .input {
   min-height: 40px; border: 1px solid #d5d9e5; border-radius: 9px; background: white;
   padding: 8px 13px; font-size: 14px;
@@ -73,6 +74,7 @@ a { color: var(--accent); text-underline-offset: 2px }
 .credit { font-size: 13px }
 #empty { display: grid; justify-items: center; gap: 6px; text-align: center; background: #fafbfe; padding: 28px 10px; border: 1.5px dashed #cdd2e3; border-radius: 12px; margin-top: 20px }
 #empty svg { width: 28px; height: 28px; stroke-width: 1.45; color: #847adb; margin-bottom: 4px }
+.library .inline { flex-wrap: wrap; justify-content: flex-end }
 .options { margin-top: 12px; gap: 14px; flex-wrap: wrap }
 .toggle { display: flex; gap: 8px; align-items: center; font-weight: 500; font-size: 14px; cursor: pointer }
 .toggle input { width: 16px; height: 16px; margin: 0 }
@@ -115,6 +117,10 @@ footer { padding: 18px 0 36px; font-size: 13px }
 dialog { width: min(460px, 94vw); color: inherit; box-shadow: 0 24px 80px #15153424 }
 dialog::backdrop { background: #11132683; backdrop-filter: blur(3px) }
 dialog p, dialog ol { margin: 16px 0 }
+dialog .stack { display: grid; gap: 8px; margin-top: 8px }
+dialog .stack input { width: 100% }
+#sakugaCount { width: 96px }
+dialog .actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 18px }
 dialog ol { padding-left: 24px }
 dialog li { margin-bottom: 10px }
 #player { width: min(840px, 95vw) }

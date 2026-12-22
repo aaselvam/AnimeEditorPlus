@@ -46,8 +46,10 @@
         <section class="panel library">
           <div class="row"><h2>Footage <span id="count">0</span></h2>
             <div class="inline">
+              <button id="readyBtn">Load ready clips</button>
+              <button class="ghost" id="sakugaBtn">Sakuga</button>
+              <button class="ghost" id="folderBtn"><svg><use href="#folder"/></svg>Choose folder</button>
               <button class="ghost" id="localBtn">Add files</button>
-              <button id="folderBtn"><svg><use href="#folder"/></svg>Choose clip folder</button>
             </div>
             <input type="file" id="local" accept="video/*,.mkv,.mov" multiple hidden>
           </div>
@@ -56,7 +58,8 @@
             <small id="folderPath"></small>
           </div>
           <div id="empty"><svg><use href="#film"/></svg><strong>Add footage to your edit</strong>
-            <p>Choose the folder your clips live in. Nothing is copied unless it needs converting.<br>
+            <p>Load ready clips to use footage that already has a description and embeddings.<br>
+              Choose a folder only for new footage, or download a Sakugabooru batch.<br>
               <span id="resNote">720p minimum · 1080p preferred</span></p></div>
           <div id="clips"></div>
           <div class="issues" hidden><div class="row"><strong>Skipped files</strong><button class="ghost" id="clearIssues">Dismiss</button></div><ul id="issues"></ul></div>
@@ -70,9 +73,18 @@
           <button>15s</button><button>30s</button><button>45s</button><button>60s</button>
         </div>
         <div class="field row"><label for="start">Start <small>in seconds</small></label><input type="number" id="start" value="0" min="0" step="0.01" disabled></div>
-        <div class="field"><label for="effects">Beat accents</label>
-          <select id="effects"><option value="xml">Directed transitions</option><option value="bake">Punch-ins · rendered</option><option value="off">Cuts only</option></select>
-          <p id="effectNote"></p>
+        <div class="field"><label for="style">Flow style</label>
+          <select id="style">
+            <option value="flow">Flow match</option>
+            <option value="ink">Ink flash</option>
+            <option value="leak">Light leak</option>
+            <option value="zoom">Zoom through</option>
+            <option value="whip">Whip blur</option>
+            <option value="mix">All techniques</option>
+          </select>
+        </div>
+        <div class="field"><label for="direction">Director note <small>this is the cut</small></label>
+          <textarea id="direction" rows="4" maxlength="800" placeholder="Flash the logo on the opening beats, then the computer guy. Flow into the eye, the headache, and the red figure climbing out. Finish on the fight."></textarea>
         </div>
         <hr>
         <div class="row"><strong>Output</strong><small>FCP 7 XML</small></div>
@@ -88,16 +100,31 @@
         </div>
       </aside>
     </div>
-    <footer>Finished cuts stay in <b>animeeditorplus_projects/edits</b>. Keep songs and clips in <b>_source</b>. Keep this tab open while editing.</footer>
+    <footer>Songs live in <b>audio</b>, footage in <b>footage</b>, and finished cuts in <b>edits</b>. Keep this tab open while editing.</footer>
   </main>
   <dialog id="help">
     <h2>Import into Resolve Free</h2>
     <ol><li>Build a timeline, then choose <b>Show XML in folder</b>.</li>
       <li>In a new 24 fps Resolve project, choose <b>File → Import → Timeline</b> and select <b>AnimeEditorPlus.xml</b>.</li>
       <li>Enable automatic source clip import and sizing information if available. Use “Scale entire image to fit” for mixed resolutions.</li>
-      <li>Check sync and zooms. If motion is missing, rebuild with rendered punch-ins using the optional FFmpeg tools.</li></ol>
+      <li>Check sync and joins against the song. The rendered MP4 bakes the style's grade and transitions.</li>
+      <li>For the smear, flash, leak, and zoom, install <b>resolve_presets</b> and drag the matching <b>AEP</b> transition onto the cut. Drag <b>AEP Ember, Ink, Heat, Night, or Bloom</b> from Effects onto the clips. The MP4 already has that grade.</li></ol>
     <p>Keep the project folder in place. XML links to the media; it doesn’t contain it.</p>
     <form method="dialog"><button class="primary">Got it</button></form>
+  </dialog>
+  <dialog id="sakuga">
+    <h2>Download from Sakugabooru</h2>
+    <p>Save a small batch of safe posts, then add them to this edit. Sources under 720p are kept. At most 20 clips, and the download pauses between files.</p>
+    <div class="stack">
+      <label for="sakugaTags">Tags</label>
+      <input id="sakugaTags" placeholder="flcl yutaka_nakamura -genga" maxlength="120" autocomplete="off">
+      <label for="sakugaCount">Clips <small>1–20</small></label>
+      <input id="sakugaCount" type="number" min="1" max="20" value="10">
+    </div>
+    <div class="actions">
+      <button type="button" id="sakugaCancel">Cancel</button>
+      <button type="button" class="primary" id="sakugaGo">Download</button>
+    </div>
   </dialog>
   <dialog id="player"><div class="row"><h2 id="videoTitle"></h2><form method="dialog"><button>Close</button></form></div>
     <video id="video" controls playsinline preload="metadata"></video><p id="videoMessage"></p></dialog>

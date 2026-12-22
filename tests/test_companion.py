@@ -55,11 +55,36 @@ class CompanionTest(unittest.TestCase):
         self.assertEqual(clip["name"], "Sample clip.mp4")
         preview = self.request("/media/" + clip["id"], headers={"Range": "bytes=5-30"}, expected=206)
         self.assertEqual(preview, video[5:31])
-        options = {"track": analysis["id"], "start": 0, "duration": 15, "mode": "off",
+        options = {"track": analysis["id"], "start": 0, "duration": 15,
                    "clips": {clip["id"]: 1.5}}
-        result = self.request("/export", bytes(15 * 48000 * 4), {"X-Edit": json.dumps(options)})
+        with self.assertRaises(AssertionError):
+            self.request("/export", bytes(15 * 48000 * 4), {"X-Edit": json.dumps(options)}, expected=200)
+        err = self.request("/export", bytes(15 * 48000 * 4), {"X-Edit": json.dumps(options)}, expected=400)
+        self.assertIn("ffmpeg", err["error"].lower())
+
+        def fake_render(dest, clips, plan, music, seconds, name, look):
+            xml_path = dest / "AnimeEditorPlus.xml"
+            mp4_path = dest / "edit.mp4"
+            xml_path.write_text("<xmeml/>", encoding="utf-8")
+            mp4_path.write_bytes(b"mp4")
+            return xml_path, mp4_path, [SimpleNamespace()]
+
+        fake_plan = [{"excerpt": {"clip": 1, "start": 0.0, "dur": 15.0},
+                      "start": 0.0, "end": 15.0, "transition": "cut", "effect": "none"}]
+        fake_report = {"source": "beam", "error": "", "tracks": [], "planner": "beam"}
+        with (patch.object(media, "can_render", return_value=True),
+              patch.object(media, "ffmpeg", return_value="ffmpeg"),
+              patch("run.direct", return_value=(fake_plan, fake_report)),
+              patch("run.render", side_effect=fake_render),
+              patch("run.review", return_value={"ok": True, "issues": [], "source": "local", "repair": False})):
+            result = self.request("/export", bytes(15 * 48000 * 4), {"X-Edit": json.dumps(options)})
+        self.assertEqual(result["shots"], 1)
         self.assertEqual(result["punches"], 0)
         self.assertTrue(self.server.project.last_export.is_file())
+
+    def test_sakuga_tags_are_checked_before_download(self):
+        result = self.request("/sakuga", json.dumps({"tags": "../etc", "count": 50}).encode(), expected=400)
+        self.assertIn("tag", result["error"].lower())
 
     def test_reject_stale_session_and_unknown_files(self):
         self.request("/analyze", b"{}", {"X-Session": ""}, expected=403)

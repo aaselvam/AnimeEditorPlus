@@ -1,0 +1,41 @@
+# UI and local server
+
+Files: `run.py`, `src/app/index.html`, `src/app/app.js`, `src/app/style.css`, `Start AnimeEditorPlus.bat`
+
+## Server
+
+`run.py` binds `127.0.0.1` on a free port, prints the URL, and opens a browser. It serves the three UI files, clip media, thumbnails, and the last MP4 preview.
+
+Every request must use the printed host. POST requests also need the session token. One project lock allows one operation at a time.
+
+## Routes
+
+| Route | Role |
+|---|---|
+| `GET /` `/app.js` `/style.css` | UI |
+| `GET /media/<id>` | clip bytes, with Range |
+| `GET /thumb/<id>` | thumbnail |
+| `GET /preview` | last rendered MP4 |
+| `POST /analyze` | 12 kHz mono PCM, returns beats and highlight starts |
+| `POST /clip` | upload one video |
+| `POST /pick` | folder dialog or a given path |
+| `POST /ready` | load described library clips |
+| `POST /sakuga` | download a small Sakuga batch, then scan it |
+| `POST /export` | build the edit from the selected section PCM |
+| `POST /folder` | open the last export folder |
+
+Upload limits: 2 GB per clip, 20 minutes of analysis PCM, 60 seconds of export PCM.
+
+## Browser flow
+
+1. Choose a song. The page downmixes to 12 kHz mono and posts `/analyze`.
+2. Pick duration and start, or Find highlight.
+3. Load ready clips, choose a folder, add files, or download Sakuga.
+4. Choose style and optional director note.
+5. Build timeline. The page posts the selected stereo section and the edit options.
+
+The folder picker is a short PowerShell WinForms dialog. It is not an FFmpeg call.
+
+## Generate
+
+`Project.generate` writes the section WAV, calls `direct` and `render` (FFmpeg with `libx264` is required), runs the judge, copies the MP4 to `edits/edit_N.mp4`, and returns the path.

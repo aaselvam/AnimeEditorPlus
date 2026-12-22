@@ -18,7 +18,6 @@ test("duration, highlight, editable start, footage gate and stereo selection", (
   }
   const get = id => elements.get(id);
   get("presets").children = [15, 30, 45, 60].map(n => ({textContent: `${n}s`, setAttribute() {}}));
-  get("effects").value = "xml";
   const sandbox = vm.createContext({
     document: {
       documentElement: {dataset: {tools: "no"}},

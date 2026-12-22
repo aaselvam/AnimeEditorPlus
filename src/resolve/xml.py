@@ -2,7 +2,7 @@
 from xml.etree import ElementTree as ET
 
 from src.editor.edit import FPS
-from src.editor.looks import XFADES
+from src.editor.looks import fusion_name, transition_spec
 
 
 def tag(parent, name, value=None, **attrs):
@@ -85,14 +85,14 @@ CATEGORY = {"Cross Dissolve": "Dissolve", "Additive Dissolve": "Dissolve",
 
 def transition(track, left, right):
     """Center a Resolve-importable transition on the cut if both sources have handles."""
-    preset = XFADES.get(right.transition)
+    preset = transition_spec(right.transition)
     if not preset or right.fade < 2:
         return
     half = right.fade // 2
     if (left.source_out + round(half * left.clip.fps / FPS) > left.clip.frames
             or right.source_in - round(half * right.clip.fps / FPS) < 0):
         return
-    name = preset[3]
+    name = preset["resolve"]
     node = tag(track, "transitionitem")
     rate(node)
     tag(node, "start", right.start - half)
@@ -133,6 +133,7 @@ def export(path, shots, music, name):
         c = shot.clip
         node = item(track, f"v{i}", c.path, c.frames, c.fps, shot.start, shot.end,
                     shot.source_in, shot.source_out)
+        tag(node, "comment", fusion_name(shot.transition if i else "cut"))
         source = reference(node, known, c.path, c.frames, c.fps)
         if source is not None:
             video_format(tag(source, "video"), c.width, c.height, c.fps)
