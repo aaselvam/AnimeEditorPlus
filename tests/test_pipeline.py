@@ -827,3 +827,107 @@ class OptimizationTest(unittest.TestCase):
             self.assertIn("xfade=transition=fade", " ".join(calls[0]))
             self.assertIn("concat", calls[1])
             self.assertIn("copy", calls[1])
+
+
+class HighlightTrimTest(unittest.TestCase):
+    def test_dark_impact_frames_are_not_marked_dead(self):
+        from src.editor.handles import card_from_samples, dead_ranges
+
+        # Dark night sakuga with 1-frame black/white impact flashes must stay alive.
+        samples = []
+        for i in range(40):
+            t = round(i / 10, 2)
+            if i in (12, 13, 25):
+                look = {"r": 12, "g": 12, "b": 14, "y": 10.0, "cx": 0.5, "cy": 0.5, "contrast": 52.0}
+                move = {"dx": 4, "dy": -2, "mag": 85.0, "sad": 22.0}
+            elif i in (14, 26):
+                look = {"r": 230, "g": 230, "b": 235, "y": 225.0, "cx": 0.5, "cy": 0.5, "contrast": 64.0}
+                move = {"dx": 4, "dy": -1, "mag": 92.0, "sad": 24.0}
+            else:
+                look = {"r": 14, "g": 14, "b": 20, "y": 13.0, "cx": 0.45, "cy": 0.5, "contrast": 26.0}
+                move = {"dx": 3, "dy": 0, "mag": 34.0, "sad": 8.0}
+            samples.append({"t": t, "hold": False, "look": look, "move": move,
+                            "camera": {"dx": 1, "dy": 0, "mag": 1.0},
+                            "subject": {"dx": 2, "dy": 0, "mag": 2.5}})
+        self.assertEqual(dead_ranges(samples, 4.0), [])
+        card = card_from_samples(samples, 4.0)
+        self.assertNotEqual(card["technique"], "dead")
+        self.assertTrue(any(shot["technique"] != "dead" for shot in card["shots"]))
+
+        # Genuine dark flat tail must still be marked dead.
+        fade_tail = card_from_samples(fake_samples(4.0, "fade"), 4.0)
+        self.assertTrue(fade_tail["dead"])
+
+    def test_highlight_segments_trims_fat_and_finds_buried_peaks(self):
+        from src.editor.handles import card_from_samples, highlight_segments
+
+        # 34s clip: dead-air intro (0-10s), buried impact burst (11-14s),
+        # dead-air mid (14.5-22s), sustained hero sakuga (23-28.5s), dead tail (29.5-34s).
+        samples = []
+        for i in range(340):
+            t = round(i / 10, 2)
+            if 11.0 <= t <= 14.0:
+                flash = (i % 4 == 0)
+                y = 210.0 if flash else 45.0
+                look = {"r": y, "g": y, "b": y, "y": y, "cx": 0.5, "cy": 0.5,
+                        "contrast": 58.0 if flash else 38.0, "act_fill": 0.36, "blob": 0.28}
+                move = {"dx": 4, "dy": 0, "mag": 75.0 if flash else 44.0, "sad": 12.0}
+                subj = {"dx": 3, "dy": 0, "mag": 3.8}
+            elif 23.0 <= t <= 28.5:
+                y = 140.0 if (i % 7 == 0) else 85.0
+                look = {"r": 95, "g": 85, "b": 80, "y": y, "cx": 0.5, "cy": 0.5,
+                        "contrast": 46.0, "act_fill": 0.38, "blob": 0.30}
+                move = {"dx": 3, "dy": -1, "mag": 48.0, "sad": 9.0}
+                subj = {"dx": 3, "dy": -1, "mag": 3.4}
+            else:
+                look = {"r": 40, "g": 40, "b": 42, "y": 40.0 if t < 30.0 else 5.0,
+                        "cx": 0.5, "cy": 0.5, "contrast": 8.0, "act_fill": 0.01, "blob": 0.15}
+                move = {"dx": 0, "dy": 0, "mag": 2.0, "sad": 1.0}
+                subj = {"dx": 0, "dy": 0, "mag": 0.0}
+            samples.append({"t": t, "hold": False, "look": look, "move": move,
+                            "camera": {"dx": 0, "dy": 0, "mag": 0.0}, "subject": subj})
+
+        card = card_from_samples(samples, 34.0)
+        segs = highlight_segments(samples, 34.0, card=card)
+        self.assertTrue(segs)
+        self.assertLessEqual(len(segs), 12)
+        self.assertTrue(any(seg["in"] >= 10.5 and seg["out"] <= 14.8 for seg in segs))
+        self.assertTrue(any(seg["in"] >= 22.5 and seg["out"] <= 29.2 for seg in segs))
+        self.assertTrue(any(seg["tier"] == "hero" and seg["in"] >= 22.0 for seg in segs))
+        self.assertTrue(all(seg["out"] - seg["in"] <= 6.85 for seg in segs))
+        self.assertFalse(any(seg["out"] <= 9.5 for seg in segs))
+
+    def test_beam_search_prefers_buried_highlights_and_avoids_micro_chop_spam(self):
+        from src.editor.flow import search
+        from src.editor.handles import card_from_samples
+
+        def buried_sakuga_track(clip_id):
+            samples = []
+            for i in range(180):
+                t = round(i / 10, 2)
+                if 7.0 <= t <= 11.2:
+                    look = {"r": 120, "g": 90, "b": 80, "y": 170.0 if i % 5 == 0 else 80.0,
+                            "cx": 0.5, "cy": 0.5, "contrast": 50.0, "act_fill": 0.38, "blob": 0.30}
+                    move = {"dx": 3, "dy": 0, "mag": 55.0, "sad": 9.0}
+                    subj = {"dx": 3, "dy": 0, "mag": 3.5}
+                else:
+                    look = {"r": 45, "g": 45, "b": 48, "y": 45.0, "cx": 0.5, "cy": 0.5,
+                            "contrast": 9.0, "act_fill": 0.01, "blob": 0.30}
+                    move = {"dx": 0, "dy": 0, "mag": 2.0, "sad": 1.0}
+                    subj = {"dx": 0, "dy": 0, "mag": 0.0}
+                samples.append({"t": t, "hold": False, "look": look, "move": move,
+                                "camera": {"dx": 0, "dy": 0, "mag": 0.0}, "subject": subj})
+            return {"clip": clip_id, "seconds": 18.0, "samples": samples,
+                    "path": Path(f"sakuga_{clip_id}.mp4"), "card": card_from_samples(samples, 18.0)}
+
+        tracks = [buried_sakuga_track(i) for i in range(1, 7)]
+        info = audio.analyze(clicks(20))
+        plan = search(tracks, info["beats"], 10.0, 0.0, info["kicks"], info["downbeats"])[0]["plan"]
+        self.assertTrue(plan)
+        self.assertLessEqual(len(plan), 8)
+        for shot in plan:
+            ex = shot["excerpt"]
+            self.assertGreaterEqual(ex["start"], 6.4)
+            self.assertLessEqual(ex["start"] + ex["dur"], 11.8)
+            self.assertGreaterEqual(shot.get("quality", 0), 0.55)
+

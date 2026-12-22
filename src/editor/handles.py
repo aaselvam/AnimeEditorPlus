@@ -156,20 +156,32 @@ def _turns(samples):
 
 
 def dead_ranges(samples, seconds):
-    """Fade, black, and a near-still tail are unusable as in or out points."""
+    """Fade, truly black/still gaps, and near-still tails are unusable as in or out points.
+
+    Dark sakuga frames and 1-2 frame black impact flashes carry strong motion or contrast
+    and must NOT be flagged as dead.
+    """
     if not samples:
         return [{"t": 0.0, "end": round(seconds, 2)}]
     dead = []
     start = None
     for item in samples:
-        black = item["look"]["y"] < 16
+        look = item.get("look") or {}
+        move = item.get("move") or {}
+        y = float(look.get("y", 0))
+        contrast = float(look.get("contrast", 0))
+        mag = float(move.get("mag", 0))
+        black = (y < 14 and contrast <= 14 and mag < 10) or (y < 6 and contrast <= 14 and mag < 16)
         if black:
             if start is None:
                 start = item["t"]
         elif start is not None:
-            dead.append({"t": round(start, 2), "end": round(item["t"], 2)})
+            end_t = item["t"]
+            edge = start <= 0.12 or end_t >= seconds - 0.12
+            if (edge and end_t - start >= 0.18) or end_t - start >= 0.35:
+                dead.append({"t": round(start, 2), "end": round(end_t, 2)})
             start = None
-    if start is not None:
+    if start is not None and seconds - start >= 0.18:
         dead.append({"t": round(start, 2), "end": round(seconds, 2)})
     last_live = None
     for item in samples:
@@ -180,14 +192,17 @@ def dead_ranges(samples, seconds):
             if item["move"]["mag"] >= 22 and item["look"]["y"] >= 18:
                 last_live = item["t"]
     tail = samples[-1]
-    fade = tail["look"]["y"] < 22 or (
-        len(samples) > 4 and tail["look"]["y"] + 12 < samples[-5]["look"]["y"] and tail["look"]["y"] < 36)
+    tail_contrast = float((tail.get("look") or {}).get("contrast", 0))
+    tail_mag = float((tail.get("move") or {}).get("mag", 0))
+    fade = (tail["look"]["y"] < 22 and tail_mag < 16 and tail_contrast <= 22) or (
+        len(samples) > 4 and tail["look"]["y"] + 12 < samples[-5]["look"]["y"] and tail["look"]["y"] < 36
+        and tail_mag < 18)
     if fade:
         cut = seconds
         for item in reversed(samples):
-            if item["look"]["y"] < 32 or item["look"]["y"] + 8 < tail["look"]["y"] + 20:
+            if (item["look"]["y"] < 32 or item["look"]["y"] + 8 < tail["look"]["y"] + 20) and item["move"]["mag"] < 22:
                 cut = item["t"]
-            elif item["look"]["y"] >= 40:
+            elif item["look"]["y"] >= 40 or item["move"]["mag"] >= 24:
                 break
         for item in reversed([sample for sample in samples if sample["t"] < cut]):
             if item["move"]["mag"] < 16:
@@ -359,7 +374,7 @@ def classify_span(samples):
     luma_jump = max(ys) - min(ys) if ys else 0
     centered = 0.32 <= cx <= 0.68 and 0.28 <= cy <= 0.72
     median = sorted(mags)[len(mags) // 2] if mags else 0
-    if _avg(ys) < 16:
+    if _avg(ys) < 15 and avg < 10 and contrast <= 14:
         technique = "dead"
     elif peak >= 36 and luma_jump >= 30 and peak >= max(avg * 2.4, 36):
         technique = "impact"
@@ -772,3 +787,619 @@ def slim_card(card, limit=8):
         "handles": handles,
         "dead": card.get("dead") or [],
     }
+
+
+def _travel_vec(sample):
+    subject = sample.get("subject") or {}
+    camera = sample.get("camera") or {}
+    move = sample.get("move") or {}
+    if float(subject.get("mag") or 0) >= max(float(camera.get("mag") or 0), 0.5):
+        return subject
+    if float(camera.get("mag") or 0) >= 0.5:
+        return camera
+    return move
+
+
+def frame_salience(samples):
+    """Score each sampled frame [0..1] for sakuga density, impact frames, and flowy action.
+
+    Works directly on cached schema-9 motion.json samples (and minimal synthetic samples)
+    without requiring a rescan. Bridges short anime 2s/3s cel holds while letting sustained
+    stillness fall toward zero so dead-air fat can be trimmed cleanly.
+    """
+    n = len(samples)
+    if not n:
+        return []
+    ys = [float((item.get("look") or {}).get("y", 0)) for item in samples]
+    contrasts = [float((item.get("look") or {}).get("contrast", 0)) for item in samples]
+    mags = [float((item.get("move") or {}).get("mag", 0)) for item in samples]
+    holds = [bool(item.get("hold")) for item in samples]
+    vecs = [_travel_vec(item) for item in samples]
+
+    # Map each frame to nearest active (non-held) neighbors for directional flow & cel-hold bridging.
+    prev_act = [-1] * n
+    last = -1
+    for i in range(n):
+        prev_act[i] = last
+        if not holds[i]:
+            last = i
+    next_act = [-1] * n
+    nxt = -1
+    for i in range(n - 1, -1, -1):
+        next_act[i] = nxt
+        if not holds[i]:
+            nxt = i
+
+    raw_scores = [0.0] * n
+    impacts = [0.0] * n
+    kinetics = [0.0] * n
+    flows = [0.0] * n
+
+    for i, item in enumerate(samples):
+        if holds[i]:
+            continue
+        look = item.get("look") or {}
+        subj = item.get("subject") or {}
+        mag = mags[i]
+        has_subj = "subject" in item and isinstance(item.get("subject"), dict)
+        subj_mag = float(subj.get("mag") or 0) if has_subj else 0.0
+        has_act = "act_fill" in look
+        act_fill = float(look.get("act_fill") or 0) if has_act else 0.0
+
+        # 1. Impact-frame / sakuga flash signature: sharp luma swing or contrast surge with motion.
+        luma_spike = 0.0
+        contrast_spike = 0.0
+        if i > 0:
+            luma_spike = max(luma_spike, abs(ys[i] - ys[i - 1]))
+            contrast_spike = max(contrast_spike, abs(contrasts[i] - contrasts[i - 1]))
+        if i + 1 < n:
+            luma_spike = max(luma_spike, abs(ys[i + 1] - ys[i]))
+            contrast_spike = max(contrast_spike, abs(contrasts[i + 1] - contrasts[i]))
+        if mag >= 14:
+            imp = max(0.0, (luma_spike - 16.0) / 64.0) * 0.65 + max(0.0, (contrast_spike - 12.0) / 36.0) * 0.35
+            if mag >= 42 and (luma_spike >= 18.0 or contrasts[i] >= 40.0):
+                imp = max(imp, min(1.0, (mag - 25.0) / 55.0) * 0.75)
+            impact = min(1.0, imp)
+        else:
+            impact = 0.0
+
+        # 2. Foreground kinetic energy (subject movement + active foreground coverage + frame energy).
+        move_norm = min(1.0, mag / 55.0)
+        if has_subj and has_act:
+            subj_norm = min(1.0, subj_mag / 4.0)
+            area_norm = min(1.0, act_fill / 0.35)
+            kinetic = 0.45 * move_norm + 0.35 * subj_norm + 0.20 * area_norm
+        elif has_subj:
+            subj_norm = min(1.0, subj_mag / 4.0)
+            kinetic = 0.60 * move_norm + 0.40 * subj_norm
+        else:
+            kinetic = move_norm
+
+        # 3. Flowy directional momentum across active cels (or dynamic multi-turn sakuga swirl).
+        flow_sig = 0.0
+        if mag >= 14:
+            coherence = 0.0
+            pa, na = prev_act[i], next_act[i]
+            if pa >= 0 and mags[pa] >= 10:
+                coherence = max(coherence, cosine(vecs[pa], vecs[i]))
+            if na >= 0 and mags[na] >= 10:
+                coherence = max(coherence, cosine(vecs[i], vecs[na]))
+            if coherence >= 0.25:
+                flow_sig = min(1.0, (mag / 45.0) * (0.55 + 0.45 * coherence))
+            elif mag >= 28 and (subj_mag >= 1.5 or not has_subj):
+                flow_sig = min(1.0, (mag / 55.0) * 0.75)
+
+        raw = 0.48 * kinetic + 0.28 * flow_sig + 0.24 * impact
+        if impact >= 0.55 and mag >= 32:
+            raw += 0.16
+        raw_scores[i] = min(1.0, max(0.0, raw))
+        impacts[i] = impact
+        kinetics[i] = kinetic
+        flows[i] = flow_sig
+
+    # Bridge short anime cel holds (<= 0.35s on 2s/3s) without masking long dead-air pauses.
+    for i in range(n):
+        if not holds[i]:
+            continue
+        pa, na = prev_act[i], next_act[i]
+        t_start = float(samples[pa]["t"]) if pa >= 0 else float(samples[0]["t"])
+        t_end = float(samples[na]["t"]) if na >= 0 else float(samples[-1]["t"])
+        gap = max(0.0, t_end - t_start)
+        if gap <= 0.36:
+            neighbor = max(raw_scores[pa] if pa >= 0 else 0.0, raw_scores[na] if na >= 0 else 0.0)
+            raw_scores[i] = neighbor * 0.78
+            flows[i] = max(flows[pa] if pa >= 0 else 0.0, flows[na] if na >= 0 else 0.0) * 0.70
+
+    weights = (0.12, 0.20, 0.36, 0.20, 0.12)
+    out = []
+    for i, item in enumerate(samples):
+        acc = 0.0
+        wsum = 0.0
+        for off, w in zip((-2, -1, 0, 1, 2), weights):
+            j = i + off
+            if 0 <= j < n:
+                acc += raw_scores[j] * w
+                wsum += w
+        smooth = acc / wsum if wsum else raw_scores[i]
+        score = max(smooth, raw_scores[i] * 0.85)
+        out.append({
+            "t": float(item["t"]),
+            "score": round(score, 4),
+            "raw": round(raw_scores[i], 4),
+            "impact": round(impacts[i], 4),
+            "kinetic": round(kinetics[i], 4),
+            "flow": round(flows[i], 4),
+            "mag": mags[i],
+            "hold": holds[i],
+        })
+    return out
+
+
+def is_rising_swing(samples, idx, lookahead=0.65):
+    """True when frame idx is mid-rising-action immediately ahead of a stronger peak."""
+    if not samples or idx < 0 or idx >= len(samples) - 1:
+        return False
+    t0 = float(samples[idx]["t"])
+    cur_mag = float((samples[idx].get("move") or {}).get("mag", 0))
+    if cur_mag < 12:
+        return False
+    prev_mag = float((samples[max(0, idx - 2)].get("move") or {}).get("mag", 0))
+    if cur_mag + 2.0 < prev_mag:
+        return False
+    ahead_peak = cur_mag
+    for j in range(idx + 1, len(samples)):
+        dt = float(samples[j]["t"]) - t0
+        if dt > lookahead:
+            break
+        m = float((samples[j].get("move") or {}).get("mag", 0))
+        if m > ahead_peak:
+            ahead_peak = m
+    return ahead_peak >= max(cur_mag * 1.25, cur_mag + 10.0)
+
+
+def _segment_tier(dur):
+    if dur < 1.8:
+        return "connector"
+    if dur < 3.8:
+        return "action"
+    return "hero"
+
+
+def _segment_iou(a_in, a_out, b_in, b_out):
+    inter = max(0.0, min(a_out, b_out) - max(a_in, b_in))
+    union = max(a_out, b_out) - min(a_in, b_in)
+    return inter / union if union > 1e-6 else 0.0
+
+
+def _score_window(sal, samples, start_idx, end_idx, floor):
+    """Score interior highlight quality [0..1] for samples[start_idx..end_idx] inclusive."""
+    chunk = sal[start_idx:end_idx + 1]
+    if not chunk:
+        return 0.0, 0.0, 0.0, 0.0
+    scores = [item["score"] for item in chunk]
+    mean_sal = sum(scores) / len(scores)
+    ordered = sorted(scores)
+    p90 = ordered[min(len(ordered) - 1, int(len(ordered) * 0.9))]
+    peak_imp = max(item["impact"] for item in chunk)
+    active_ratio = sum(1 for item in chunk if item["score"] >= floor) / len(chunk)
+    # Penalize long internal dead-air pockets inside a candidate window.
+    max_quiet = 0.0
+    quiet_start = None
+    for item in chunk:
+        if item["score"] < floor * 0.85:
+            if quiet_start is None:
+                quiet_start = item["t"]
+            max_quiet = max(max_quiet, item["t"] - quiet_start)
+        else:
+            quiet_start = None
+    quality = 0.42 * mean_sal + 0.26 * p90 + 0.20 * active_ratio + 0.12 * peak_imp
+    if max_quiet >= 0.85:
+        quality -= min(0.30, (max_quiet - 0.75) * 0.22)
+    if chunk[0]["score"] < floor * 0.55 and len(chunk) > 4:
+        quality -= 0.08
+    if is_rising_swing(samples, end_idx):
+        quality -= 0.12
+    return round(min(1.0, max(0.0, quality)), 3), mean_sal, active_ratio, peak_imp
+
+
+def highlight_segments(samples, seconds, card=None, max_segments=None):
+    """Trim dead-air fat and surface buried sakuga, impact-frame, and flowy-action highlights.
+
+    Returns top-K non-redundant segments across duration tiers ('connector', 'action', 'hero'),
+    each carrying 'in', 'out', 'phase', 'technique', 'quality', and 'tier'.
+    """
+    seconds = float(seconds or 0)
+    if not samples or seconds < 0.4:
+        return []
+    dead = dead_ranges(samples, seconds)
+    limit = seconds
+    if dead and dead[-1]["end"] >= seconds - 0.08:
+        limit = max(0.4, dead[-1]["t"])
+
+    sal = frame_salience(samples)
+    times = [item["t"] for item in sal]
+    n = len(sal)
+
+    def idx_at(t):
+        best = 0
+        best_d = abs(times[0] - t)
+        for idx in range(1, n):
+            d = abs(times[idx] - t)
+            if d < best_d:
+                best, best_d = idx, d
+            elif times[idx] > t:
+                break
+        return best
+
+    def snap_past_rising(end_idx, max_idx):
+        idx = min(end_idx, max_idx)
+        steps = 0
+        while idx < max_idx and steps < 8 and is_rising_swing(samples, idx):
+            idx += 1
+            steps += 1
+        return idx
+
+    all_scores = sorted(item["score"] for item in sal)
+    max_score = all_scores[-1] if all_scores else 0.0
+    p35 = all_scores[min(n - 1, int(n * 0.35))] if all_scores else 0.0
+    floor = max(0.18, min(0.32, p35 + 0.04)) if max_score >= 0.42 else max(0.08, max_score * 0.45)
+
+    # 1. Detect Active Action Islands (bridging short <= 0.45s anticipation pauses inside sakuga).
+    islands = []
+    cur_start = None
+    last_active = None
+    for i, item in enumerate(sal):
+        t = item["t"]
+        if t > limit + 0.02 or in_dead(dead, t):
+            if cur_start is not None and last_active is not None:
+                islands.append((cur_start, last_active))
+            cur_start = last_active = None
+            continue
+        if item["score"] >= floor:
+            if cur_start is None:
+                cur_start = i
+            last_active = i
+        elif cur_start is not None and last_active is not None:
+            if t - sal[last_active]["t"] > 0.45:
+                islands.append((cur_start, last_active))
+                cur_start = last_active = None
+    if cur_start is not None and last_active is not None:
+        islands.append((cur_start, last_active))
+
+    # Merge adjacent islands separated by <= 0.45s of non-dead frames so continuous sakuga holds together.
+    merged_islands = []
+    for a, b in islands:
+        if merged_islands:
+            pa, pb = merged_islands[-1]
+            gap_t = sal[a]["t"] - sal[pb]["t"]
+            gap_dead = any(in_dead(dead, sal[k]["t"]) for k in range(pb, a + 1))
+            if gap_t <= 0.45 and not gap_dead:
+                merged_islands[-1] = (pa, b)
+                continue
+        merged_islands.append((a, b))
+
+    raw_candidates = []
+
+    def add_candidate(i_in, i_out, phase, technique="", allow_micro=False):
+        i_in = max(0, min(i_in, n - 1))
+        i_out = max(i_in, min(i_out, n - 1))
+        t_in = times[i_in]
+        # Advance end by one sample step (up to limit) so inclusive end covers the final live frame.
+        step = (times[i_out + 1] - times[i_out]) if i_out + 1 < n else min(0.1, max(0.0, limit - times[i_out]))
+        t_out = min(limit, seconds, times[i_out] + step)
+        dur = t_out - t_in
+        min_dur = 0.55 if allow_micro else 0.72
+        if seconds < 1.0:
+            min_dur = 0.35
+        if dur < min_dur or dur > 6.85:
+            return
+        if in_dead(dead, t_in) or in_dead(dead, max(t_in, t_out - 0.05)):
+            return
+        # Never end a segment on a rising swing unless we are at the clip boundary.
+        if i_out < n - 1 and is_rising_swing(samples, i_out):
+            return
+        quality, mean_sal, active_ratio, peak_imp = _score_window(sal, samples, i_in, i_out, floor)
+        # Micro connectors (< 0.72s) are only allowed for genuine high-intensity impact bursts.
+        if dur < 0.72 and seconds >= 1.0:
+            peak_mag = max(item["mag"] for item in sal[i_in:i_out + 1])
+            if peak_imp < 0.45 and peak_mag < 42.0:
+                return
+        # Hero ride-outs (>= 3.8s) must earn their length with sustained action throughout.
+        if dur >= 3.8 and (mean_sal < 0.34 or active_ratio < 0.62):
+            return
+        if not technique:
+            tech, _e, _dx, _dy = classify_span(samples[i_in:i_out + 1])
+            technique = tech if tech != "dead" else "impact"
+        if not phase:
+            phase = "impact" if peak_imp >= 0.45 else ("follow" if mean_sal >= 0.38 else technique)
+        raw_candidates.append({
+            "in": round(t_in, 2),
+            "out": round(t_out, 2),
+            "phase": phase,
+            "technique": technique,
+            "quality": quality,
+            "tier": _segment_tier(dur),
+        })
+
+    shot_bounds = set()
+    for shot in (card or {}).get("shots") or []:
+        shot_bounds.add(idx_at(float(shot.get("t") or 0)))
+        shot_bounds.add(idx_at(min(limit, float(shot.get("end") or 0))))
+
+    def walk_onset(p_idx, lo_idx, min_back, max_back):
+        """Walk backward from peak to a real action onset, local valley, or shot cut."""
+        pt = times[p_idx]
+        min_i = max(lo_idx, idx_at(pt - max_back))
+        start_i = max(min_i, idx_at(pt - min_back))
+        best_i = start_i
+        best_val = sal[start_i]["score"]
+        for k in range(start_i, min_i - 1, -1):
+            if in_dead(dead, times[k]):
+                return min(p_idx, k + 1)
+            sc = sal[k]["score"]
+            if k in shot_bounds and pt - times[k] >= min_back:
+                return k
+            if sc < best_val:
+                best_val = sc
+                best_i = k
+            if sc < floor * 0.95 and pt - times[k] >= min_back:
+                return min(p_idx, k + 1)
+        return best_i
+
+    def walk_settle(p_idx, hi_idx, min_fwd, max_fwd):
+        """Walk forward from peak past follow-through to a natural settle valley or shot cut."""
+        pt = times[p_idx]
+        max_i = min(hi_idx, idx_at(pt + max_fwd))
+        start_i = min(max_i, idx_at(pt + min_fwd))
+        best_i = start_i
+        best_val = sal[start_i]["score"]
+        for k in range(start_i, max_i + 1):
+            if in_dead(dead, times[k]):
+                return max(p_idx, k - 1)
+            if k in shot_bounds and times[k] - pt >= min_fwd and not is_rising_swing(samples, max(p_idx, k - 1)):
+                return max(p_idx, k - 1)
+            sc = sal[k]["score"]
+            if sc < best_val:
+                best_val = sc
+                best_i = k
+            if sc < floor * 0.95 and times[k] - pt >= min_fwd and not is_rising_swing(samples, k):
+                return k
+        return snap_past_rising(best_i, hi_idx)
+
+    # 2. Extract multi-peak, duration-tiered highlights from every Active Action Island.
+    for a, b in merged_islands:
+        # Include up to 0.25s of clean motion onset before the island if non-dead and moving.
+        lead = a
+        while lead > 0 and times[a] - times[lead - 1] <= 0.25:
+            if in_dead(dead, times[lead - 1]) or sal[lead - 1]["mag"] < 8:
+                break
+            lead -= 1
+        # Extend tail past any rising swing and up to 0.2s of follow-through settle.
+        tail = snap_past_rising(b, n - 1)
+        island_dur = times[tail] - times[lead] + 0.1
+
+        # Find all distinct local salience / impact peaks spaced >= 0.85s apart inside [lead..tail].
+        peaks = []
+        for i in range(lead, tail + 1):
+            cur = sal[i]["score"] + sal[i]["impact"] * 0.25
+            left_ok = i == lead or cur >= sal[i - 1]["score"] + sal[i - 1]["impact"] * 0.25
+            right_ok = i == tail or cur >= sal[i + 1]["score"] + sal[i + 1]["impact"] * 0.25
+            if left_ok and right_ok and sal[i]["score"] >= max(floor, 0.30):
+                peaks.append((cur, i))
+        peaks.sort(reverse=True)
+        chosen_peaks = []
+        for _val, p_idx in peaks:
+            if all(abs(times[p_idx] - times[prev]) >= 0.85 for prev in chosen_peaks):
+                chosen_peaks.append(p_idx)
+            if len(chosen_peaks) >= 6:
+                break
+
+        # A. Short/medium islands: emit the clean trimmed island itself.
+        if island_dur <= 3.85:
+            if island_dur >= 0.65:
+                peak_imp = max(sal[k]["impact"] for k in range(lead, tail + 1))
+                phase = "impact" if peak_imp >= 0.45 else "follow"
+                add_candidate(lead, tail, phase, allow_micro=(peak_imp >= 0.50))
+        else:
+            # B. Long continuous sakuga island (> 3.85s): emit an organic Hero Ride-Out (3.9..6.6s)
+            # snapped to real onset & follow-through boundaries around the strongest sustained span.
+            best_hero = None
+            if island_dur <= 6.7:
+                q, ms, ar, _pi = _score_window(sal, samples, lead, tail, floor)
+                if ms >= 0.34 and ar >= 0.62:
+                    best_hero = (q, lead, tail)
+            else:
+                for target_len in (6.0, 4.9, 4.1):
+                    w_steps = max(4, int(round(target_len * SCAN_FPS)))
+                    if tail - lead + 1 < w_steps:
+                        continue
+                    step_stride = max(1, w_steps // 10)
+                    for s_i in range(lead, tail - w_steps + 2, step_stride):
+                        raw_e = min(tail, s_i + w_steps - 1)
+                        # Snap start/end gently (+/- 0.35s) to real valleys or shot cuts.
+                        s_snap = walk_onset(min(raw_e, s_i + 3), max(lead, s_i - 3), 0.1, 0.45)
+                        e_snap = walk_settle(max(s_snap, raw_e - 3), min(tail, raw_e + 4), 0.1, 0.55)
+                        span_d = times[e_snap] - times[s_snap]
+                        if span_d < 3.8 or span_d > 6.7:
+                            continue
+                        q, ms, ar, _pi = _score_window(sal, samples, s_snap, e_snap, floor)
+                        if ms >= 0.34 and ar >= 0.62:
+                            if best_hero is None or q > best_hero[0]:
+                                best_hero = (q, s_snap, e_snap)
+            if best_hero is not None:
+                add_candidate(best_hero[1], best_hero[2], "follow")
+
+        # C. Organic peak-anchored Action (1.8..3.6s) & Connector (0.75..1.75s) phrases.
+        #    Avoid slicing a tiny single-action clip (< 3.6s total) into mid-windup fragments.
+        if seconds >= 3.6 or island_dur > 3.5:
+            for p_idx in chosen_peaks:
+                p_imp = sal[p_idx]["impact"]
+                p_mag = sal[p_idx]["mag"]
+                # Organic connector phrase: onset valley before peak -> follow-through settle.
+                c_in = walk_onset(p_idx, lead, 0.30, 0.90)
+                c_out = walk_settle(p_idx, tail, 0.40, 1.05)
+                add_candidate(c_in, c_out, "impact" if p_imp >= 0.42 else "follow",
+                              allow_micro=(p_imp >= 0.50 or p_mag >= 45.0))
+                # Tight micro-impact burst (0.6..1.1s) for explosive impact peaks.
+                if p_imp >= 0.50 or p_mag >= 48.0:
+                    m_in = walk_onset(p_idx, lead, 0.20, 0.45)
+                    m_out = walk_settle(p_idx, tail, 0.25, 0.65)
+                    add_candidate(m_in, m_out, "impact", allow_micro=True)
+                # Organic flow action phrase (1.8..3.5s) riding windup -> peak -> follow-through.
+                if island_dur >= 2.1:
+                    a_in = walk_onset(p_idx, lead, 0.65, 1.45)
+                    a_out = walk_settle(p_idx, tail, 0.95, 2.05)
+                    add_candidate(a_in, a_out, "follow")
+
+    # 3. Incorporate refined candidates from card shots (preserving phase structure & trimming bloated windups).
+    for shot in (card or {}).get("shots") or []:
+        start_t, end_t = float(shot.get("t") or 0), float(shot.get("end") or 0)
+        if end_t - start_t < 0.35 or start_t >= limit:
+            continue
+        i_start = idx_at(start_t)
+        i_end = idx_at(min(end_t, limit))
+        # Trust sample-derived dead_ranges instead of stale card dead tags when motion is active.
+        if shot.get("technique") == "dead":
+            active_in_span = any(sal[k]["score"] >= max(floor, 0.35) for k in range(i_start, i_end + 1))
+            if not active_in_span:
+                continue
+        phases = shot.get("phases") or []
+        wind = next((item for item in phases if item.get("phase") == "windup"), None)
+        impact = next((item for item in phases if item.get("phase") == "impact"), None)
+        follow = next((item for item in phases if item.get("phase") == "follow"), None)
+        inn_t = float(wind["t"] if wind else start_t)
+        # Trim bloated low-salience windup fat (> 2.2s before peak) while preserving short/active windups!
+        if wind and (float(wind["end"]) - inn_t) > 2.2:
+            w_end = float(wind["end"])
+            # Walk backward from peak to keep up to 1.2s of active windup, trimming dead-air lead-in.
+            p_i = idx_at(w_end)
+            trimmed_i = max(i_start, idx_at(w_end - 1.2))
+            while trimmed_i > i_start and times[p_i] - times[trimmed_i - 1] <= 2.2 and sal[trimmed_i - 1]["score"] >= floor:
+                trimmed_i -= 1
+            inn_t = times[trimmed_i]
+        i_in = idx_at(inn_t)
+        outs = []
+        if impact and impact.get("spike"):
+            outs.append(("impact", float(impact.get("end") or impact.get("t") or inn_t)))
+        if follow:
+            outs.append(("follow", float(follow.get("end") or end_t)))
+        if not outs:
+            cap = min(end_t, limit, seconds)
+            if cap - inn_t <= 4.5:
+                outs.append((shot.get("technique") or "hold", cap))
+            else:
+                for length in (1.5, 2.8):
+                    if inn_t + length < cap - 0.15:
+                        outs.append(("hold", inn_t + length))
+        tech = shot.get("technique") or ""
+        if tech == "dead":
+            tech = ""
+        for phase, out_t in outs:
+            out_t = min(float(out_t), limit, seconds)
+            if out_t - inn_t > 6.8:
+                continue
+            i_out = idx_at(max(inn_t, out_t - 0.05))
+            if phase in {"impact", "follow"}:
+                # Preserve exact card impact/follow boundaries when valid.
+                dur = out_t - inn_t
+                min_card_dur = 0.55 if seconds >= 3.6 else 0.35
+                if dur < min_card_dur or in_dead(dead, inn_t) or in_dead(dead, max(inn_t, out_t - 0.05)):
+                    continue
+                if dur < 0.72 and seconds >= 3.6:
+                    peak_mag = max(sal[k]["mag"] for k in range(i_in, i_out + 1))
+                    peak_imp = max(sal[k]["impact"] for k in range(i_in, i_out + 1))
+                    if peak_imp < 0.45 and peak_mag < 42.0:
+                        continue
+                q, ms, ar, _pi = _score_window(sal, samples, i_in, i_out, floor)
+                if dur >= 3.8 and (ms < 0.34 or ar < 0.62):
+                    continue
+                raw_candidates.append({
+                    "in": round(inn_t, 2),
+                    "out": round(out_t, 2),
+                    "phase": phase,
+                    "technique": tech or "impact",
+                    "quality": q,
+                    "tier": _segment_tier(dur),
+                })
+            else:
+                add_candidate(i_in, i_out, phase, technique=tech)
+
+    # 4. Fallback for uniformly calm / short clips so we always return usable trimmed segments.
+    if not raw_candidates:
+        usable = min(limit, seconds)
+        if usable >= 0.4:
+            cap_ends = [min(usable, 4.0)]
+            if 1.8 < usable - 0.25:
+                cap_ends.append(1.8)
+            for end_t in cap_ends:
+                if in_dead(dead, 0.0) or end_t < 0.35:
+                    continue
+                i_out = idx_at(max(0.0, end_t - 0.05))
+                q, _, _, _ = _score_window(sal, samples, 0, i_out, floor)
+                raw_candidates.append({
+                    "in": 0.0,
+                    "out": round(end_t, 2),
+                    "phase": "move",
+                    "technique": (card or {}).get("technique") or "",
+                    "quality": q,
+                    "tier": _segment_tier(end_t),
+                })
+
+    # 5. Deduplicate heavily overlapping segments within the same tier and prune to Top-K per clip!
+    if max_segments is None:
+        max_segments = min(12, max(4, int(round(seconds / 6.0)) + 3))
+    raw_candidates.sort(key=lambda item: (
+        -item["quality"],
+        0 if item["phase"] in {"impact", "follow"} else 1,
+        -(item["out"] - item["in"]),
+        item["in"],
+    ))
+
+    deduped = []
+    for cand in raw_candidates:
+        duplicate = False
+        for kept in deduped:
+            if kept["tier"] == cand["tier"] and _segment_iou(kept["in"], kept["out"], cand["in"], cand["out"]) >= 0.70:
+                duplicate = True
+                break
+            if abs(kept["in"] - cand["in"]) <= 0.15 and abs(kept["out"] - cand["out"]) <= 0.15:
+                duplicate = True
+                break
+        if not duplicate:
+            deduped.append(cand)
+
+    if len(deduped) <= max_segments:
+        return deduped
+
+    # Balanced Top-K selection: guarantee best hero, action, and connector slots when earned!
+    selected = []
+    seen_keys = set()
+
+    def take_from(tier_name, quota):
+        count = 0
+        for cand in deduped:
+            if cand["tier"] != tier_name:
+                continue
+            key = (cand["in"], cand["out"])
+            if key in seen_keys:
+                continue
+            selected.append(cand)
+            seen_keys.add(key)
+            count += 1
+            if count >= quota or len(selected) >= max_segments:
+                break
+
+    take_from("hero", min(2, max(1, max_segments // 4)))
+    take_from("action", max(2, max_segments // 2))
+    take_from("connector", max(1, max_segments // 3))
+    for cand in deduped:
+        if len(selected) >= max_segments:
+            break
+        key = (cand["in"], cand["out"])
+        if key not in seen_keys:
+            selected.append(cand)
+            seen_keys.add(key)
+
+    selected.sort(key=lambda item: (-item["quality"], item["in"]))
+    return selected
+

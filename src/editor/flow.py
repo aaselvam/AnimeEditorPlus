@@ -3,7 +3,7 @@ from bisect import bisect_left
 
 from .embed import cosine as vector_cosine, nearest_vector, tag_jaccard
 from .eye import cosine
-from .handles import in_dead, live_end
+from .handles import highlight_segments, in_dead, live_end
 
 FPS = 24
 _EMPTY_SAMPLE = {
@@ -58,9 +58,20 @@ def travel(sample):
 
 
 def segments_for(track):
-    """Ins at the wind-up. Outs at the impact or the end of the follow-through."""
+    """Trim dead-air fat and surface buried sakuga, impact-frame, and flowy-action highlights.
+
+    When motion samples are present, uses salience-driven highlight extraction (protecting dark
+    impact frames and finding multiple peaks across long clips). Falls back cleanly to card
+    phases when only a card or duration is available.
+    """
     card = track.get("card") or {}
     seconds = float(track.get("seconds") or 0)
+    samples = track.get("samples") or []
+    if len(samples) >= 3 and seconds >= 0.4:
+        extracted = highlight_segments(samples, seconds, card=card)
+        if extracted:
+            return extracted
+
     limit = live_end(card, seconds) if card else seconds
     dead = card.get("dead") or []
     found = []
@@ -84,7 +95,7 @@ def segments_for(track):
             outs.append(("follow", float(follow.get("end") or end)))
         if not outs:
             cap = min(end, limit, seconds)
-            outs.append((shot.get("technique") or "hold", cap))
+            outs.append((shot.get("technique") or "hold", min(cap, inn + 4.5)))
             # A hold can leave early. A moving swing cannot.
             if not wind and not impact:
                 for length in (1.0, 2.0, 4.0):
@@ -99,19 +110,25 @@ def segments_for(track):
             if key in seen:
                 continue
             seen.add(key)
+            dur = out - inn
+            tier = "connector" if dur < 1.8 else ("action" if dur < 3.8 else "hero")
             found.append({
                 "in": round(inn, 2), "out": round(out, 2), "phase": phase,
                 "technique": shot.get("technique") or "",
+                "quality": 0.5, "tier": tier,
             })
     if found:
         return found
     if seconds < 0.4:
         return []
-    ends = [seconds]
-    for length in (2.0, 4.0):
-        if 0.45 < length < seconds - 0.25:
+    ends = [min(seconds, 4.0)]
+    for length in (2.0,):
+        if 0.45 < length < seconds - 0.25 and length not in ends:
             ends.append(length)
-    return [{"in": 0.0, "out": round(min(end, seconds), 2), "phase": "move", "technique": ""} for end in ends]
+    return [{
+        "in": 0.0, "out": round(min(end, seconds), 2), "phase": "move", "technique": "",
+        "quality": 0.4, "tier": "connector" if end < 1.8 else ("action" if end < 3.8 else "hero"),
+    } for end in ends]
 
 
 USE_CLIP = False
@@ -248,6 +265,23 @@ def beat_bonus(when, marks, phase, mark_times=None):
     return weight * (1 - dist / 0.12)
 
 
+def _duration_cost(play, quality, phase, short_streak):
+    """Regularize clip durations: discourage choppy micro-cut runs and unearned long holds."""
+    cost = 0.0
+    if play < 0.75:
+        if quality >= 0.68 and phase == "impact":
+            cost += 4.0
+        else:
+            cost += 12.0 + (0.75 - play) * 20.0
+    elif play < 1.15:
+        cost += 2.0
+    if play < 1.15 and short_streak >= 2:
+        cost += 7.0 * (short_streak - 1)
+    if play > 3.6 and quality < 0.48:
+        cost += (play - 3.6) * 6.0
+    return cost
+
+
 def excerpt_from(track, seg, play):
     inn = float(seg["in"])
     out = min(float(seg["out"]), inn + play)
@@ -264,6 +298,8 @@ def excerpt_from(track, seg, play):
         "exit": exit_move,
         "energy": round((float(enter.get("mag") or 0) + float(exit_move.get("mag") or 0)) / 2, 2),
         "phase": seg["phase"],
+        "quality": round(float(seg.get("quality", 0.5)), 3),
+        "tier": seg.get("tier") or ("connector" if play < 1.8 else ("action" if play < 3.8 else "hero")),
     }
 
 
@@ -358,10 +394,15 @@ def search(tracks, beats, duration, start, kicks=None, downbeats=None, note="", 
             out_sample = _nearest_sample(times, samples, seg_out)
             in_feat = _sample_feat(in_sample, track, seg_in, in_roles, use_clip)
             out_feat = _sample_feat(out_sample, track, seg_out, out_roles, use_clip)
-            black_penalty = 25.0 if (in_sample.get("look") or {}).get("y", 80) < 22 else 0.0
+            black_penalty = 25.0 if (
+                (in_sample.get("look") or {}).get("y", 80) < 16
+                and (in_sample.get("look") or {}).get("contrast", 30) <= 14
+                and float((in_sample.get("move") or {}).get("mag") or 0) < 12
+            ) else 0.0
+            quality = float(seg.get("quality", 0.5))
             catalog.append((
                 track, clip_id, seg, dur, seg_in, seg_out, seg["phase"],
-                in_feat, out_feat, black_penalty,
+                in_feat, out_feat, black_penalty, quality,
             ))
 
     if not catalog:
@@ -380,7 +421,7 @@ def search(tracks, beats, duration, start, kicks=None, downbeats=None, note="", 
             out_feat_cache[key] = cached
         return cached
 
-    beam = [{"cost": 0.0, "t": 0.0, "last": None, "used": frozenset(), "shots": []}]
+    beam = [{"cost": 0.0, "rank": 0.0, "t": 0.0, "short_streak": 0, "last": None, "used": frozenset(), "shots": []}]
     done = []
     for _ in range(32):
         pool = []
@@ -398,9 +439,11 @@ def search(tracks, beats, duration, start, kicks=None, downbeats=None, note="", 
             last_feat = last["out_feat"] if last else None
             state_t = state["t"]
             state_cost = state["cost"]
+            state_rank = state["rank"]
+            short_streak = state["short_streak"]
             step = []
             for entry in catalog:
-                track, clip_id, seg, dur, seg_in, seg_out, phase, in_feat, seg_out_feat, black_penalty = entry
+                track, clip_id, seg, dur, seg_in, seg_out, phase, in_feat, seg_out_feat, black_penalty, quality = entry
                 if has_unused and clip_id in used:
                     continue
                 if last_clip is not None and clip_id == last_clip:
@@ -433,19 +476,29 @@ def search(tracks, beats, duration, start, kicks=None, downbeats=None, note="", 
                     flow = 0.0
                     bonus = beat_bonus(state_t + play, marks, phase, mark_times)
                 repeat = 50 if clip_id in used else 0
-                cost = state_cost + flow - bonus + bias_by_clip[clip_id] + repeat + black_penalty
+                raw_cost = state_cost + flow - bonus + bias_by_clip[clip_id] + repeat + black_penalty
+                # Neutralize the -16 per-cut shift in rank_cost so extra cuts do not earn free
+                # negative score; reward sustained interior highlight quality proportional to play.
+                cut_cost = (flow + 18.0) if last_feat is not None else 0.0
+                dur_cost = _duration_cost(play, quality, phase, short_streak)
+                quality_reward = quality * 14.0 * play
+                step_rank = cut_cost + dur_cost - quality_reward - bonus * 1.4 + bias_by_clip[clip_id] + repeat + black_penalty
+                total_rank = state_rank + step_rank
+                next_t = state_t + play
+                rate = total_rank / max(0.5, next_t)
                 step.append({
-                    "cost": cost, "flow": flow, "bonus": bonus, "play": play, "out": out_t,
+                    "cost": raw_cost, "rank": total_rank, "rate": rate, "flow": flow, "bonus": bonus,
+                    "play": play, "out": out_t, "quality": quality,
                     "out_feat": out_feat, "track": track, "seg": seg, "state": state,
                 })
-            step.sort(key=lambda item: (item["cost"], 0 if item["seg"]["phase"] == "follow" else 1, -item["play"]))
+            step.sort(key=lambda item: (item["rate"], 0 if item["seg"]["phase"] == "follow" else 1, -item["play"]))
             top_five = step[:5]
             for item in top_five:
                 parent = item["state"]
                 excerpt = excerpt_from(item["track"], item["seg"], item["play"])
                 reason = (
                     f"{item['seg']['phase']} {item['seg']['in']:.2f}-{item['out']:.2f}s, "
-                    f"flow {item['flow']:.1f}, beat bonus {item['bonus']:.1f}"
+                    f"quality {item['quality']:.2f}, flow {item['flow']:.1f}, beat bonus {item['bonus']:.1f}"
                 )
                 if item["bonus"] < 0.4 and item["play"] >= 0.8:
                     reason += "; held the action past a weak beat"
@@ -453,6 +506,8 @@ def search(tracks, beats, duration, start, kicks=None, downbeats=None, note="", 
                 for other in top_five:
                     if other["flow"] > item["flow"] + 0.5:
                         why = "higher flow cost"
+                    elif other["quality"] + 0.08 < item["quality"]:
+                        why = "lower highlight salience"
                     elif other["bonus"] + 0.3 < item["bonus"]:
                         why = "weaker beat bonus"
                     elif other is item:
@@ -464,6 +519,7 @@ def search(tracks, beats, duration, start, kicks=None, downbeats=None, note="", 
                         "in": other["seg"]["in"],
                         "out": round(other["out"], 2),
                         "phase": other["seg"]["phase"],
+                        "quality": round(other["quality"], 2),
                         "flow": round(other["flow"], 1),
                         "beat": round(other["bonus"], 2),
                         "reason": why,
@@ -477,6 +533,8 @@ def search(tracks, beats, duration, start, kicks=None, downbeats=None, note="", 
                     "flow": round(item["flow"], 1),
                     "beat": round(item["bonus"], 2),
                     "phase": item["seg"]["phase"],
+                    "quality": round(item["quality"], 3),
+                    "tier": excerpt["tier"],
                     "reason": reason,
                     "candidates": candidates,
                 }
@@ -484,9 +542,13 @@ def search(tracks, beats, duration, start, kicks=None, downbeats=None, note="", 
                 next_out_feat = item["out_feat"]
                 if next_out_feat is None:
                     next_out_feat = _get_out_feat(item["track"], clip_id, item["out"])
+                next_streak = (parent["short_streak"] + 1) if item["play"] < 1.15 else 0
                 pool.append({
                     "cost": item["cost"],
+                    "rank": item["rank"],
+                    "rate": item["rate"],
                     "t": parent["t"] + item["play"],
+                    "short_streak": next_streak,
                     "last": {
                         "clip": clip_id, "track": item["track"],
                         "out": item["out"], "out_feat": next_out_feat,
@@ -497,7 +559,7 @@ def search(tracks, beats, duration, start, kicks=None, downbeats=None, note="", 
                 })
         if not pool:
             break
-        pool.sort(key=lambda item: item["cost"])
+        pool.sort(key=lambda item: (item["rate"], -item["t"]))
         beam, seen = [], set()
         for item in pool:
             key = tuple(
@@ -514,7 +576,10 @@ def search(tracks, beats, duration, start, kicks=None, downbeats=None, note="", 
             done.extend(beam)
             break
     done.extend(beam)
-    ranked = sorted(done, key=lambda item: (item["cost"] + max(0.0, duration - item["t"]) * 8, -item["t"]))
+    ranked = sorted(
+        done,
+        key=lambda item: (item["rank"] / max(0.5, item["t"]) + max(0.0, duration - item["t"]) * 8.0, -item["t"]),
+    )
     sequences, seen = [], set()
     for item in ranked:
         if not item["shots"]:
@@ -527,7 +592,7 @@ def search(tracks, beats, duration, start, kicks=None, downbeats=None, note="", 
         if key in seen:
             continue
         seen.add(key)
-        sequences.append({"plan": plan, "cost": round(item["cost"], 2)})
+        sequences.append({"plan": plan, "cost": round(item["rank"] / max(0.5, item["t"]), 2)})
         if len(sequences) >= 3:
             break
     if not sequences:
