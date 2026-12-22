@@ -41,4 +41,4 @@ After the plan is settled, `review_joins` writes a full-resolution still of each
 
 ## Output record
 
-`cuts.json` stores planner, director source, and every shot: clip, in, out, phase, preset, beat bonus, reason, and the candidates that lost.
+`cuts.json` stores planner, director source, detected musical `phrases`, and every shot: clip, in, out, phase, `phrase_mode`, `phrase_boundary`, preset, transition, effect, speed, `speed_rate`, `planned_speed`, beat bonus, reason, and the candidates that lost. `dress()` shapes elastically beat-snapped `planned_speed` values into phrase-matched velocity curves (`looks.scale_speed_preset`) without drifting off the locked beat, and couples transition cadence to `build -> flurry` drops and `ride` entries.

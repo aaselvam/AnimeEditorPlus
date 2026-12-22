@@ -1,6 +1,7 @@
 """Search shot sequences by how the touching frames move. The beat is a bonus."""
 from bisect import bisect_left
 
+from .audio import phrase_at, segment_phrases
 from .embed import cosine as vector_cosine, nearest_vector, tag_jaccard
 from .eye import cosine
 from .handles import highlight_segments, in_dead, live_end
@@ -265,26 +266,150 @@ def beat_bonus(when, marks, phase, mark_times=None):
     return weight * (1 - dist / 0.12)
 
 
-def _duration_cost(play, quality, phase, short_streak):
+def _duration_cost(play, quality, phase, short_streak, phrase_mode=None):
     """Regularize clip durations: discourage choppy micro-cut runs and unearned long holds."""
     cost = 0.0
     if play < 0.75:
         if quality >= 0.68 and phase == "impact":
-            cost += 4.0
+            cost += 2.5 if phrase_mode == "flurry" else 4.0
         else:
             cost += 12.0 + (0.75 - play) * 20.0
-    elif play < 1.15:
+    elif play < 1.15 and phrase_mode != "flurry":
         cost += 2.0
-    if play < 1.15 and short_streak >= 2:
-        cost += 7.0 * (short_streak - 1)
+    streak_limit = 4 if phrase_mode == "flurry" else 2
+    if play < 1.15 and short_streak >= streak_limit:
+        cost += 7.0 * (short_streak - streak_limit + 1)
     if play > 3.6 and quality < 0.48:
         cost += (play - 3.6) * 6.0
     return cost
 
 
-def excerpt_from(track, seg, play):
+def _phrase_pacing_cost(state_t, play, quality, phrase, has_heroes, snapped_boundary):
+    """Guide per-second duration balance from musical phrase mode with flow-first escape hatches."""
+    if not phrase or phrase.get("mode") in (None, "action"):
+        return 0.0
+    mode = phrase["mode"]
+    phrase_end = float(phrase["end"])
+    phrase_remain = max(0.0, phrase_end - state_t)
+    cost = 0.0
+    if mode == "flurry":
+        if 0.72 <= play <= 1.95:
+            cost -= 4.5 * play
+        elif 0.55 <= play < 0.72 and quality >= 0.65:
+            cost -= 2.5 * play
+        elif play > 2.5:
+            cost += (play - 2.5) * 6.5
+    elif mode == "ride":
+        if has_heroes:
+            if play >= 4.2 and quality >= 0.45:
+                cost -= 5.8 * play
+            elif play >= 3.5 and quality >= 0.45:
+                cost -= 4.2 * play
+            elif play >= 2.4 and quality >= 0.45:
+                cost -= 1.2 * play
+            elif play < 2.0 and phrase_remain >= 3.4:
+                cost += 12.0
+        elif play >= 2.2:
+            cost -= 3.0 * play
+    elif mode == "build":
+        if 2.0 <= play <= 4.5:
+            cost -= 4.2 * play
+        elif play < 1.5:
+            cost += 8.0
+    elif mode == "breather":
+        if 2.0 <= play <= 4.0:
+            cost -= 3.5 * play
+        elif play < 1.2:
+            cost += 6.5
+    # Strongly reward landing cuts dead-on a musical phrase / drop boundary.
+    if snapped_boundary or abs((state_t + play) - phrase_end) <= 0.10:
+        cost -= 8.0
+    return cost
+
+
+def _build_snap_targets(marks, phrases, duration):
+    """Collect high-priority musical cut targets (phrase boundaries, strong kicks, downbeats)."""
+    targets = []
+    for ph in phrases or []:
+        end_t = float(ph["end"])
+        if 0.5 < end_t <= duration + 0.02:
+            targets.append((end_t, 11.0, True))
+    for mark in marks or []:
+        t = float(mark["t"])
+        if t <= 0.4 or t > duration + 0.02:
+            continue
+        if any(abs(t - b[0]) <= 0.06 for b in targets):
+            continue
+        accent = float(mark.get("accent") or 0)
+        if mark.get("kick") and accent >= 0.72:
+            targets.append((t, 6.5 + accent * 2.0, False))
+        elif mark.get("bar") and accent >= 0.55:
+            targets.append((t, 5.0 + accent, False))
+    targets.sort(key=lambda item: item[0])
+    return targets
+
+
+def _elastic_snap(state_t, dur, remain, duration, targets, target_times, allow_elastic, phrase_mode=None):
+    """Snap a segment's natural out-point to a nearby strong kick or phrase drop via gentle speed scaling.
+
+    Returns (play, source_dur, planned_speed, snapped_boundary).
+    source_dur is ALWAYS <= dur so the clip never overruns its natural visual handles.
+    """
+    if dur > remain + 0.05:
+        if remain < 0.4:
+            return None
+        # If the natural segment fits the remaining timeline at <= 1.38x speed, compress cleanly
+        # instead of chopping the follow-through!
+        if allow_elastic and dur / remain <= 1.38:
+            rate = round(dur / remain, 4)
+            return remain, dur, rate, True
+        return remain, remain, 1.0, abs((state_t + remain) - duration) <= 0.12
+
+    if not allow_elastic or not targets or dur < 0.65:
+        return dur, dur, 1.0, False
+
+    natural_end = state_t + dur
+    idx = bisect_left(target_times, natural_end)
+    # Already within ~1.5 frames (0.06s) of a strong target -> keep crisp pure 1.0x!
+    for check in (idx - 1, idx):
+        if 0 <= check < len(targets) and abs(targets[check][0] - natural_end) <= 0.06:
+            return dur, dur, 1.0, targets[check][2]
+
+    # In 'ride' phrases, avoid over-compressing hero shots onto intermediate kicks.
+    max_speed = 1.25 if (phrase_mode == "ride" and dur >= 3.6) else 1.38
+    lo_t = state_t + max(0.55, dur / max_speed)
+    hi_t = min(duration, state_t + dur / 0.85)
+    if hi_t < lo_t:
+        return dur, dur, 1.0, False
+
+    i0 = bisect_left(target_times, lo_t)
+    best = None
+    for j in range(i0, len(targets)):
+        t_cand, weight, is_bound = targets[j]
+        if t_cand > hi_t + 1e-6:
+            break
+        play_cand = t_cand - state_t
+        if play_cand < 0.55:
+            continue
+        speed_cand = dur / play_cand
+        if not (0.85 <= speed_cand <= max_speed):
+            continue
+        # Only retime for meaningful locks (phrase boundary or >= 7% intentional speed pull onto a hard kick).
+        dev = abs(speed_cand - 1.0)
+        if not is_bound and dev < 0.07:
+            continue
+        score = weight - dev * 16.0
+        if best is None or score > best[0]:
+            best = (score, play_cand, round(speed_cand, 4), is_bound)
+
+    if best is not None and (best[3] or best[0] >= 3.2):
+        return round(best[1], 4), dur, best[2], best[3]
+    return dur, dur, 1.0, False
+
+
+def excerpt_from(track, seg, source_dur):
     inn = float(seg["in"])
-    out = min(float(seg["out"]), inn + play)
+    out = min(float(seg["out"]), inn + source_dur)
     head = frame_at(track, inn + 0.04)
     tail = frame_at(track, max(inn, out - 0.04))
     enter, exit_move = travel(head), travel(tail)
@@ -299,7 +424,7 @@ def excerpt_from(track, seg, play):
         "energy": round((float(enter.get("mag") or 0) + float(exit_move.get("mag") or 0)) / 2, 2),
         "phase": seg["phase"],
         "quality": round(float(seg.get("quality", 0.5)), 3),
-        "tier": seg.get("tier") or ("connector" if play < 1.8 else ("action" if play < 3.8 else "hero")),
+        "tier": seg.get("tier") or ("connector" if source_dur < 1.8 else ("action" if source_dur < 3.8 else "hero")),
     }
 
 
@@ -310,18 +435,35 @@ def _fit(plan, duration):
     cursor = 0
     kept = []
     for index, shot in enumerate(plan):
-        legal = max(1, int(round(float(shot["excerpt"]["dur"]) * FPS)))
+        planned_speed = float(shot.get("planned_speed") or 1.0)
+        slot_sec = max(0.05, float(shot.get("end", 0)) - float(shot.get("start", 0)))
         room = target - cursor
         if room <= 0:
             break
+        if abs(planned_speed - 1.0) >= 0.02 or shot.get("phrase_boundary"):
+            # Lock directly to cumulative target frame so beat-snapped timestamps NEVER accumulate drift!
+            want_end = min(target, max(cursor + 1, int(round(float(shot.get("end", 0)) * FPS))))
+            legal = want_end - cursor
+        else:
+            legal = max(1, int(round(float(shot["excerpt"]["dur"]) * FPS)))
         last = index == len(plan) - 1 or legal >= room
-        source = min(legal, room)
-        timeline = room if last else source
-        if not last and legal > room:
-            timeline = room
-            source = min(legal, room)
+        timeline = room if last else min(legal, room)
+        if abs(planned_speed - 1.0) >= 0.02:
+            source_sec = float(shot["excerpt"]["dur"])
+            if not last and timeline < legal:
+                source_sec = round(source_sec * (timeline / legal), 3)
+            elif timeline > 0:
+                new_rate = source_sec / (timeline / FPS)
+                if 0.75 <= new_rate <= 1.50:
+                    planned_speed = round(new_rate, 4)
+                else:
+                    planned_speed = 1.0
+                    source_sec = round(min(source_sec, timeline / FPS), 3)
+        else:
+            source_sec = round(min(legal, room) / FPS, 3)
         nxt = dict(shot)
-        nxt["excerpt"] = dict(shot["excerpt"], dur=round(source / FPS, 3))
+        nxt["excerpt"] = dict(shot["excerpt"], dur=round(max(0.35, source_sec), 3))
+        nxt["planned_speed"] = planned_speed
         nxt["start"] = round(cursor / FPS, 3)
         nxt["end"] = round((cursor + timeline) / FPS, 3)
         kept.append(nxt)
@@ -344,6 +486,10 @@ def search(tracks, beats, duration, start, kicks=None, downbeats=None, note="", 
 
     marks = sorted(phrase_marks(beats, start, duration, kicks, downbeats), key=lambda item: item["t"])
     mark_times = [item["t"] for item in marks]
+    phrases = segment_phrases(beats, start, duration, kicks, downbeats)
+    allow_elastic = len(phrases) >= 2
+    snap_targets = _build_snap_targets(marks, phrases, duration) if allow_elastic else []
+    snap_target_times = [item[0] for item in snap_targets]
     use_clip = bool(USE_CLIP)
 
     # Index sample timestamps once for O(log N) lookups without mutating caller tracks.
@@ -400,14 +546,20 @@ def search(tracks, beats, duration, start, kicks=None, downbeats=None, note="", 
                 and float((in_sample.get("move") or {}).get("mag") or 0) < 12
             ) else 0.0
             quality = float(seg.get("quality", 0.5))
+            peak_offset = float(seg.get("peak_offset", dur * 0.5))
+            peak_strength = float(seg.get("peak_strength", 0.0))
             catalog.append((
                 track, clip_id, seg, dur, seg_in, seg_out, seg["phase"],
-                in_feat, out_feat, black_penalty, quality,
+                in_feat, out_feat, black_penalty, quality, peak_offset, peak_strength,
             ))
 
     if not catalog:
         raise ValueError("Could not place any shots.")
 
+    hero_clips = frozenset(entry[1] for entry in catalog if entry[3] >= 3.6 and entry[10] >= 0.45)
+    non_hero_clips = frozenset(tr["clip"] for tr in tracks) - hero_clips
+    has_heroes = bool(hero_clips)
+    has_upcoming_ride = any(ph["mode"] == "ride" for ph in phrases)
     total_clips = len(tracks)
     pair_cache = {}
     out_feat_cache = {}
@@ -441,24 +593,34 @@ def search(tracks, beats, duration, start, kicks=None, downbeats=None, note="", 
             state_cost = state["cost"]
             state_rank = state["rank"]
             short_streak = state["short_streak"]
+            cur_phrase = phrase_at(phrases, state_t) if allow_elastic else None
+            phrase_mode = cur_phrase["mode"] if cur_phrase else None
+            save_heroes = bool(
+                allow_elastic and has_upcoming_ride and phrase_mode in {"flurry", "build"}
+                and bool(non_hero_clips - used)
+            )
             step = []
             for entry in catalog:
-                track, clip_id, seg, dur, seg_in, seg_out, phase, in_feat, seg_out_feat, black_penalty, quality = entry
+                (track, clip_id, seg, dur, seg_in, seg_out, phase,
+                 in_feat, seg_out_feat, black_penalty, quality, peak_offset, peak_strength) = entry
                 if has_unused and clip_id in used:
                     continue
                 if last_clip is not None and clip_id == last_clip:
                     continue
-                if dur > remain + 0.05:
-                    if remain < 0.4:
-                        continue
-                    play = remain
+                snapped = _elastic_snap(
+                    state_t, dur, remain, duration, snap_targets, snap_target_times, allow_elastic,
+                    phrase_mode=phrase_mode,
+                )
+                if snapped is None:
+                    continue
+                play, src_dur, planned_speed, snapped_boundary = snapped
+                if src_dur < dur - 0.02:
                     shortest = min(dur * 0.65, dur - 0.25)
-                    if phase in {"follow", "impact"} and play < shortest and remain > 1.2:
+                    if phase in {"follow", "impact"} and src_dur < shortest and remain > 1.2:
                         continue
-                    out_t = float(seg_in) + play
+                    out_t = float(seg_in) + src_dur
                     out_feat = None
                 else:
-                    play = dur
                     out_t = seg_out
                     out_feat = seg_out_feat
                 if last_feat is not None:
@@ -475,31 +637,54 @@ def search(tracks, beats, duration, start, kicks=None, downbeats=None, note="", 
                 else:
                     flow = 0.0
                     bonus = beat_bonus(state_t + play, marks, phase, mark_times)
+                # Internal impact alignment for longer ride/action shots: reward landing the internal
+                # sakuga climax on a musical kick even without cutting!
+                internal_bonus = 0.0
+                if allow_elastic and play >= 2.6 and peak_strength >= 0.55 and 0.35 < peak_offset < src_dur - 0.35:
+                    peak_tl = state_t + peak_offset / planned_speed
+                    internal_bonus = beat_bonus(peak_tl, marks, "impact", mark_times) * 0.75
                 repeat = 50 if clip_id in used else 0
                 raw_cost = state_cost + flow - bonus + bias_by_clip[clip_id] + repeat + black_penalty
                 # Neutralize the -16 per-cut shift in rank_cost so extra cuts do not earn free
-                # negative score; reward sustained interior highlight quality proportional to play.
+                # negative score; reward sustained interior highlight quality and musical phrase pacing.
                 cut_cost = (flow + 18.0) if last_feat is not None else 0.0
-                dur_cost = _duration_cost(play, quality, phase, short_streak)
+                dur_cost = _duration_cost(play, quality, phase, short_streak, phrase_mode=phrase_mode)
+                phrase_cost = _phrase_pacing_cost(state_t, play, quality, cur_phrase, has_heroes, snapped_boundary)
+                # Preserve rare hero clips during early flurries when short connector clips remain unused.
+                hero_save_cost = 6.0 if (save_heroes and clip_id in hero_clips and play < 2.8) else 0.0
+                speed_reg = abs(planned_speed - 1.0) * 5.0
                 quality_reward = quality * 14.0 * play
-                step_rank = cut_cost + dur_cost - quality_reward - bonus * 1.4 + bias_by_clip[clip_id] + repeat + black_penalty
+                step_rank = (
+                    cut_cost + dur_cost + phrase_cost + hero_save_cost + speed_reg
+                    - quality_reward - bonus * 1.5 - internal_bonus
+                    + bias_by_clip[clip_id] + repeat + black_penalty
+                )
                 total_rank = state_rank + step_rank
                 next_t = state_t + play
                 rate = total_rank / max(0.5, next_t)
                 step.append({
                     "cost": raw_cost, "rank": total_rank, "rate": rate, "flow": flow, "bonus": bonus,
-                    "play": play, "out": out_t, "quality": quality,
+                    "internal_bonus": internal_bonus,
+                    "play": play, "src_dur": src_dur, "planned_speed": planned_speed,
+                    "snapped_boundary": snapped_boundary, "phrase_mode": phrase_mode or "action",
+                    "out": out_t, "quality": quality,
                     "out_feat": out_feat, "track": track, "seg": seg, "state": state,
                 })
             step.sort(key=lambda item: (item["rate"], 0 if item["seg"]["phase"] == "follow" else 1, -item["play"]))
             top_five = step[:5]
             for item in top_five:
                 parent = item["state"]
-                excerpt = excerpt_from(item["track"], item["seg"], item["play"])
+                excerpt = excerpt_from(item["track"], item["seg"], item["src_dur"])
                 reason = (
                     f"{item['seg']['phase']} {item['seg']['in']:.2f}-{item['out']:.2f}s, "
                     f"quality {item['quality']:.2f}, flow {item['flow']:.1f}, beat bonus {item['bonus']:.1f}"
                 )
+                if item["phrase_mode"] != "action":
+                    reason += f", phrase {item['phrase_mode']}"
+                if abs(item["planned_speed"] - 1.0) >= 0.04:
+                    reason += f", beat-synced {item['planned_speed']:.2f}x"
+                if item["internal_bonus"] >= 1.5:
+                    reason += ", internal peak on beat"
                 if item["bonus"] < 0.4 and item["play"] >= 0.8:
                     reason += "; held the action past a weak beat"
                 candidates = []
@@ -535,6 +720,9 @@ def search(tracks, beats, duration, start, kicks=None, downbeats=None, note="", 
                     "phase": item["seg"]["phase"],
                     "quality": round(item["quality"], 3),
                     "tier": excerpt["tier"],
+                    "planned_speed": item["planned_speed"],
+                    "phrase_mode": item["phrase_mode"],
+                    "phrase_boundary": bool(item["snapped_boundary"]),
                     "reason": reason,
                     "candidates": candidates,
                 }
@@ -592,7 +780,7 @@ def search(tracks, beats, duration, start, kicks=None, downbeats=None, note="", 
         if key in seen:
             continue
         seen.add(key)
-        sequences.append({"plan": plan, "cost": round(item["rank"] / max(0.5, item["t"]), 2)})
+        sequences.append({"plan": plan, "cost": round(item["rank"] / max(0.5, item["t"]), 2), "phrases": phrases})
         if len(sequences) >= 3:
             break
     if not sequences:

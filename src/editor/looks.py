@@ -291,6 +291,42 @@ def speed_source_seconds(speed, slot_seconds):
     return max(0.0, float(slot_seconds) * speed_average_rate(spec))
 
 
+def scale_speed_preset(preset_name, target_rate):
+    """Shape a speed preset so its exact integral average rate equals target_rate.
+
+    Preserves the preset's eased velocity curve shape (e.g. ramp_out or ramp_inout) while
+    ensuring an elastically beat-snapped shot consumes the exact planned source duration.
+    """
+    target = max(0.55, min(3.0, float(target_rate)))
+    if abs(target - 1.0) < 0.02 and preset_name == "normal":
+        return speed_spec("normal")
+    base_spec = speed_spec(preset_name)
+    if base_spec["kind"] != "ramp" or len(base_spec["segments"]) <= 1:
+        return speed_spec(target)
+    base_avg = speed_average_rate(base_spec)
+    if base_avg <= 1e-5:
+        return speed_spec(target)
+    scale = target / base_avg
+    scaled = [(f, max(0.50, min(3.20, r * scale))) for f, r in base_spec["segments"]]
+    # Re-verify exact average after clamping; fall back to clean constant speed if clamping distorted it.
+    actual_avg = speed_average_rate({"segments": scaled})
+    if abs(actual_avg - target) > 0.015:
+        return speed_spec(target)
+    # Fine-tune proportional adjustment so integral matches target to 4 decimal places.
+    if actual_avg > 1e-5 and abs(actual_avg - target) > 1e-4:
+        adj = target / actual_avg
+        scaled = [(f, round(r * adj, 4)) for f, r in scaled]
+    else:
+        scaled = [(f, round(r, 4)) for f, r in scaled]
+    return {
+        "preset": f"{base_spec['preset']}_sync",
+        "kind": "ramp",
+        "rate": round(speed_average_rate({"segments": scaled}), 4),
+        "segments": tuple(scaled),
+        "easing": base_spec["easing"],
+    }
+
+
 def speed_keyframes(speed, slot_frames, source_in, clip_fps, timeline_fps=24):
     """Return ((tl_frame, src_frame), ...) breakpoints for Resolve FCP7 XML timeremap."""
     spec = speed_spec(speed)
