@@ -1,6 +1,7 @@
 """Search shot sequences by how the touching frames move. The beat is a bonus."""
 from bisect import bisect_left
 
+from . import handles as _handles
 from .audio import phrase_at, segment_phrases
 from .embed import cosine as vector_cosine, nearest_vector, tag_jaccard
 from .eye import cosine
@@ -58,20 +59,290 @@ def travel(sample):
     }
 
 
-def segments_for(track):
-    """Trim dead-air fat and surface buried sakuga, impact-frame, and flowy-action highlights.
+def _normalize_segment(seg, default_source="highlight"):
+    """Ensure every segment dict safely carries expressive and moment metadata defaults."""
+    quality = float(seg.get("quality", 0.5) or 0.0)
+    kinetic = float(seg.get("kinetic_quality", quality) or 0.0)
+    expressive = float(seg.get("expressive_quality", kinetic) or 0.0)
+    raw_imp = seg.get("importance")
+    importance = float(raw_imp) if raw_imp is not None else 0.0
+    tags = seg.get("tags")
+    if isinstance(tags, (list, tuple, set, frozenset)):
+        tags_list = [str(t).strip().lower() for t in tags if str(t).strip()]
+    else:
+        tags_list = []
+    out = dict(seg)
+    out.setdefault("quality", round(quality, 3))
+    out["kinetic_quality"] = round(kinetic, 3)
+    out["expressive_quality"] = round(expressive, 3)
+    out["importance"] = round(importance, 3)
+    out["tags"] = tags_list
+    out["mood"] = str(seg.get("mood") or "").strip().lower()
+    out["moment_id"] = str(seg.get("moment_id") or "")
+    out["action"] = str(seg.get("action") or "")
+    out["moment_role"] = str(seg.get("moment_role") or "")
+    out["source"] = str(seg.get("source") or default_source)
+    return out
 
-    When motion samples are present, uses salience-driven highlight extraction (protecting dark
-    impact frames and finding multiple peaks across long clips). Falls back cleanly to card
-    phases when only a card or duration is available.
+
+def _effective_quality(seg, pacing=None):
+    """Blend kinetic, expressive, and moment importance quality by director pacing."""
+    kinetic = float(seg.get("kinetic_quality", seg.get("quality", 0.5)) or 0.0)
+    if not pacing or pacing == "kinetic":
+        return kinetic
+    expressive = float(seg.get("expressive_quality", kinetic) or 0.0)
+    raw_imp = seg.get("importance")
+    importance = float(raw_imp) if (raw_imp is not None and float(raw_imp) > 0.0) else expressive
+    if pacing == "emotional":
+        return 0.52 * expressive + 0.33 * importance + 0.15 * kinetic
+    if pacing == "balanced":
+        return 0.45 * max(kinetic, expressive) + 0.30 * importance + 0.25 * expressive
+    return kinetic
+
+
+def _span_overlaps(used_spans, clip_id, seg_in, out_t):
+    """True if [seg_in, out_t] from clip_id overlaps an already-used interval significantly."""
+    dur = out_t - seg_in
+    for c, u_in, u_out in used_spans:
+        if c != clip_id:
+            continue
+        if abs(seg_in - u_in) <= 0.15 and abs(out_t - u_out) <= 0.15:
+            return True
+        ov = min(out_t, u_out) - max(seg_in, u_in)
+        if ov > 0.0:
+            shorter = min(dur, u_out - u_in)
+            if shorter > 0.0 and (ov / shorter) >= 0.25:
+                return True
+    return False
+
+
+def _act_at(acts, when):
+    """Return the brief narrative act covering timeline timestamp `when`."""
+    if not acts:
+        return None
+    t = float(when)
+    for act in acts:
+        if float(act.get("start", 0.0)) - 1e-6 <= t < float(act.get("end", 0.0)) - 1e-6:
+            return act
+    return acts[-1] if t >= float(acts[-1].get("start", 0.0)) else acts[0]
+
+
+def _seg_tokens(seg):
+    parts = [
+        seg.get("action") or "",
+        seg.get("mood") or "",
+        seg.get("technique") or "",
+        seg.get("moment_role") or "",
+        " ".join(seg.get("tags") or ()),
+    ]
+    text = " ".join(parts).lower()
+    tokens = set()
+    for chunk in text.replace("-", " ").replace("_", " ").split():
+        cleaned = chunk.strip(".,;:!?()[]{}'\"")
+        if cleaned:
+            tokens.add(cleaned)
+    for tag in seg.get("tags") or ():
+        tl = str(tag).strip().lower()
+        if tl:
+            tokens.add(tl)
+            tokens.add(tl.replace("_", " "))
+    return text, tokens
+
+
+def _tag_match(tag, text, tokens):
+    t = str(tag or "").strip().lower()
+    if not t:
+        return False
+    spaced = t.replace("_", " ")
+    if t in tokens or spaced in tokens:
+        return True
+    if " " in spaced and spaced in text:
+        return True
+    if "_" in t and t in text:
+        return True
+    if len(t) >= 4 and (t in text or spaced in text):
+        return True
+    return False
+
+
+def _semantic_eval(seg, clip_id, brief, act, state_t, play, avoid_time, duration,
+                   used_anchors, reserved_anchors, track=None):
+    """Evaluate semantic fit, avoid suppression, and climax anchor reservation for a segment.
+
+    Returns (sem_cost, fit, is_avoid, is_anchor, anchor_key).
+    """
+    if not brief:
+        return 0.0, 0.0, False, False, ""
+
+    moment_id = seg.get("moment_id") or ""
+    key = f"c{clip_id}:{moment_id}" if moment_id else ""
+    moment_scores = brief.get("moment_scores") or {}
+    prefer_tags = [str(t).strip().lower() for t in (brief.get("prefer_tags") or []) if str(t).strip()]
+    avoid_tags = [str(t).strip().lower() for t in (brief.get("avoid_tags") or []) if str(t).strip()]
+    want_moods = [str(m).strip().lower() for m in ((act or {}).get("want_moods") or []) if str(m).strip()]
+    want_tags = [str(t).strip().lower() for t in ((act or {}).get("want_tags") or []) if str(t).strip()]
+    climax_terms = [str(t).strip().lower() for t in (brief.get("climax_terms") or []) if str(t).strip()]
+
+    text, tokens = _seg_tokens(seg)
+    # Also incorporate track-level tags/about only when a segment has no specific moment metadata.
+    if not moment_id and track is not None:
+        clip_parts = [
+            track.get("about") or track.get("description") or "",
+            track.get("cast") or "",
+            " ".join(track.get("tags") or ()),
+            " ".join(track.get("distinctive") or ()),
+        ]
+        extra_text = " ".join(clip_parts).lower()
+        text = f"{text} {extra_text}".strip()
+        for t in list(track.get("tags") or ()) + list(track.get("distinctive") or ()):
+            tl = str(t).strip().lower()
+            if tl:
+                tokens.add(tl)
+
+    avoid_hit = any(_tag_match(t, text, tokens) for t in avoid_tags)
+    prefer_hits = sum(1 for t in prefer_tags if _tag_match(t, text, tokens))
+    act_tag_hits = sum(1 for t in want_tags if _tag_match(t, text, tokens))
+    mood_str = (seg.get("mood") or "").strip().lower()
+    mood_hit = bool(mood_str and any(mood_str == wm or wm in mood_str for wm in want_moods))
+
+    score_entry = moment_scores.get(key) if key else None
+    if isinstance(score_entry, dict) and "fit" in score_entry:
+        fit = max(-1.0, min(1.0, float(score_entry.get("fit", 0.0))))
+    elif isinstance(score_entry, (int, float)):
+        fit = max(-1.0, min(1.0, float(score_entry)))
+    else:
+        raw_fit = 0.0
+        if prefer_hits:
+            raw_fit += min(0.85, 0.32 * prefer_hits)
+        if act_tag_hits:
+            raw_fit += min(0.35, 0.16 * act_tag_hits)
+        if mood_hit:
+            raw_fit += 0.25
+        if avoid_hit:
+            raw_fit -= 0.85
+        cap = 1.0 if moment_id else 0.70
+        fit = max(-1.0, min(cap, raw_fit))
+
+    is_avoid = (fit <= -0.35) or (avoid_hit and fit < 0.50)
+
+    # Detect climax / must_include anchor.
+    must_include = list((act or {}).get("must_include") or [])
+    anchor_key = ""
+    is_anchor = False
+    if key and key in must_include and key not in used_anchors:
+        is_anchor = True
+        anchor_key = key
+    elif (
+        act is not None
+        and act.get("anchor_at") is not None
+        and not must_include
+        and climax_terms
+        and any(_tag_match(ct, text, tokens) for ct in climax_terms)
+        and not is_avoid
+    ):
+        cand_key = key or f"c{clip_id}:{round(float(seg.get('in', 0.0)), 1)}"
+        if cand_key not in used_anchors:
+            is_anchor = True
+            anchor_key = cand_key
+
+    sem_cost = 0.0
+    if fit > 0.0:
+        sem_cost -= fit * 28.0 * min(play, 4.0)
+    elif fit < 0.0 and not is_avoid:
+        sem_cost += abs(fit) * 14.0 * min(play, 3.0)
+
+    if key and key in ((act or {}).get("prefer_moments") or ()):
+        sem_cost -= 18.0
+    if mood_hit:
+        sem_cost -= 6.0
+    if act_tag_hits:
+        sem_cost -= min(10.0, 3.5 * act_tag_hits)
+
+    # Strong violence / avoid suppression.
+    if is_avoid:
+        max_avoid = float(brief.get("max_avoid_ratio", 0.15))
+        allow_avoid = bool((act or {}).get("allow_avoid", False))
+        if (not allow_avoid) or ((avoid_time + play) / max(1.0, duration) > max_avoid + 0.02):
+            sem_cost += 65.0 + 18.0 * play
+        else:
+            sem_cost += 6.0
+
+    # Climax reservation: never burn a future act's required anchor early!
+    reserved_start = reserved_anchors.get(key) if key else None
+    if reserved_start is not None and state_t + play < reserved_start - 0.6:
+        sem_cost += 95.0
+
+    # Active climax anchor reward & proximity lock.
+    if is_anchor:
+        sem_cost -= 90.0
+        anchor_at = (act or {}).get("anchor_at")
+        if anchor_at is not None:
+            anchor_t = float(anchor_at)
+            if state_t <= anchor_t <= state_t + play:
+                prox = max(0.0, 1.0 - abs(state_t - anchor_t) / 2.0)
+                sem_cost -= 18.0 + 10.0 * prox
+            else:
+                dist = min(abs(state_t - anchor_t), abs(state_t + play - anchor_t))
+                if dist <= 1.5:
+                    sem_cost -= 28.0 * (1.0 - dist / 1.5)
+
+    return sem_cost, fit, is_avoid, is_anchor, anchor_key
+
+
+def _non_overlapping_span(segs):
+    """Total duration covered by non-overlapping segments (merged interval union)."""
+    intervals = sorted((float(s["in"]), float(s["out"])) for s in (segs or []) if float(s["out"]) > float(s["in"]))
+    total = 0.0
+    cur_in = cur_out = None
+    for a, b in intervals:
+        if cur_in is None:
+            cur_in, cur_out = a, b
+        elif a <= cur_out:
+            cur_out = max(cur_out, b)
+        else:
+            total += cur_out - cur_in
+            cur_in, cur_out = a, b
+    if cur_in is not None:
+        total += cur_out - cur_in
+    return total
+
+
+def segments_for(track, brief=None, expand=False):
+    """Trim dead-air fat and surface buried sakuga, impact-frame, and story moments.
+
+    When a director brief, vision moments, or expand=True are present (or kinetic highlights are
+    sparse), uses handles.story_segments to include expressive and moment-anchored sub-clips.
+    In unprompted local sakuga mode, preserves highlight_segments behavior.
     """
     card = track.get("card") or {}
     seconds = float(track.get("seconds") or 0)
     samples = track.get("samples") or []
+    moments = track.get("moments") or []
+    story_fn = getattr(_handles, "story_segments", None)
     if len(samples) >= 3 and seconds >= 0.4:
+        has_vision = (
+            track.get("story_source") == "vision"
+            and any(m.get("id") for m in moments if isinstance(m, dict))
+        )
+        if story_fn is not None and (brief is not None or has_vision or expand):
+            extracted = story_fn(
+                samples, seconds, card=card, moments=moments, include_expressive=True,
+            )
+            if extracted:
+                return [_normalize_segment(seg, default_source="story") for seg in extracted]
         extracted = highlight_segments(samples, seconds, card=card)
+        if story_fn is not None and (
+            not extracted
+            or len(extracted) < 3
+            or max(float(s.get("quality", 0.0) or 0.0) for s in extracted) < 0.35
+        ):
+            enriched = story_fn(
+                samples, seconds, card=card, moments=moments, include_expressive=True,
+            )
+            if enriched:
+                return [_normalize_segment(seg, default_source="story") for seg in enriched]
         if extracted:
-            return extracted
+            return [_normalize_segment(seg, default_source="highlight") for seg in extracted]
 
     limit = live_end(card, seconds) if card else seconds
     dead = card.get("dead") or []
@@ -113,11 +384,11 @@ def segments_for(track):
             seen.add(key)
             dur = out - inn
             tier = "connector" if dur < 1.8 else ("action" if dur < 3.8 else "hero")
-            found.append({
+            found.append(_normalize_segment({
                 "in": round(inn, 2), "out": round(out, 2), "phase": phase,
                 "technique": shot.get("technique") or "",
                 "quality": 0.5, "tier": tier,
-            })
+            }, default_source="card"))
     if found:
         return found
     if seconds < 0.4:
@@ -126,10 +397,10 @@ def segments_for(track):
     for length in (2.0,):
         if 0.45 < length < seconds - 0.25 and length not in ends:
             ends.append(length)
-    return [{
+    return [_normalize_segment({
         "in": 0.0, "out": round(min(end, seconds), 2), "phase": "move", "technique": "",
         "quality": 0.4, "tier": "connector" if end < 1.8 else ("action" if end < 3.8 else "hero"),
-    } for end in ends]
+    }, default_source="fallback") for end in ends]
 
 
 USE_CLIP = False
@@ -268,9 +539,13 @@ def beat_bonus(when, marks, phase, mark_times=None):
     return weight * (1 - dist / 0.12)
 
 
-def _duration_cost(play, quality, phase, short_streak, phrase_mode=None):
+def _duration_cost(play, quality, phase, short_streak, phrase_mode=None, is_anchor=False, pacing=None):
     """Regularize clip durations: discourage choppy micro-cut runs and unearned long holds."""
     cost = 0.0
+    if is_anchor:
+        if play < 1.2:
+            cost += 10.0 * (1.2 - play)
+        return cost
     if play < 0.75:
         if quality >= 0.68 and phase == "impact":
             cost += 2.5 if phrase_mode == "flurry" else 4.0
@@ -281,7 +556,7 @@ def _duration_cost(play, quality, phase, short_streak, phrase_mode=None):
     streak_limit = 4 if phrase_mode == "flurry" else 2
     if play < 1.15 and short_streak >= streak_limit:
         cost += 7.0 * (short_streak - streak_limit + 1)
-    if play > 3.6 and quality < 0.48:
+    if play > 3.6 and quality < 0.48 and pacing != "emotional":
         cost += (play - 3.6) * 6.0
     return cost
 
@@ -495,13 +770,37 @@ def _fit(plan, duration):
     return kept
 
 
-def search(tracks, beats, duration, start, kicks=None, downbeats=None, note="", width=8, drops=None):
+def search(tracks, beats, duration, start, kicks=None, downbeats=None, note="", width=8, drops=None, brief=None):
     """Beam search. A step keeps its action length, including across more than one beat."""
-    from .director import direction_bias, phrase_marks
+    from . import audio as audio_mod
+    from .director import direction_bias, local_brief, phrase_marks
 
     marks = sorted(phrase_marks(beats, start, duration, kicks, downbeats, drops), key=lambda item: item["t"])
     mark_times = [item["t"] for item in marks]
     phrases = segment_phrases(beats, start, duration, kicks, downbeats, drops)
+    detect_climax_fn = getattr(audio_mod, "detect_climax", None)
+    if detect_climax_fn is not None:
+        climax = detect_climax_fn(phrases, beats, start, duration, drops=drops)
+    else:
+        climax = None
+    if note and brief is None:
+        brief = local_brief(note, tracks, phrases, climax)
+    elif brief is not None and climax is None:
+        climax = brief.get("climax")
+
+    acts = list((brief or {}).get("acts") or [])
+    pacing = (brief or {}).get("pacing") if brief else None
+    all_anchor_map = {}
+    for act in acts:
+        act_start = float(act.get("start", 0.0))
+        for ak in act.get("must_include") or []:
+            if ak and ak not in all_anchor_map:
+                all_anchor_map[ak] = act_start
+    all_anchor_keys = frozenset(all_anchor_map.keys())
+    if brief and all_anchor_keys:
+        width = max(width, 10)
+    max_steps = max(36, int(duration * 1.6))
+
     allow_elastic = len(phrases) >= 2
     drop_boundaries = tuple(float(ph["start"]) for ph in phrases if ph.get("is_drop"))
     snap_targets = _build_snap_targets(marks, phrases, duration) if allow_elastic else []
@@ -518,7 +817,8 @@ def search(tracks, beats, duration, start, kicks=None, downbeats=None, note="", 
         samples = track.get("samples") or []
         track_samples[clip_id] = samples
         track_times[clip_id] = [float(item.get("t", 0)) for item in samples]
-        bias_by_clip[clip_id] = direction_bias(track, note) * 0.35 if note else 0.0
+        # When brief is active, semantic scoring supersedes flat clip keyword bias.
+        bias_by_clip[clip_id] = (direction_bias(track, note) * 0.35 if (note and not brief) else 0.0)
         tags_by_clip[clip_id] = frozenset(track.get("distinctive") or ())
 
     tag_cost_cache = {}
@@ -539,6 +839,10 @@ def search(tracks, beats, duration, start, kicks=None, downbeats=None, note="", 
         return val
 
     # Precompute immutable per-segment features once.
+    segs_by_clip = {track["clip"]: segments_for(track, brief=brief) for track in tracks}
+    if not brief and sum(_non_overlapping_span(s) for s in segs_by_clip.values()) < duration * 1.15:
+        segs_by_clip = {track["clip"]: segments_for(track, brief=brief, expand=True) for track in tracks}
+
     out_roles = {"peak", "exit", "impact"}
     in_roles = {"enter", "peak", "impact"}
     catalog = []
@@ -546,7 +850,7 @@ def search(tracks, beats, duration, start, kicks=None, downbeats=None, note="", 
         clip_id = track["clip"]
         times = track_times[clip_id]
         samples = track_samples[clip_id]
-        for seg in segments_for(track):
+        for seg in segs_by_clip[clip_id]:
             dur = float(seg["out"]) - float(seg["in"])
             if dur < 0.35:
                 continue
@@ -561,22 +865,35 @@ def search(tracks, beats, duration, start, kicks=None, downbeats=None, note="", 
                 and (in_sample.get("look") or {}).get("contrast", 30) <= 14
                 and float((in_sample.get("move") or {}).get("mag") or 0) < 12
             ) else 0.0
-            quality = float(seg.get("quality", 0.5))
+            quality = _effective_quality(seg, pacing=pacing)
             peak_offset = float(seg.get("peak_offset", dur * 0.5))
             peak_strength = float(seg.get("peak_strength", 0.0))
+            if brief:
+                _, _, seg_avoid, _, _ = _semantic_eval(
+                    seg, clip_id, brief, None, 0.0, dur, 0.0, duration,
+                    frozenset(), {}, track=track,
+                )
+            else:
+                seg_avoid = False
             catalog.append((
                 track, clip_id, seg, dur, seg_in, seg_out, seg["phase"],
-                in_feat, out_feat, black_penalty, quality, peak_offset, peak_strength,
+                in_feat, out_feat, black_penalty, quality, peak_offset, peak_strength, seg_avoid,
             ))
 
     if not catalog:
         raise ValueError("Could not place any shots.")
 
+    all_clip_ids = frozenset(tr["clip"] for tr in tracks)
+    if brief:
+        non_avoid_clips = frozenset(entry[1] for entry in catalog if not entry[13])
+        eligible_clips = non_avoid_clips if non_avoid_clips else all_clip_ids
+    else:
+        eligible_clips = all_clip_ids
+
     hero_clips = frozenset(entry[1] for entry in catalog if entry[3] >= 3.6 and entry[10] >= 0.45)
-    non_hero_clips = frozenset(tr["clip"] for tr in tracks) - hero_clips
+    non_hero_clips = eligible_clips - hero_clips
     has_heroes = bool(hero_clips)
     has_upcoming_ride = any(ph["mode"] == "ride" for ph in phrases)
-    total_clips = len(tracks)
     pair_cache = {}
     out_feat_cache = {}
 
@@ -589,9 +906,23 @@ def search(tracks, beats, duration, start, kicks=None, downbeats=None, note="", 
             out_feat_cache[key] = cached
         return cached
 
-    beam = [{"cost": 0.0, "rank": 0.0, "t": 0.0, "short_streak": 0, "last": None, "used": frozenset(), "shots": []}]
+    beam = [{
+        "cost": 0.0,
+        "rank": 0.0,
+        "t": 0.0,
+        "short_streak": 0,
+        "last": None,
+        "used": frozenset(),
+        "used_spans": (),
+        "clip_counts": {},
+        "recent_clips": (),
+        "used_anchors": frozenset(),
+        "used_moments": frozenset(),
+        "avoid_time": 0.0,
+        "shots": [],
+    }]
     done = []
-    for _ in range(32):
+    for _ in range(max_steps):
         pool = []
         for state in beam:
             if state["t"] >= duration - 0.3:
@@ -599,7 +930,13 @@ def search(tracks, beats, duration, start, kicks=None, downbeats=None, note="", 
                 continue
             remain = duration - state["t"]
             used = state["used"]
-            has_unused = len(used) < total_clips
+            used_spans = state["used_spans"]
+            clip_counts = state["clip_counts"]
+            recent_clips = state["recent_clips"]
+            used_anchors = state["used_anchors"]
+            used_moments = state["used_moments"]
+            avoid_time = state["avoid_time"]
+            has_unused = len(used & eligible_clips) < len(eligible_clips)
             last = state["last"]
             last_clip = last["clip"] if last else None
             last_out = last["out"] if last else None
@@ -611,34 +948,71 @@ def search(tracks, beats, duration, start, kicks=None, downbeats=None, note="", 
             short_streak = state["short_streak"]
             cur_phrase = phrase_at(phrases, min(duration - 0.05, state_t + 0.15)) if allow_elastic else None
             phrase_mode = cur_phrase["mode"] if cur_phrase else None
+            cur_act = _act_at(acts, min(duration - 0.05, state_t + 0.15)) if acts else None
+            cur_must = frozenset((cur_act or {}).get("must_include") or ())
+            reserved_anchors = {
+                ak: ak_start for ak, ak_start in all_anchor_map.items()
+                if ak not in used_anchors and ak not in cur_must
+            }
             save_heroes = bool(
                 allow_elastic and has_upcoming_ride and phrase_mode in {"flurry", "build"}
                 and bool(non_hero_clips - used)
+                and not brief
             )
+            # Determine if any non-overlapping eligible sub-clip remains for this state.
+            has_non_overlap = False
+            other_eligible_fresh = set()
+            for entry in catalog:
+                ecid = entry[1]
+                if ecid == last_clip:
+                    continue
+                if ecid not in eligible_clips:
+                    continue
+                if not _span_overlaps(used_spans, ecid, entry[4], entry[5]):
+                    has_non_overlap = True
+                    other_eligible_fresh.add(ecid)
             step = []
             for entry in catalog:
                 (track, clip_id, seg, dur, seg_in, seg_out, phase,
-                 in_feat, seg_out_feat, black_penalty, quality, peak_offset, peak_strength) = entry
-                if has_unused and clip_id in used:
+                 in_feat, seg_out_feat, black_penalty, quality, peak_offset, peak_strength, seg_avoid) = entry
+                if not brief and has_unused and clip_id in used:
                     continue
                 if last_clip is not None and clip_id == last_clip:
                     continue
+                # Quick pre-check whether this segment could be an active climax anchor.
+                seg_mid = seg.get("moment_id") or ""
+                seg_key = f"c{clip_id}:{seg_mid}" if seg_mid else ""
+                is_potential_anchor = bool(cur_must and seg_key in cur_must and seg_key not in used_anchors)
                 snapped = _elastic_snap(
-                    state_t, dur, remain, duration, snap_targets, snap_target_times, allow_elastic,
+                    state_t, dur, remain, duration, snap_targets, snap_target_times,
+                    allow_elastic and not (is_potential_anchor and pacing == "emotional"),
                     phrase_mode=phrase_mode,
                 )
                 if snapped is None:
                     continue
                 play, src_dur, planned_speed, snapped_boundary = snapped
+                if is_potential_anchor and planned_speed > 1.05:
+                    # Do not speed-compress an anchored climax moment (e.g. a kiss).
+                    if dur <= remain + 0.05:
+                        play = dur
+                        src_dur = dur
+                        planned_speed = 1.0
+                        snapped_boundary = False
                 if src_dur < dur - 0.02:
                     shortest = min(dur * 0.65, dur - 0.25)
-                    if phase in {"follow", "impact"} and src_dur < shortest and remain > 1.2:
+                    if phase in {"follow", "impact"} and src_dur < shortest and remain > 1.2 and not is_potential_anchor:
                         continue
                     out_t = float(seg_in) + src_dur
                     out_feat = None
                 else:
                     out_t = seg_out
                     out_feat = seg_out_feat
+
+                overlaps = _span_overlaps(used_spans, clip_id, seg_in, out_t)
+                if overlaps and has_non_overlap:
+                    continue
+                overlap_pen = 220.0 if overlaps else 0.0
+
                 if last_feat is not None:
                     pkey = (last_clip, last_out, last_phase, clip_id, seg_in, phase)
                     cached = pair_cache.get(pkey)
@@ -652,31 +1026,81 @@ def search(tracks, beats, duration, start, kicks=None, downbeats=None, note="", 
                     bonus = 0.0 if gap >= 0.18 or stopped else beat_bonus(state_t + play, marks, phase, mark_times)
                 else:
                     flow = 0.0
+                    gap = 0.0
+                    stopped = False
                     bonus = beat_bonus(state_t + play, marks, phase, mark_times)
-                # Internal impact alignment for longer ride/action shots: reward landing the internal
-                # sakuga climax on a musical kick even without cutting!
+
+                sem_cost, sem_fit, is_avoid, is_anchor, anchor_key = _semantic_eval(
+                    seg, clip_id, brief, cur_act, state_t, play, avoid_time, duration,
+                    used_anchors, reserved_anchors, track=track,
+                )
+                # Discourage slicing the exact same labeled moment into multiple repeated beats.
+                if seg_key and seg_key in used_moments:
+                    sem_cost += 95.0
+                # Prefer chronological forward order when returning to a clip (no rewound kiss!).
+                if brief and any(c == clip_id and seg_in < u_in - 0.15 for c, u_in, _ in used_spans):
+                    # Apply strongly on same-scene neighborhoods (within 6s) so sequences flow forward.
+                    if any(c == clip_id and 0.15 < u_in - seg_in <= 6.0 for c, u_in, _ in used_spans):
+                        sem_cost += 22.0
+                # Keep negative-fit moments (e.g. screaming/shock) out of climax & afterglow acts,
+                # and reward landing the ending on a high-fit romantic/intimate/calm frame.
+                if brief and cur_act:
+                    in_late_act = bool(cur_act.get("anchor_at") is not None) or (
+                        acts and (cur_act is acts[-1] or (len(acts) >= 2 and cur_act is acts[-2]))
+                    )
+                    if in_late_act and sem_fit < 0.0:
+                        sem_cost += 42.0
+                    if state_t + play >= duration - 0.35 and cur_act is acts[-1]:
+                        if sem_fit >= 0.70:
+                            sem_cost -= 24.0
+                        elif sem_fit < 0.35:
+                            sem_cost += 24.0
+
+                # Internal impact alignment for longer ride/action shots.
                 internal_bonus = 0.0
                 if allow_elastic and play >= 2.6 and peak_strength >= 0.55 and 0.35 < peak_offset < src_dur - 0.35:
                     peak_tl = state_t + peak_offset / planned_speed
                     internal_bonus = beat_bonus(peak_tl, marks, "impact", mark_times) * 0.75
-                repeat = 50 if clip_id in used else 0
+
+                clip_count = clip_counts.get(clip_id, 0)
+                if brief:
+                    repeat = 10.0 * clip_count
+                    if (
+                        len(recent_clips) >= 2
+                        and clip_id == recent_clips[-2]
+                        and len(other_eligible_fresh - {clip_id}) > 0
+                    ):
+                        repeat += 26.0
+                else:
+                    if clip_count == 0:
+                        repeat = 0.0
+                    else:
+                        repeat = 14.0 * clip_count
+                        if clip_id in recent_clips:
+                            repeat += 28.0
+
                 raw_cost = state_cost + flow - bonus + bias_by_clip[clip_id] + repeat + black_penalty
-                # Neutralize the -16 per-cut shift in rank_cost so extra cuts do not earn free
-                # negative score; reward sustained interior highlight quality and musical phrase pacing.
+                # Soften incoming scale_gap jump penalty specifically on explicit climax anchor cuts
+                # while keeping shot["flow"] equal to exact pair_cost!
                 cut_cost = (flow + 18.0) if last_feat is not None else 0.0
-                dur_cost = _duration_cost(play, quality, phase, short_streak, phrase_mode=phrase_mode)
-                phrase_cost = _phrase_pacing_cost(
+                if is_anchor and last_feat is not None and gap >= 0.18:
+                    cut_cost -= 20.0
+                dur_cost = _duration_cost(
+                    play, quality, phase, short_streak,
+                    phrase_mode=phrase_mode, is_anchor=is_anchor, pacing=pacing,
+                )
+                phrase_cost = 0.0 if (is_anchor or pacing == "emotional") else _phrase_pacing_cost(
                     state_t, play, quality, cur_phrase, has_heroes, snapped_boundary,
                     drop_times=drop_boundaries,
                 )
-                # Preserve rare hero clips during early flurries when short connector clips remain unused.
-                hero_save_cost = 6.0 if (save_heroes and clip_id in hero_clips and play < 2.8) else 0.0
+                # Preserve rare hero clips during early flurries/builds when short connector clips remain unused.
+                hero_save_cost = 18.0 if (save_heroes and clip_id in hero_clips and play < 2.8) else 0.0
                 speed_reg = abs(planned_speed - 1.0) * 5.0
                 quality_reward = quality * 14.0 * play
                 step_rank = (
                     cut_cost + dur_cost + phrase_cost + hero_save_cost + speed_reg
                     - quality_reward - bonus * 1.5 - internal_bonus
-                    + bias_by_clip[clip_id] + repeat + black_penalty
+                    + bias_by_clip[clip_id] + repeat + black_penalty + overlap_pen + sem_cost
                 )
                 total_rank = state_rank + step_rank
                 next_t = state_t + play
@@ -688,14 +1112,22 @@ def search(tracks, beats, duration, start, kicks=None, downbeats=None, note="", 
                     "snapped_boundary": snapped_boundary, "phrase_mode": phrase_mode or "action",
                     "out": out_t, "quality": quality,
                     "out_feat": out_feat, "track": track, "seg": seg, "state": state,
+                    "sem_fit": sem_fit, "is_avoid": is_avoid,
+                    "is_anchor": is_anchor, "anchor_key": anchor_key,
                 })
             step.sort(key=lambda item: (item["rate"], 0 if item["seg"]["phase"] == "follow" else 1, -item["play"]))
             top_five = step[:5]
+            if brief:
+                # Guarantee the best active anchor candidate stays alive for beam expansion.
+                anchor_cands = [it for it in step[5:] if it["is_anchor"]]
+                if anchor_cands and not any(it["is_anchor"] for it in top_five):
+                    top_five = top_five + [anchor_cands[0]]
             for item in top_five:
                 parent = item["state"]
-                excerpt = excerpt_from(item["track"], item["seg"], item["src_dur"])
+                seg_item = item["seg"]
+                excerpt = excerpt_from(item["track"], seg_item, item["src_dur"])
                 reason = (
-                    f"{item['seg']['phase']} {item['seg']['in']:.2f}-{item['out']:.2f}s, "
+                    f"{seg_item['phase']} {seg_item['in']:.2f}-{item['out']:.2f}s, "
                     f"quality {item['quality']:.2f}, flow {item['flow']:.1f}, beat bonus {item['bonus']:.1f}"
                 )
                 if item["phrase_mode"] != "action":
@@ -704,10 +1136,14 @@ def search(tracks, beats, duration, start, kicks=None, downbeats=None, note="", 
                     reason += f", beat-synced {item['planned_speed']:.2f}x"
                 if item["internal_bonus"] >= 1.5:
                     reason += ", internal peak on beat"
+                if item["is_anchor"]:
+                    reason += ", climax anchor"
+                elif brief and abs(item["sem_fit"]) >= 0.15:
+                    reason += f", fit {item['sem_fit']:+.2f}"
                 if item["bonus"] < 0.4 and item["play"] >= 0.8:
                     reason += "; held the action past a weak beat"
                 candidates = []
-                for other in top_five:
+                for other in top_five[:5]:
                     if other["flow"] > item["flow"] + 0.5:
                         why = "higher flow cost"
                     elif other["quality"] + 0.08 < item["quality"]:
@@ -736,12 +1172,17 @@ def search(tracks, beats, duration, start, kicks=None, downbeats=None, note="", 
                     "effect": "none",
                     "flow": round(item["flow"], 1),
                     "beat": round(item["bonus"], 2),
-                    "phase": item["seg"]["phase"],
+                    "phase": seg_item["phase"],
                     "quality": round(item["quality"], 3),
                     "tier": excerpt["tier"],
                     "planned_speed": item["planned_speed"],
                     "phrase_mode": item["phrase_mode"],
                     "phrase_boundary": bool(item["snapped_boundary"]),
+                    "moment_id": seg_item.get("moment_id") or "",
+                    "moment_action": seg_item.get("action") or "",
+                    "mood": seg_item.get("mood") or "",
+                    "semantic_fit": round(float(item["sem_fit"]), 3),
+                    "anchor": bool(item["is_anchor"]),
                     "reason": reason,
                     "candidates": candidates,
                 }
@@ -750,6 +1191,14 @@ def search(tracks, beats, duration, start, kicks=None, downbeats=None, note="", 
                 if next_out_feat is None:
                     next_out_feat = _get_out_feat(item["track"], clip_id, item["out"])
                 next_streak = (parent["short_streak"] + 1) if item["play"] < 1.15 else 0
+                next_counts = dict(parent["clip_counts"])
+                next_counts[clip_id] = next_counts.get(clip_id, 0) + 1
+                next_recent = (parent["recent_clips"] + (clip_id,))[-2:]
+                next_spans = parent["used_spans"] + ((clip_id, round(float(seg_item["in"]), 2), round(float(item["out"]), 2)),)
+                next_anchors = parent["used_anchors"] | ({item["anchor_key"]} if item["anchor_key"] else set())
+                seg_mid = seg_item.get("moment_id") or ""
+                next_moments = parent["used_moments"] | ({f"c{clip_id}:{seg_mid}"} if seg_mid else set())
+                next_avoid_time = parent["avoid_time"] + (item["play"] if item["is_avoid"] else 0.0)
                 pool.append({
                     "cost": item["cost"],
                     "rank": item["rank"],
@@ -759,9 +1208,15 @@ def search(tracks, beats, duration, start, kicks=None, downbeats=None, note="", 
                     "last": {
                         "clip": clip_id, "track": item["track"],
                         "out": item["out"], "out_feat": next_out_feat,
-                        "shot": shot, "phase": item["seg"]["phase"],
+                        "shot": shot, "phase": seg_item["phase"],
                     },
                     "used": parent["used"] | {clip_id},
+                    "used_spans": next_spans,
+                    "clip_counts": next_counts,
+                    "recent_clips": next_recent,
+                    "used_anchors": next_anchors,
+                    "used_moments": next_moments,
+                    "avoid_time": next_avoid_time,
                     "shots": parent["shots"] + [shot],
                 })
         if not pool:
@@ -783,10 +1238,41 @@ def search(tracks, beats, duration, start, kicks=None, downbeats=None, note="", 
             done.extend(beam)
             break
     done.extend(beam)
-    ranked = sorted(
-        done,
-        key=lambda item: (item["rank"] / max(0.5, item["t"]) + max(0.0, duration - item["t"]) * 8.0, -item["t"]),
-    )
+
+    def _final_rank(item):
+        missing = len(all_anchor_keys - item["used_anchors"]) if all_anchor_keys else 0
+        return (
+            item["rank"] / max(0.5, item["t"])
+            + max(0.0, duration - item["t"]) * 8.0
+            + missing * 120.0,
+            -item["t"],
+        )
+
+    ranked = sorted(done, key=_final_rank)
+    brief_summary = None
+    if brief:
+        brief_summary = {
+            "source": brief.get("source", "local"),
+            "tone": brief.get("tone", ""),
+            "pacing": brief.get("pacing", ""),
+            "prefer_tags": list(brief.get("prefer_tags") or []),
+            "avoid_tags": list(brief.get("avoid_tags") or []),
+            "max_avoid_ratio": brief.get("max_avoid_ratio", 0.15),
+            "climax": climax,
+            "missing_anchor": brief.get("missing_anchor"),
+            "acts": [
+                {
+                    "start": a.get("start"),
+                    "end": a.get("end"),
+                    "arc_role": a.get("arc_role", ""),
+                    "goal": a.get("goal", ""),
+                    "allow_avoid": bool(a.get("allow_avoid")),
+                    "must_include": list(a.get("must_include") or []),
+                    "anchor_at": a.get("anchor_at"),
+                }
+                for a in acts
+            ],
+        }
     sequences, seen = [], set()
     for item in ranked:
         if not item["shots"]:
@@ -799,7 +1285,15 @@ def search(tracks, beats, duration, start, kicks=None, downbeats=None, note="", 
         if key in seen:
             continue
         seen.add(key)
-        sequences.append({"plan": plan, "cost": round(item["rank"] / max(0.5, item["t"]), 2), "phrases": phrases})
+        seq = {
+            "plan": plan,
+            "cost": round(item["rank"] / max(0.5, item["t"]), 2),
+            "phrases": phrases,
+            "climax": climax,
+        }
+        if brief_summary is not None:
+            seq["brief"] = brief_summary
+        sequences.append(seq)
         if len(sequences) >= 3:
             break
     if not sequences:
@@ -807,5 +1301,5 @@ def search(tracks, beats, duration, start, kicks=None, downbeats=None, note="", 
     return sequences
 
 
-def beam_plan(tracks, beats, duration, start, kicks=None, downbeats=None, note="", drops=None):
-    return search(tracks, beats, duration, start, kicks, downbeats, note, drops=drops)[0]["plan"]
+def beam_plan(tracks, beats, duration, start, kicks=None, downbeats=None, note="", drops=None, brief=None):
+    return search(tracks, beats, duration, start, kicks, downbeats, note, drops=drops, brief=brief)[0]["plan"]

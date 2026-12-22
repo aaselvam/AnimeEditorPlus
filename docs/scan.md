@@ -48,6 +48,14 @@ This is the expensive local vision path. It never keeps the decoded frames after
 
 `highlight_segments(samples, seconds, card)` trims away static intros, dialogue holds, and dead tails by extracting Active Action Islands, finding multiple local peaks per clip, walking outward to organic onset/settle valleys (never ending on a rising swing), and keeping only the Top-K highest-salience non-redundant segments across three duration tiers: `connector` (`< 1.8s`), `action` (`1.8–3.8s`), and `hero` (`3.8–6.8s`, earned only by sustained high-salience islands).
 
+## Visual shot cuts & story sub-clips
+
+`visual_shot_cuts(samples, seconds)` detects editorial shot boundaries across both action and calm/emotional footage by comparing each non-held frame against the last unique cel (catching cuts out of anime holds) using luma, RGB/background color, scale/blob, and centroid jumps while filtering 1-frame flash recoveries.
+
+`expressive_salience(samples)` scores frames `[0..1]` for close-up scale, lighting clarity, and gentle intentional motion (preserving ~0.75 weight on held close-up cels).
+
+`story_segments(samples, seconds, card=None, moments=None, max_segments=None, include_expressive=True)` merges vision-anchored moments, expressive visual-shot sub-clips (subdividing uninterrupted shots `> 5.5s` at salience valleys), and kinetic `highlight_segments` into a deduplicated sub-clip pool carrying both `kinetic_quality` and `expressive_quality` plus moment metadata.
+
 `card_for` returns a cached card when `handles.json` schema is 3 and `motion.json` schema is 9 with `blob` present. Otherwise it rescans and writes both files.
 
 ## How the planner uses a card

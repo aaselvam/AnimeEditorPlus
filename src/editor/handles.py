@@ -1411,3 +1411,549 @@ def highlight_segments(samples, seconds, card=None, max_segments=None):
     selected.sort(key=lambda item: (-item["quality"], item["in"]))
     return selected
 
+
+def _look_delta(a_look, b_look):
+    """Compute multi-channel visual difference metrics between two sample look dicts."""
+    a_look = a_look or {}
+    b_look = b_look or {}
+    dy = abs(float(b_look.get("y", 0.0)) - float(a_look.get("y", 0.0)))
+    if all(k in a_look and k in b_look for k in ("r", "g", "b")):
+        drgb = (abs(float(b_look["r"]) - float(a_look["r"]))
+                + abs(float(b_look["g"]) - float(a_look["g"]))
+                + abs(float(b_look["b"]) - float(a_look["b"])))
+    else:
+        drgb = 0.0
+    if all(k in a_look and k in b_look for k in ("bg_r", "bg_g", "bg_b")):
+        dbgrgb = (abs(float(b_look["bg_r"]) - float(a_look["bg_r"]))
+                  + abs(float(b_look["bg_g"]) - float(a_look["bg_g"]))
+                  + abs(float(b_look["bg_b"]) - float(a_look["bg_b"])))
+    else:
+        dbgrgb = 0.0
+    dscale = 0.0
+    if "blob" in a_look and "blob" in b_look:
+        dscale = max(dscale, abs(float(b_look["blob"]) - float(a_look["blob"])))
+    if "fg_fill" in a_look and "fg_fill" in b_look:
+        dscale = max(dscale, abs(float(b_look["fg_fill"]) - float(a_look["fg_fill"])))
+    dcent = 0.0
+    if all(k in a_look and k in b_look for k in ("cx", "cy")):
+        dcent = max(dcent, abs(float(b_look["cx"]) - float(a_look["cx"]))
+                    + abs(float(b_look["cy"]) - float(a_look["cy"])))
+    if all(k in a_look and k in b_look for k in ("fg_cx", "fg_cy")):
+        dcent = max(dcent, abs(float(b_look["fg_cx"]) - float(a_look["fg_cx"]))
+                    + abs(float(b_look["fg_cy"]) - float(a_look["fg_cy"])))
+    return dy, drgb, dbgrgb, dscale, dcent
+
+
+def visual_shot_cuts(samples, seconds):
+    """Detect editorial shot cuts across action and calm footage, including after held cels.
+
+    Compares each non-held frame against the last unique (non-held) sample and checks
+    luma, RGB, background RGB, foreground scale/blob, and framing centroid jumps while
+    filtering 1-frame flash recoveries and enforcing >= 0.45s minimum shot spacing.
+    """
+    seconds = max(0.0, float(seconds or 0.0))
+    end_t = round(seconds, 2)
+    if len(samples) < 3:
+        return [0.0] if end_t <= 0.0 else [0.0, end_t]
+    unique_sads = [float((item.get("move") or {}).get("sad", 0.0))
+                   for item in samples[1:] if not item.get("hold")]
+    positive_sads = sorted(s for s in unique_sads if s > 0.0)
+    median_sad = positive_sads[len(positive_sads) // 2] if positive_sads else 1.0
+
+    cuts = [0.0]
+    last_unique = 0
+    n = len(samples)
+    for i in range(1, n):
+        cur = samples[i]
+        if cur.get("hold"):
+            continue
+        prev = samples[last_unique]
+        move = cur.get("move") or {}
+        residual = float(move.get("sad") or 0.0)
+        mag = float(move.get("mag") or 0.0)
+        t = float(cur.get("t") or 0.0)
+        dy, drgb, dbgrgb, dscale, dcent = _look_delta(prev.get("look"), cur.get("look"))
+        jump = (dy >= 16.0 or drgb >= 48.0 or dbgrgb >= 54.0 or dscale >= 0.16 or dcent >= 0.28)
+        strong_visual = (drgb >= 96.0 or dbgrgb >= 96.0 or (dy >= 28.0 and (dscale >= 0.14 or dcent >= 0.24)))
+        elevated = (
+            strong_visual
+            or residual >= max(12.0, median_sad * 1.9)
+            or (mag >= 18.0 and residual >= max(8.0, median_sad * 1.3))
+        )
+        explained = (
+            not strong_visual
+            and mag > 8.0 and residual < mag * 0.45
+            and dbgrgb < 54.0 and drgb < 48.0 and dscale < 0.20
+        )
+        if elevated and jump and not explained and t - cuts[-1] >= 0.45 and (end_t - t >= 0.05 or end_t <= 0.0):
+            # Filter 1-frame flash recoveries where the next frame snaps back to prev's look.
+            recover = False
+            if i + 1 < n and not samples[i + 1].get("hold"):
+                ny, nrgb, nbgrgb, nscale, ncent = _look_delta(prev.get("look"), samples[i + 1].get("look"))
+                y_ok = dy < 16.0 or ny < max(10.0, dy * 0.45)
+                rgb_ok = drgb < 48.0 or nrgb < max(24.0, drgb * 0.45)
+                bg_ok = dbgrgb < 54.0 or nbgrgb < max(28.0, dbgrgb * 0.45)
+                sc_ok = dscale < 0.16 or nscale < max(0.08, dscale * 0.45)
+                ce_ok = dcent < 0.28 or ncent < max(0.14, dcent * 0.45)
+                recover = y_ok and rgb_ok and bg_ok and sc_ok and ce_ok
+            if not recover:
+                cuts.append(round(t, 2))
+        last_unique = i
+
+    if end_t > cuts[-1]:
+        cuts.append(end_t)
+    return sorted(set(cuts))
+
+
+def expressive_salience(samples):
+    """Score each sample [0..1] for character/cinematic/emotional richness.
+
+    Rewards close-up foreground scale, lighting clarity, and gentle intentional motion
+    while suppressing dead dark-flat frames and retaining ~0.75 of scale+clarity on
+    intimate cel holds.
+    """
+    n = len(samples)
+    if not n:
+        return []
+
+    raw_scores = [0.0] * n
+    scales = [0.0] * n
+    clarities = [0.0] * n
+    motions = [0.0] * n
+    deads = [False] * n
+    last_scale = 0.0
+    last_clarity = 0.0
+    has_last = False
+
+    for i, item in enumerate(samples):
+        look = item.get("look") or {}
+        move = item.get("move") or {}
+        cam = item.get("camera") or {}
+        y = float(look.get("y", 0.0))
+        contrast = float(look.get("contrast", 0.0))
+        mag = float(move.get("mag", 0.0))
+        cam_mag = float(cam.get("mag", 0.0))
+        is_hold = bool(item.get("hold"))
+
+        if y < 14.0 and contrast <= 14.0:
+            deads[i] = True
+            has_last = False
+            continue
+
+        if is_hold:
+            if has_last:
+                scales[i] = last_scale
+                clarities[i] = last_clarity
+                raw_scores[i] = 0.75 * (0.45 * last_scale + 0.35 * last_clarity)
+            continue
+
+        has_scale_key = any(k in look for k in ("blob", "fg_fill", "fill"))
+        if has_scale_key:
+            b_s = min(1.0, max(0.0, (float(look.get("blob", 0.0)) - 0.05) / 0.45)) if "blob" in look else 0.0
+            f_s = min(1.0, max(0.0, (float(look.get("fg_fill", 0.0)) - 0.08) / 0.50)) if "fg_fill" in look else 0.0
+            fl_s = min(1.0, max(0.0, (float(look.get("fill", 0.0)) - 0.12) / 0.55)) if "fill" in look else 0.0
+            scale = max(b_s, f_s * 0.90, fl_s * 0.75)
+        else:
+            scale = 0.45 if contrast >= 18.0 else 0.15
+
+        if contrast < 12.0:
+            clarity = max(0.0, (contrast / 12.0) * 0.15)
+        elif contrast < 18.0:
+            clarity = 0.15 + ((contrast - 12.0) / 6.0) * 0.35
+        else:
+            clarity = min(1.0, 0.50 + ((contrast - 18.0) / 36.0) * 0.50)
+        if y > 245.0 and contrast < 16.0:
+            clarity *= 0.45
+        elif 28.0 <= y <= 215.0 and contrast >= 18.0:
+            clarity = min(1.0, clarity + 0.05)
+
+        if mag < 1.0:
+            motion = 0.25
+        elif mag < 2.0:
+            motion = 0.25 + (mag - 1.0) * 0.35
+        elif mag <= 22.0:
+            motion = 0.60 + 0.40 * min(1.0, (mag - 2.0) / 10.0)
+        elif mag <= 45.0:
+            motion = 1.0 - 0.35 * ((mag - 22.0) / 23.0)
+        else:
+            motion = max(0.25, 0.65 - (mag - 45.0) / 60.0)
+        if 1.0 <= cam_mag <= 10.0:
+            motion = max(motion, 0.65)
+
+        scales[i] = scale
+        clarities[i] = clarity
+        motions[i] = motion
+        raw_scores[i] = min(1.0, max(0.0, 0.45 * scale + 0.35 * clarity + 0.20 * motion))
+        last_scale = scale
+        last_clarity = clarity
+        has_last = True
+
+    # Mild 3-tap smoothing while keeping dead dark-flat frames strictly at 0.0.
+    out = []
+    kernel = (0.2, 0.6, 0.2)
+    for i, item in enumerate(samples):
+        if deads[i]:
+            score = 0.0
+        else:
+            acc = 0.0
+            wsum = 0.0
+            for off, w in zip((-1, 0, 1), kernel):
+                j = i + off
+                if 0 <= j < n and not deads[j]:
+                    acc += raw_scores[j] * w
+                    wsum += w
+            score = acc / wsum if wsum else raw_scores[i]
+        out.append({
+            "t": float(item["t"]),
+            "score": round(min(1.0, max(0.0, score)), 4),
+            "scale": round(scales[i], 4),
+            "clarity": round(clarities[i], 4),
+            "motion": round(motions[i], 4),
+        })
+    return out
+
+
+def story_segments(samples, seconds, card=None, moments=None, max_segments=None, include_expressive=True):
+    """Build a deduplicated sub-clip pool combining vision moments, visual shots, and highlights.
+
+    Every returned segment carries kinetic and expressive quality scores plus moment metadata
+    so director-guided planning can select intimate/calm scenes alongside action highlights.
+    """
+    seconds = float(seconds or 0.0)
+    if not samples or seconds < 0.4:
+        return []
+    dead = dead_ranges(samples, seconds)
+    limit = seconds
+    if dead and dead[-1]["end"] >= seconds - 0.08:
+        limit = max(0.4, dead[-1]["t"])
+
+    kin_sal = frame_salience(samples)
+    exp_sal = expressive_salience(samples)
+    cuts = visual_shot_cuts(samples, seconds)
+    times = [float(item["t"]) for item in samples]
+    n = len(times)
+
+    def idx_at(t):
+        best = 0
+        best_d = abs(times[0] - t)
+        for idx in range(1, n):
+            d = abs(times[idx] - t)
+            if d < best_d:
+                best, best_d = idx, d
+            elif times[idx] > t:
+                break
+        return best
+
+    def win_stats(t_in, t_out, prefer_exp=False):
+        i_in = idx_at(t_in)
+        i_out = max(i_in, idx_at(max(t_in, t_out - 0.05)))
+        k_chunk = kin_sal[i_in:i_out + 1]
+        e_chunk = exp_sal[i_in:i_out + 1]
+        k_mean = _avg([x["score"] for x in k_chunk])
+        e_mean = _avg([x["score"] for x in e_chunk])
+        k_ordered = sorted(x["score"] for x in k_chunk)
+        e_ordered = sorted(x["score"] for x in e_chunk)
+        k_p90 = k_ordered[min(len(k_ordered) - 1, int(len(k_ordered) * 0.9))] if k_ordered else 0.0
+        e_p90 = e_ordered[min(len(e_ordered) - 1, int(len(e_ordered) * 0.9))] if e_ordered else 0.0
+        k_q = round(min(1.0, max(0.0, 0.60 * k_mean + 0.40 * k_p90)), 3)
+        e_q = round(min(1.0, max(0.0, 0.65 * e_mean + 0.35 * e_p90)), 3)
+        peak_i = max(
+            range(i_in, i_out + 1),
+            key=lambda k: exp_sal[k]["score"] if prefer_exp else (kin_sal[k]["score"] + kin_sal[k]["impact"] * 0.35),
+        )
+        peak_off = round(max(0.0, times[peak_i] - t_in), 2)
+        if prefer_exp:
+            peak_str = round(min(1.0, max(exp_sal[peak_i]["score"], kin_sal[peak_i]["score"])), 3)
+        else:
+            peak_str = round(min(1.0, kin_sal[peak_i]["score"] * 0.65 + kin_sal[peak_i]["impact"] * 0.35), 3)
+        tech, _e, _dx, _dy = classify_span(samples[i_in:i_out + 1])
+        if tech == "dead":
+            tech = "hold"
+        return k_q, e_q, e_mean, peak_off, peak_str, tech
+
+    def snap_to_cut(t, radius=0.45):
+        if not cuts:
+            return t
+        near = min(cuts, key=lambda c: abs(c - t))
+        return near if abs(near - t) <= radius else t
+
+    def trim_dead_bounds(t_in, t_out):
+        t_in = max(0.0, min(t_in, limit))
+        t_out = max(t_in, min(t_out, limit, seconds))
+        for span in dead:
+            if span["t"] <= t_in < span["end"]:
+                t_in = min(limit, span["end"])
+            if span["t"] < t_out <= span["end"]:
+                t_out = max(t_in, span["t"])
+        return t_in, t_out
+
+    def make_seg(t_in, t_out, source, phase="", technique="", kinetic_q=None,
+                 peak_offset=None, peak_strength=None, moment=None):
+        t_in = round(max(0.0, float(t_in)), 2)
+        t_out = round(min(seconds, float(t_out)), 2)
+        dur = t_out - t_in
+        if dur < 0.35:
+            return None
+        prefer_exp = (source in {"moment", "visual_shot"})
+        k_q, e_q, _e_mean, p_off, p_str, tech = win_stats(t_in, t_out, prefer_exp=prefer_exp)
+        if kinetic_q is not None:
+            k_q = round(min(1.0, max(0.0, float(kinetic_q))), 3)
+        if peak_offset is None:
+            peak_offset = p_off
+        if peak_strength is None:
+            peak_strength = p_str
+        if not technique:
+            technique = tech
+        if not phase:
+            if moment and moment.get("role") == "climax":
+                phase = "climax"
+            elif source == "moment":
+                phase = "moment"
+            elif source == "visual_shot":
+                phase = "hold" if k_q < 0.25 else "follow"
+            else:
+                phase = "follow"
+        m = moment or {}
+        tags = [str(x).strip().lower() for x in (m.get("tags") or []) if str(x).strip()]
+        return {
+            "in": t_in,
+            "out": t_out,
+            "phase": phase,
+            "technique": technique,
+            "quality": k_q,
+            "kinetic_quality": k_q,
+            "expressive_quality": e_q,
+            "tier": _segment_tier(dur),
+            "peak_offset": round(float(peak_offset), 2),
+            "peak_strength": round(float(peak_strength), 3),
+            "source": source,
+            "moment_id": str(m.get("id") or ""),
+            "action": str(m.get("action") or ""),
+            "mood": str(m.get("mood") or ""),
+            "tags": tags,
+            "importance": round(min(1.0, max(0.0, float(m.get("importance") or 0.0))), 3),
+            "moment_role": str(m.get("role") or ""),
+        }
+
+    # Normalize vision moments for extraction and cross-annotation.
+    norm_moments = []
+    for raw_m in moments or []:
+        if not isinstance(raw_m, dict) or "t" not in raw_m:
+            continue
+        try:
+            mt = float(raw_m["t"])
+            me = float(raw_m.get("end", mt))
+        except (TypeError, ValueError):
+            continue
+        mt = max(0.0, min(seconds, mt))
+        me = max(mt, min(seconds, me))
+        norm_moments.append({
+            **raw_m,
+            "t": mt,
+            "end": me,
+            "id": str(raw_m.get("id") or ""),
+            "importance": float(raw_m.get("importance") or 0.0),
+        })
+
+    candidates = []
+
+    # (a) Vision-anchored key moments.
+    for m in norm_moments:
+        mt, me = m["t"], m["end"]
+        if me - mt < 0.75:
+            center = 0.5 * (mt + me)
+            half = 0.75
+            mt = max(0.0, center - half)
+            me = min(limit, mt + 2.0 * half)
+            mt = max(0.0, me - 2.0 * half)
+        sm = snap_to_cut(mt, 0.45)
+        se = snap_to_cut(me, 0.45)
+        if se - sm >= 0.65:
+            mt, me = sm, se
+        mt, me = trim_dead_bounds(mt, me)
+        span = me - mt
+        if span < 0.55 and seconds >= 1.0:
+            continue
+        if span <= 6.5:
+            seg = make_seg(mt, me, "moment", moment=m)
+            if seg:
+                candidates.append(seg)
+        else:
+            # Long moment (> 6.5s): emit best 2.5-5.5s window(s) centered on peak max(exp, kin) salience.
+            i_a = idx_at(mt)
+            i_b = max(i_a, idx_at(max(mt, me - 0.05)))
+            peaks = []
+            for k in range(i_a, i_b + 1):
+                val = max(exp_sal[k]["score"], kin_sal[k]["score"])
+                left_ok = k == i_a or val >= max(exp_sal[k - 1]["score"], kin_sal[k - 1]["score"])
+                right_ok = k == i_b or val >= max(exp_sal[k + 1]["score"], kin_sal[k + 1]["score"])
+                if left_ok and right_ok:
+                    peaks.append((val, k))
+            peaks.sort(reverse=True)
+            chosen = []
+            for _val, k in peaks:
+                if all(abs(times[k] - times[prev]) >= 2.6 for prev in chosen):
+                    chosen.append(k)
+                if len(chosen) >= 3:
+                    break
+            if not chosen:
+                chosen = [max(range(i_a, i_b + 1), key=lambda k: max(exp_sal[k]["score"], kin_sal[k]["score"]))]
+            target_len = min(5.5, max(2.8, span / max(1, len(chosen))))
+            for k in chosen:
+                center = times[k]
+                wi = max(mt, center - 0.45 * target_len)
+                we = min(me, wi + target_len)
+                wi = max(mt, we - target_len)
+                swi = snap_to_cut(wi, 0.35)
+                swe = snap_to_cut(we, 0.35)
+                if 2.5 <= swe - swi <= 6.5 and swi >= mt - 0.05 and swe <= me + 0.05:
+                    wi, we = swi, swe
+                wi, we = trim_dead_bounds(wi, we)
+                if we - wi >= 0.75:
+                    seg = make_seg(wi, we, "moment", moment=m)
+                    if seg:
+                        candidates.append(seg)
+
+    # (b) Editorial visual-shot sub-clips from visual_shot_cuts.
+    if include_expressive:
+        for s_t, e_t in zip(cuts, cuts[1:]):
+            s_t, e_t = trim_dead_bounds(s_t, e_t)
+            dur = e_t - s_t
+            if dur < 0.75:
+                continue
+            if dur <= 5.5:
+                i_a = idx_at(s_t)
+                i_b = max(i_a, idx_at(max(s_t, e_t - 0.05)))
+                e_mean = _avg([exp_sal[k]["score"] for k in range(i_a, i_b + 1)])
+                if e_mean >= 0.30:
+                    seg = make_seg(s_t, e_t, "visual_shot")
+                    if seg:
+                        candidates.append(seg)
+            else:
+                if dur <= 6.5:
+                    i_a = idx_at(s_t)
+                    i_b = max(i_a, idx_at(max(s_t, e_t - 0.05)))
+                    e_mean = _avg([exp_sal[k]["score"] for k in range(i_a, i_b + 1)])
+                    if e_mean >= 0.30:
+                        seg = make_seg(s_t, e_t, "visual_shot")
+                        if seg:
+                            candidates.append(seg)
+                # Subdivide long uninterrupted shots into non-overlapping 2.4-4.2s sub-windows
+                # snapped to local salience valleys so mid-shot beats (lean-in -> kiss) surface.
+                parts = max(2, int(round(dur / 3.2)))
+                while parts > 2 and dur / parts < 2.4:
+                    parts -= 1
+                while dur / parts > 4.2:
+                    parts += 1
+                splits = [s_t]
+                for p in range(1, parts):
+                    ideal = s_t + dur * (p / parts)
+                    lo_t = max(splits[-1] + 2.4, ideal - 0.5)
+                    hi_t = min(e_t - 2.4, ideal + 0.5)
+                    if lo_t <= hi_t:
+                        i_lo = idx_at(lo_t)
+                        i_hi = max(i_lo, idx_at(hi_t))
+                        valley_i = min(
+                            range(i_lo, i_hi + 1),
+                            key=lambda k: max(exp_sal[k]["score"], kin_sal[k]["score"]),
+                        )
+                        splits.append(times[valley_i])
+                    elif splits[-1] + 2.4 <= e_t - 2.4:
+                        splits.append(ideal)
+                splits.append(e_t)
+                for a, b in zip(splits, splits[1:]):
+                    a, b = trim_dead_bounds(a, b)
+                    if 0.75 <= b - a <= 6.5:
+                        i_a = idx_at(a)
+                        i_b = max(i_a, idx_at(max(a, b - 0.05)))
+                        e_mean = _avg([exp_sal[k]["score"] for k in range(i_a, i_b + 1)])
+                        if e_mean >= 0.30:
+                            seg = make_seg(a, b, "visual_shot")
+                            if seg:
+                                candidates.append(seg)
+
+    # (c) Kinetic highlights (exact back-compat with highlight_segments).
+    for h in highlight_segments(samples, seconds, card=card):
+        seg = make_seg(
+            h["in"], h["out"], "highlight",
+            phase=h.get("phase", ""),
+            technique=h.get("technique", ""),
+            kinetic_q=h.get("quality", 0.0),
+            peak_offset=h.get("peak_offset"),
+            peak_strength=h.get("peak_strength"),
+        )
+        if seg:
+            # Annotate overlapping moment metadata (>= 40% of segment or moment).
+            seg_dur = max(1e-6, seg["out"] - seg["in"])
+            best_m = None
+            best_key = (-1.0, -1.0)
+            for m in norm_moments:
+                m_dur = max(1e-6, m["end"] - m["t"])
+                inter = max(0.0, min(seg["out"], m["end"]) - max(seg["in"], m["t"]))
+                if inter / seg_dur >= 0.40 or inter / m_dur >= 0.40:
+                    key = (m["importance"], inter)
+                    if key > best_key:
+                        best_key, best_m = key, m
+            if best_m is not None:
+                seg["moment_id"] = str(best_m.get("id") or "")
+                seg["action"] = str(best_m.get("action") or "")
+                seg["mood"] = str(best_m.get("mood") or "")
+                seg["tags"] = [str(x).strip().lower() for x in (best_m.get("tags") or []) if str(x).strip()]
+                seg["importance"] = round(min(1.0, max(0.0, float(best_m.get("importance") or 0.0))), 3)
+                seg["moment_role"] = str(best_m.get("role") or "")
+            candidates.append(seg)
+
+    # Annotate visual_shot segments with overlapping moment metadata as well.
+    for seg in candidates:
+        if seg["source"] != "visual_shot":
+            continue
+        seg_dur = max(1e-6, seg["out"] - seg["in"])
+        best_m = None
+        best_key = (-1.0, -1.0)
+        for m in norm_moments:
+            m_dur = max(1e-6, m["end"] - m["t"])
+            inter = max(0.0, min(seg["out"], m["end"]) - max(seg["in"], m["t"]))
+            if inter / seg_dur >= 0.40 or inter / m_dur >= 0.40:
+                key = (m["importance"], inter)
+                if key > best_key:
+                    best_key, best_m = key, m
+        if best_m is not None:
+            seg["moment_id"] = str(best_m.get("id") or "")
+            seg["action"] = str(best_m.get("action") or "")
+            seg["mood"] = str(best_m.get("mood") or "")
+            seg["tags"] = [str(x).strip().lower() for x in (best_m.get("tags") or []) if str(x).strip()]
+            seg["importance"] = round(min(1.0, max(0.0, float(best_m.get("importance") or 0.0))), 3)
+            seg["moment_role"] = str(best_m.get("role") or "")
+
+    # Deduplicate with IoU >= 0.65 (prefer moment-anchored and higher importance).
+    candidates.sort(key=lambda item: (
+        0 if item["source"] == "moment" else 1,
+        -item["importance"],
+        -max(item["kinetic_quality"], item["expressive_quality"]),
+        abs((item["out"] - item["in"]) - 2.8),
+        item["in"],
+    ))
+    deduped = []
+    for cand in candidates:
+        if any(_segment_iou(kept["in"], kept["out"], cand["in"], cand["out"]) >= 0.65 for kept in deduped):
+            continue
+        deduped.append(cand)
+
+    if max_segments is None:
+        max_segments = min(24, max(6, int(round(seconds / 4.0)) + 4))
+    if len(deduped) <= max_segments:
+        deduped.sort(key=lambda item: (-item["importance"], -max(item["kinetic_quality"], item["expressive_quality"]), item["in"]))
+        return deduped
+
+    # Always retain high-importance (>= 0.70) vision moments.
+    must = [item for item in deduped if item["source"] == "moment" and item["importance"] >= 0.70]
+    seen = {(item["in"], item["out"]) for item in must}
+    selected = list(must)
+    rest = [item for item in deduped if (item["in"], item["out"]) not in seen]
+    for item in rest:
+        if len(selected) >= max_segments:
+            break
+        selected.append(item)
+    selected.sort(key=lambda item: (-item["importance"], -max(item["kinetic_quality"], item["expressive_quality"]), item["in"]))
+    return selected
+

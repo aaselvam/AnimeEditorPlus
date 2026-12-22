@@ -239,12 +239,14 @@ class Project:
         timeline, video, shots = render(dest, clips, plan, music, seconds,
                                         f"AnimeEditor+ • {seconds}s • {dest.name}", look)
         verdict = review(media.ffmpeg(), video, plan, clips, report.get("tracks") or [],
-                         seconds, dest)
+                         seconds, dest, brief=report.get("brief"))
         finished = next_cut(self.master / "edits")
         shutil.copy2(video, finished)
         (dest / "director.json").write_text(json.dumps({
             "source": report["source"], "error": report["error"],
             "style": style, "look": look, "direction": note,
+            "climax": report.get("climax"),
+            "brief": report.get("brief"),
             "effects": sorted({item["effect"] for item in plan}),
             "transitions": sorted({item["transition"] for item in plan}),
             "joins": report.get("joins", [])[:12],

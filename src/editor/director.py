@@ -3,12 +3,12 @@ import json
 import re
 from pathlib import Path
 
+from . import audio as audio_mod, grok as grok_mod, limits, watch as watch_mod
 from .audio import phrase_at, segment_phrases
 from .embed import attach_embeddings, join_similarity, visual_cost
 from .eye import W, H, cosine, describe, grab, join_score, motion, still
 from .grok import api_key, see_clips
 from .handles import handle_near, handle_score, live_end, scan_card
-from . import limits
 from .library import DEFAULT, lookup
 from .looks import (STYLE_LOOK, XFADES, budget, fusion_name, scale_speed_preset,
                     speed_is_active, speed_source_seconds, speed_spec)
@@ -509,9 +509,549 @@ def pick_join(style, left, right, mark, carry, hard, quiet, action=False, index=
     return "cut"
 
 
-def accent_shots(plan, style, marks):
+ROMANTIC_PREFER = [
+    "romantic", "kiss", "hug", "embrace", "intimate", "couple", "blush",
+    "eye_contact", "smiling", "tender", "warm", "close_up", "love",
+    "hand_holding", "holding_hands", "affection",
+]
+EMOTIONAL_PREFER = [
+    "emotional", "tender", "warm", "close_up", "eye_contact", "smiling",
+    "crying", "tears", "hug", "embrace", "romantic", "scenery", "calm",
+    "gentle", "hopeful", "intimate",
+]
+CALM_PREFER = [
+    "calm", "peaceful", "scenery", "warm", "gentle", "soft", "quiet",
+    "smiling", "close_up", "sunset", "sky", "tender",
+]
+ACTION_PREFER = [
+    "action", "fighting", "fight", "combat", "clash", "slash", "impact",
+    "chase", "explosion", "speed", "sparks", "beams", "debris", "dynamic",
+]
+VIOLENCE_AVOID = [
+    "shooting", "gun", "gunfire", "violence", "violent", "blood", "gore",
+    "fighting", "fight", "combat", "explosion", "weapon", "kill", "murder",
+    "slash", "war", "battle",
+]
+CLIMAX_STOP = {
+    "a", "an", "the", "of", "on", "with", "at", "to", "in", "be", "is",
+    "song", "music", "beat", "drop", "climax", "edit", "moment", "scene",
+    "shot", "clip", "part", "peak", "very", "big", "sweet", "final", "end",
+}
+AVOID_STOP = {"any", "all", "the", "a", "an", "too", "much", "more", "shots", "clips", "scenes", "or", "and"}
+
+
+def _is_emotional_brief(brief):
+    if not brief:
+        return False
+    return brief.get("pacing") == "emotional" or brief.get("tone") in {"romantic", "calm"}
+
+
+def _clip_matches_tag(tag, text, tokens):
+    t = str(tag or "").strip().lower()
+    if not t:
+        return False
+    spaced = t.replace("_", " ")
+    if t in tokens or spaced in tokens:
+        return True
+    if (" " in spaced and spaced in text) or ("_" in t and t in text):
+        return True
+    if len(t) >= 4 and (t in text or spaced in text):
+        return True
+    return False
+
+
+def _extract_explicit_avoids(text):
+    avoids = []
+    for match in re.finditer(r"\b(?:no|avoid|without)\s+([a-z0-9_ -]{2,36})", text):
+        chunk = re.split(r"[,.;!?\n]|(?:\b(?:and|but|then|have|with|using|while|make|keep)\b)", match.group(1))[0]
+        for word in re.findall(r"[a-z0-9_]+", chunk.lower()):
+            if len(word) >= 2 and word not in AVOID_STOP:
+                if word not in avoids:
+                    avoids.append(word)
+    return avoids
+
+
+def _extract_climax_target(text):
+    patterns = (
+        r"\bclimax\b[^.,;!?\n]{0,40}?\bbe\s+(?:a |the |an )?([a-z0-9_ -]{2,40})",
+        r"\bclimax\b[^.,;!?\n]{0,20}?\b(?:on|with|is)\s+(?:a |the |an )?([a-z0-9_ -]{2,40})",
+        r"\bdrop\b[^.,;!?\n]{0,24}?\b(?:be|on|with)\s+(?:a |the |an )?([a-z0-9_ -]{2,40})",
+        r"\b(?:end|finish)\s+(?:on|with)\s+(?:a |the |an )?([a-z0-9_ -]{2,40})",
+    )
+    for pat in patterns:
+        m = re.search(pat, text)
+        if not m:
+            continue
+        raw = re.split(r"[,.;!?\n]|(?:\b(?:and|then|but|with|that|while|for|no|avoid|without)\b)", m.group(1))[0]
+        terms = [w for w in re.findall(r"[a-z0-9_]+", raw.lower()) if len(w) >= 3 and w not in CLIMAX_STOP]
+        if terms:
+            return " ".join(terms), terms
+    return "", []
+
+
+def _score_moment_entry(moment, track, prefer_tags, avoid_tags, climax_terms):
+    parts = [
+        moment.get("action") or "",
+        moment.get("mood") or "",
+        moment.get("role") or "",
+        " ".join(moment.get("tags") or ()),
+        track.get("about") or track.get("description") or "" if not moment.get("action") else "",
+    ]
+    text = " ".join(parts).lower()
+    tokens = set()
+    for word in re.findall(r"[a-z0-9_]+", text):
+        tokens.add(word)
+    for tag in moment.get("tags") or ():
+        tl = str(tag).strip().lower()
+        if tl:
+            tokens.add(tl)
+            tokens.add(tl.replace("_", " "))
+
+    avoid_hits = [t for t in avoid_tags if _clip_matches_tag(t, text, tokens)]
+    prefer_hits = [t for t in prefer_tags if _clip_matches_tag(t, text, tokens)]
+    climax_hits = [t for t in climax_terms if _clip_matches_tag(t, text, tokens)]
+    importance = float(moment.get("importance", 0.5) or 0.5)
+    role = str(moment.get("role") or "").lower()
+
+    fit = 0.0
+    why_parts = []
+    if prefer_hits:
+        fit += min(0.85, 0.28 * len(prefer_hits) + 0.15 * importance)
+        why_parts.append(f"matches {','.join(prefer_hits[:3])}")
+    if climax_hits:
+        fit = max(fit, 0.90)
+        fit = min(1.0, fit + 0.10)
+        why_parts.append(f"climax target {','.join(climax_hits[:2])}")
+    if avoid_hits and not climax_hits:
+        fit -= min(0.95, 0.65 + 0.15 * len(avoid_hits))
+        why_parts.append(f"avoid {','.join(avoid_hits[:3])}")
+    elif avoid_hits and climax_hits:
+        why_parts.append(f"mixed ({','.join(avoid_hits[:2])})")
+
+    fit = round(max(-1.0, min(1.0, fit)), 3)
+    if climax_hits:
+        out_role = "climax"
+    elif fit <= -0.35:
+        out_role = "avoid"
+    elif role in {"opening", "establishing", "build", "climax", "afterglow"}:
+        out_role = role
+    elif fit >= 0.45:
+        out_role = "body"
+    else:
+        out_role = "neutral"
+    return {"fit": fit, "role": out_role, "why": "; ".join(why_parts) or "neutral"}, bool(climax_hits), bool(avoid_hits)
+
+
+def _fallback_detect_climax(phrases, beats, start, duration, drops=None):
+    dur = float(duration or 0.0)
+    if phrases:
+        drop_cands = [
+            (idx, ph) for idx, ph in enumerate(phrases)
+            if ph.get("is_drop") and 0.30 * dur <= float(ph.get("start", 0.0)) <= 0.90 * dur
+        ]
+        if drop_cands:
+            idx, ph = max(
+                drop_cands,
+                key=lambda item: max(0.5, float(item[1].get("drop") or 0.7)) * (0.85 + 0.30 * (float(item[1].get("start", 0.0)) / max(1.0, dur))),
+            )
+            return {
+                "start": float(ph["start"]),
+                "end": float(ph["end"]),
+                "peak_at": float(ph["start"]),
+                "phrase_index": idx,
+                "strength": round(max(0.5, float(ph.get("drop") or 0.7)), 3),
+                "source": "drop",
+            }
+        mid_cands = [
+            (idx, ph) for idx, ph in enumerate(phrases)
+            if 0.35 * dur <= float(ph.get("start", 0.0)) <= 0.92 * dur
+        ] or list(enumerate(phrases))
+        idx, ph = max(mid_cands, key=lambda item: float(item[1].get("energy", 0.0)))
+        return {
+            "start": float(ph["start"]),
+            "end": float(ph["end"]),
+            "peak_at": float(ph.get("strongest_hit", ph["start"])),
+            "phrase_index": idx,
+            "strength": round(float(ph.get("energy", 0.5)), 3),
+            "source": "energy_peak",
+        }
+    peak = round(dur * 0.6, 3)
+    return {"start": peak, "end": round(dur, 3), "peak_at": peak, "phrase_index": 0, "strength": 0.5, "source": "energy_peak"}
+
+
+def _detect_climax(phrases, beats, start, duration, drops=None):
+    fn = getattr(audio_mod, "detect_climax", None)
+    if fn is not None:
+        return fn(phrases, beats, start, duration, drops=drops)
+    return _fallback_detect_climax(phrases, beats, start, duration, drops=drops)
+
+
+def _narrative_arcs(phrases, climax, duration):
+    fn = getattr(audio_mod, "narrative_arcs", None)
+    if fn is not None:
+        return fn(phrases, climax, duration)
+    if not phrases:
+        dur = float(duration or 0.0)
+        return [{
+            "start": 0.0, "end": dur, "arc_role": "climax", "mode": "action",
+            "energy": 0.5, "is_drop": False, "strongest_hit": round(dur * 0.6, 3), "phrase_index": 0,
+        }]
+    c_idx = int((climax or {}).get("phrase_index", len(phrases) // 2))
+    arcs = []
+    for idx, ph in enumerate(phrases):
+        if idx == c_idx:
+            role = "climax"
+        elif idx == 0:
+            role = "opening"
+        elif idx < c_idx:
+            role = "build"
+        else:
+            role = "afterglow"
+        arcs.append({
+            "start": float(ph.get("start", 0.0)),
+            "end": float(ph.get("end", 0.0)),
+            "arc_role": role,
+            "mode": ph.get("mode", "action"),
+            "energy": float(ph.get("energy", 0.0)),
+            "is_drop": bool(ph.get("is_drop")),
+            "strongest_hit": float(ph.get("strongest_hit", ph.get("start", 0.0))),
+            "phrase_index": idx,
+        })
+    return arcs
+
+
+def local_brief(note, tracks, phrases, climax):
+    """Deterministic stdlib director brief mirroring grok.plan_brief schema."""
+    text = (note or "").lower().strip()
+    explicit_avoids = _extract_explicit_avoids(text)
+    climax_query, climax_terms = _extract_climax_target(text)
+
+    if any(w in text for w in ("roman", "love", "kiss", "couple", "sweet", "affection", "intimate", "tender", "date", "hug")):
+        tone, pacing = "romantic", "emotional"
+        prefer_tags = list(ROMANTIC_PREFER)
+        avoid_tags = list(VIOLENCE_AVOID)
+        allow_avoid_in_opening = True
+        max_avoid_ratio = 0.15
+    elif any(w in text for w in ("calm", "chill", "soft", "peaceful", "aesthetic", "lofi", "slow", "relax", "dreamy")):
+        tone, pacing = "calm", "emotional"
+        prefer_tags = list(CALM_PREFER)
+        avoid_tags = list(VIOLENCE_AVOID)
+        allow_avoid_in_opening = True
+        max_avoid_ratio = 0.15
+    elif any(w in text for w in ("emotion", "sad", "cry", "bittersweet", "melanchol", "heartfelt", "nostalg", "memory", "touching")):
+        tone, pacing = "emotional", "emotional"
+        prefer_tags = list(EMOTIONAL_PREFER)
+        avoid_tags = list(VIOLENCE_AVOID)
+        allow_avoid_in_opening = True
+        max_avoid_ratio = 0.15
+    elif any(w in text for w in ("hype", "fast", "crazy", "insane", "energy", "phonk", "go hard", "hard cut")):
+        tone, pacing = "hype", "kinetic"
+        prefer_tags = list(ACTION_PREFER)
+        avoid_tags = []
+        allow_avoid_in_opening = False
+        max_avoid_ratio = 1.0
+    elif any(w in text for w in ("action", "combat", "fight", "battle", "sakuga", "slash", "clash", "chase")):
+        tone, pacing = "action", "kinetic"
+        prefer_tags = list(ACTION_PREFER)
+        avoid_tags = []
+        allow_avoid_in_opening = False
+        max_avoid_ratio = 1.0
+    elif any(w in text for w in ("dramat", "epic", "tense", "suspense", "intense", "climax")):
+        tone, pacing = "dramatic", "balanced"
+        prefer_tags = list(note_terms(text)) or list(EMOTIONAL_PREFER[:8])
+        avoid_tags = []
+        allow_avoid_in_opening = False
+        max_avoid_ratio = 0.30
+    else:
+        tone, pacing = "mixed", "balanced"
+        prefer_tags = list(note_terms(text))
+        avoid_tags = []
+        allow_avoid_in_opening = False
+        max_avoid_ratio = 0.30
+
+    # If the prompt explicitly requests action/combat, don't auto-ban violence.
+    if any(w in text for w in ("fight", "combat", "battle", "action", "gun", "shooting", "war")):
+        avoid_tags = []
+
+    for term in explicit_avoids:
+        if term not in avoid_tags:
+            avoid_tags.append(term)
+    if explicit_avoids and max_avoid_ratio >= 1.0:
+        max_avoid_ratio = 0.15
+    # Ensure climax terms are always preferred.
+    for ct in climax_terms:
+        if ct not in prefer_tags:
+            prefer_tags.insert(0, ct)
+
+    # Score every logged moment across all tracks.
+    moment_scores = {}
+    climax_matches = []
+    suspect_scores = []
+    for track in tracks or []:
+        cid = track.get("clip")
+        moments = track.get("moments") or []
+        best_clip_fit = -1.0
+        has_avoid_only = bool(moments)
+        for m in moments:
+            if not isinstance(m, dict):
+                continue
+            mid = str(m.get("id") or "")
+            if not mid:
+                continue
+            key = f"c{cid}:{mid}"
+            scored, is_climax_hit, is_avoid = _score_moment_entry(
+                m, track, prefer_tags, avoid_tags, climax_terms,
+            )
+            moment_scores[key] = scored
+            if not is_avoid:
+                has_avoid_only = False
+            best_clip_fit = max(best_clip_fit, scored["fit"])
+            if is_climax_hit and not is_avoid:
+                imp = float(m.get("importance", 0.5) or 0.5)
+                climax_matches.append((scored["fit"] + imp * 0.5, key, cid, m))
+        # Candidate ranking for targeted moment refinement if climax anchor is missing.
+        ctext = clip_text(track)
+        c_avoid = any(t in ctext for t in avoid_tags) if avoid_tags else False
+        c_pref = sum(1 for t in prefer_tags if t in ctext)
+        rank_val = (0.0 if has_avoid_only else 1.0) + max(0.0, best_clip_fit) + c_pref * 0.25 - (0.6 if c_avoid else 0.0)
+        suspect_scores.append((rank_val, cid))
+
+    climax_matches.sort(key=lambda item: -item[0])
+    must_include = [item[1] for item in climax_matches[:1]]
+
+    # Build narrative acts from song structure.
+    if phrases:
+        duration = float(phrases[-1].get("end", 0.0))
+    elif climax:
+        duration = float(climax.get("end", 0.0))
+    else:
+        duration = 0.0
+    arcs = _narrative_arcs(phrases, climax, duration)
+    acts = []
+    for arc in arcs:
+        role = arc.get("arc_role", "build")
+        if role == "opening":
+            act = {
+                "start": arc["start"],
+                "end": arc["end"],
+                "arc_role": "opening",
+                "goal": "Establish characters and setting",
+                "want_moods": ["calm", "neutral", "warm", "romantic", "tender", "tense"] if pacing == "emotional" else ["neutral", "intense", "dynamic"],
+                "want_tags": ["establishing", "character", "scenery", "wide", "portrait", "couple"] + prefer_tags[:4],
+                "allow_avoid": bool(allow_avoid_in_opening and avoid_tags),
+                "prefer_moments": [],
+                "must_include": [],
+                "anchor_at": None,
+            }
+        elif role == "build":
+            act = {
+                "start": arc["start"],
+                "end": arc["end"],
+                "arc_role": "build",
+                "goal": "Build tension and emotional connection" if pacing != "kinetic" else "Build energy and momentum",
+                "want_moods": ["romantic", "tender", "warm", "intimate", "hopeful", "longing", "smiling"] if pacing == "emotional" else ["tense", "energetic", "determined"],
+                "want_tags": prefer_tags[:10],
+                "allow_avoid": False,
+                "prefer_moments": [k for k, v in moment_scores.items() if v["fit"] >= 0.45 and k not in must_include][:6],
+                "must_include": [],
+                "anchor_at": None,
+            }
+        elif role == "climax":
+            act = {
+                "start": arc["start"],
+                "end": arc["end"],
+                "arc_role": "climax",
+                "goal": f"Climax: {climax_query}" if climax_query else f"Peak {tone} climax",
+                "want_moods": ["romantic", "intimate", "tender", "emotional", "warm", "joyful"] if pacing == "emotional" else ["intense", "epic", "explosive"],
+                "want_tags": list(climax_terms) + prefer_tags[:8],
+                "allow_avoid": False,
+                "prefer_moments": [item[1] for item in climax_matches[:3]],
+                "must_include": list(must_include),
+                "anchor_at": (climax or {}).get("peak_at", arc["start"]),
+            }
+        else:
+            act = {
+                "start": arc["start"],
+                "end": arc["end"],
+                "arc_role": "afterglow",
+                "goal": "Warm resolution and afterglow" if pacing != "kinetic" else "High-energy outro",
+                "want_moods": ["warm", "calm", "smiling", "tender", "romantic", "peaceful"] if pacing == "emotional" else ["energetic", "triumphant"],
+                "want_tags": prefer_tags[:8],
+                "allow_avoid": False,
+                "prefer_moments": [k for k, v in moment_scores.items() if v["fit"] >= 0.40 and k not in must_include][:4],
+                "must_include": [],
+                "anchor_at": None,
+            }
+        acts.append(act)
+
+    missing_anchor = None
+    if climax_terms and not must_include:
+        suspect_scores.sort(key=lambda item: -item[0])
+        suspect_clips = [cid for _, cid in suspect_scores[:2]]
+        missing_anchor = {
+            "query": climax_query,
+            "terms": climax_terms,
+            "anchor_at": (climax or {}).get("peak_at"),
+            "suspect_clips": suspect_clips,
+        }
+
+    return {
+        "source": "local",
+        "tone": tone,
+        "pacing": pacing,
+        "prefer_tags": prefer_tags,
+        "avoid_tags": avoid_tags,
+        "allow_avoid_in_opening": allow_avoid_in_opening,
+        "max_avoid_ratio": max_avoid_ratio,
+        "climax": climax,
+        "climax_query": climax_query,
+        "climax_terms": climax_terms,
+        "acts": acts,
+        "moment_scores": moment_scores,
+        "missing_anchor": missing_anchor,
+    }
+
+
+def _merge_brief(remote, local):
+    """Validate and merge a model-generated brief onto local_brief defaults."""
+    if not isinstance(remote, dict):
+        return local
+    merged = dict(local)
+    for key in ("tone", "pacing"):
+        if remote.get(key):
+            merged[key] = str(remote[key]).strip().lower()
+    for key in ("prefer_tags", "avoid_tags"):
+        if isinstance(remote.get(key), list) and remote[key]:
+            items = []
+            for t in remote[key]:
+                tl = str(t).strip().lower()
+                if tl and tl not in items:
+                    items.append(tl)
+            merged[key] = items
+    if "allow_avoid_in_opening" in remote:
+        merged["allow_avoid_in_opening"] = bool(remote["allow_avoid_in_opening"])
+    if remote.get("max_avoid_ratio") is not None:
+        try:
+            merged["max_avoid_ratio"] = max(0.0, min(1.0, float(remote["max_avoid_ratio"])))
+        except (TypeError, ValueError):
+            pass
+    if isinstance(remote.get("acts"), list) and remote["acts"]:
+        merged["acts"] = remote["acts"]
+    if isinstance(remote.get("moment_scores"), dict) and remote["moment_scores"]:
+        scores = dict(local.get("moment_scores") or {})
+        scores.update(remote["moment_scores"])
+        merged["moment_scores"] = scores
+    if "missing_anchor" in remote:
+        merged["missing_anchor"] = remote["missing_anchor"]
+    merged["source"] = str(remote.get("source") or "grok")
+    return merged
+
+
+def _apply_refined_moments(brief, hits, tracks, note, climax):
+    """Merge discovered refinement moments into tracks and anchor the best hit onto the climax act."""
+    if not hits:
+        return brief
+    climax_terms = list(brief.get("climax_terms") or [])
+    prefer_tags = list(brief.get("prefer_tags") or [])
+    avoid_tags = list(brief.get("avoid_tags") or [])
+    added_keys = []
+    for hit in hits:
+        if not isinstance(hit, dict):
+            continue
+        try:
+            cid = int(hit.get("clip", 0))
+            moment = hit.get("moment")
+            if not isinstance(moment, dict) or not (1 <= cid <= len(tracks)):
+                continue
+        except (TypeError, ValueError):
+            continue
+        track = tracks[cid - 1]
+        existing = list(track.get("moments") or [])
+        mid = str(moment.get("id") or f"ref_{len(existing) + 1}")
+        moment = dict(moment, id=mid)
+        if not any(str(m.get("id") or "") == mid for m in existing if isinstance(m, dict)):
+            existing.append(moment)
+            track["moments"] = existing
+            track["story_source"] = "vision"
+        key = f"c{cid}:{mid}"
+        scored, _, _ = _score_moment_entry(moment, track, prefer_tags, avoid_tags, climax_terms)
+        scored["fit"] = max(scored["fit"], 0.92)
+        scored["role"] = "climax"
+        brief.setdefault("moment_scores", {})[key] = scored
+        added_keys.append((scored["fit"] + float(moment.get("importance", 0.9) or 0.9) * 0.5, key))
+
+    if added_keys:
+        added_keys.sort(key=lambda item: -item[0])
+        best_key = added_keys[0][1]
+        acts = list(brief.get("acts") or [])
+        climax_act = next((a for a in acts if a.get("arc_role") == "climax"), None)
+        if climax_act is None and acts:
+            climax_act = acts[-1]
+        if climax_act is not None:
+            must = list(climax_act.get("must_include") or [])
+            if best_key not in must:
+                must.append(best_key)
+            climax_act["must_include"] = must
+            if climax_act.get("anchor_at") is None and climax:
+                climax_act["anchor_at"] = climax.get("peak_at")
+            pref = list(climax_act.get("prefer_moments") or [])
+            if best_key not in pref:
+                pref.insert(0, best_key)
+            climax_act["prefer_moments"] = pref
+        brief["missing_anchor"] = None
+    return brief
+
+
+def _summarize_brief(brief, climax=None):
+    if not brief:
+        return None
+    return {
+        "source": brief.get("source", "local"),
+        "tone": brief.get("tone", ""),
+        "pacing": brief.get("pacing", ""),
+        "prefer_tags": list(brief.get("prefer_tags") or []),
+        "avoid_tags": list(brief.get("avoid_tags") or []),
+        "max_avoid_ratio": brief.get("max_avoid_ratio", 0.15),
+        "climax": climax if climax is not None else brief.get("climax"),
+        "missing_anchor": brief.get("missing_anchor"),
+        "acts": [
+            {
+                "start": a.get("start"),
+                "end": a.get("end"),
+                "arc_role": a.get("arc_role", ""),
+                "goal": a.get("goal", ""),
+                "allow_avoid": bool(a.get("allow_avoid")),
+                "must_include": list(a.get("must_include") or []),
+                "anchor_at": a.get("anchor_at"),
+            }
+            for a in (brief.get("acts") or [])
+        ],
+    }
+
+
+def _soften_transition(choice, index=0):
+    """Map harsh drop/action transitions onto smooth cinematic equivalents for romantic/calm edits."""
+    mapping = {
+        "impact": "leak",
+        "glitch": "dissolve",
+        "rgb_split": "blur_dissolve",
+        "whip_zoom_in": "fast_dissolve",
+        "whip_zoom_out": "dissolve",
+        "flash": "exposure_flash",
+        "spin_cw": "blur_dissolve",
+        "spin_ccw": "dissolve",
+        "zoom": "fast_dissolve",
+    }
+    if choice in mapping:
+        alts = ("leak", "dissolve", "blur_dissolve", "fast_dissolve", "exposure_flash", "dip_white")
+        return mapping[choice] if index % 2 == 0 else alts[index % len(alts)]
+    return choice
+
+
+def accent_shots(plan, style, marks, brief=None):
     if not marks:
         return
+    emotional = _is_emotional_brief(brief) and style == "flow"
     hardest = max(marks, key=lambda item: (item.get("accent", 0), item.get("energy", 0)))
     for i, shot in enumerate(plan):
         mark = min(marks, key=lambda item: abs(item["t"] - shot["start"]))
@@ -519,6 +1059,16 @@ def accent_shots(plan, style, marks):
         tr = shot.get("transition") or "cut"
         dur = float(shot.get("end", 0)) - float(shot.get("start", 0))
         energy = float((shot.get("excerpt") or {}).get("energy", 0))
+        if emotional:
+            if shot.get("anchor"):
+                shot["effect"] = "slow_push"
+            elif shot.get("effect") in {"impact_shake", "exposure_pop", "punch_in", "zoom_punch"}:
+                shot["effect"] = "slow_push" if dur >= 1.5 else "zoom_settle"
+            elif i and tr in {"dissolve", "fast_dissolve", "blur_dissolve", "leak"} and dur >= 1.4:
+                shot["effect"] = "slow_push" if i % 2 == 0 else "zoom_settle"
+            elif dur >= 2.6 and shot.get("effect", "none") == "none":
+                shot["effect"] = "slow_push"
+            continue
         if style == "zoom" and near and (mark.get("kick") or mark.get("accent", 0) >= 0.65 or mark.get("bar")):
             shot["effect"] = "punch_in" if i % 2 == 0 else "punch_out"
         elif style == "ink" and tr in {"flash", "impact", "exposure_flash"}:
@@ -556,14 +1106,21 @@ def _source_headroom(shot, tracks):
     return max(0.0, limit - float(excerpt.get("start") or 0))
 
 
-def assign_speed(plan, tracks, marks, style="flow", phrases=None):
+def assign_speed(plan, tracks, marks, style="flow", phrases=None, brief=None):
     """Assign constant speed scaling and eased velocity ramps, honoring elastic beat-snapped rates."""
     if not plan:
         return
+    emotional = _is_emotional_brief(brief) and style == "flow"
     if not tracks:
         for shot in plan:
+            if shot.get("anchor") and emotional:
+                shot["speed"] = speed_spec("normal")
+                continue
             planned = float(shot.get("planned_speed") or 1.0)
-            shot["speed"] = speed_spec(planned) if abs(planned - 1.0) >= 0.04 else speed_spec("normal")
+            if emotional and planned > 1.05:
+                shot["speed"] = speed_spec("normal")
+            else:
+                shot["speed"] = speed_spec(planned) if abs(planned - 1.0) >= 0.04 else speed_spec("normal")
         return
     target_cap = max(1, round(len(plan) * 0.55))
     applied = 0
@@ -573,6 +1130,36 @@ def assign_speed(plan, tracks, marks, style="flow", phrases=None):
         headroom = _source_headroom(shot, tracks)
         if headroom is None or headroom <= 0.4:
             shot["speed"] = speed_spec("normal")
+            continue
+        # Anchored climax shots (e.g. a kiss) breathe gently at normal or slow_80.
+        if shot.get("anchor"):
+            slow_spec = speed_spec("slow_80")
+            if slot >= 1.8 and speed_source_seconds(slow_spec, slot) + 0.08 <= headroom:
+                shot["speed"] = slow_spec
+                last_preset = slow_spec["preset"]
+                applied += 1
+            else:
+                shot["speed"] = speed_spec("normal")
+                last_preset = ""
+            continue
+        if emotional:
+            planned = float(shot.get("planned_speed") or 1.0)
+            if 0.78 <= planned <= 1.05 and abs(planned - 1.0) >= 0.04:
+                spec = speed_spec(planned)
+                if speed_source_seconds(spec, slot) + 0.08 <= headroom:
+                    shot["speed"] = spec
+                    last_preset = spec["preset"]
+                    applied += 1
+                    continue
+            if slot >= 2.8 and applied < target_cap and last_preset != "slow_80":
+                slow_spec = speed_spec("slow_80")
+                if speed_source_seconds(slow_spec, slot) + 0.08 <= headroom:
+                    shot["speed"] = slow_spec
+                    last_preset = slow_spec["preset"]
+                    applied += 1
+                    continue
+            shot["speed"] = speed_spec("normal")
+            last_preset = ""
             continue
         tr = shot.get("transition") or "cut"
         next_tr = plan[i + 1].get("transition") if i + 1 < len(plan) else "cut"
@@ -671,8 +1258,16 @@ def _label_presets(plan):
         shot["reason"] = f"{base}; {why}" if why and why not in base else base
 
 
-def _fallback_transition(choice, style, duration, counts, prev_tr):
+def _fallback_transition(choice, style, duration, counts, prev_tr, emotional=False):
     """When a preset hits its cap or repeats back-to-back, pick a complementary quick preset."""
+    if emotional:
+        for alt in ("dissolve", "blur_dissolve", "fast_dissolve", "leak", "exposure_flash", "dip_white"):
+            if alt == prev_tr and not alt.endswith("dissolve"):
+                continue
+            cap = budget(alt, duration, style)
+            if cap > 0 and counts.get(alt, 0) < cap:
+                return alt
+        return None
     alternatives = {
         "dissolve": ("fast_dissolve", "blur_dissolve"),
         "fast_dissolve": ("dissolve", "blur_dissolve"),
@@ -706,10 +1301,11 @@ def _fallback_transition(choice, style, duration, counts, prev_tr):
     return None
 
 
-def dress(plan, beats, start, duration, flow=None, kicks=None, downbeats=None, style="flow", tracks=None, drops=None):
+def dress(plan, beats, start, duration, flow=None, kicks=None, downbeats=None, style="flow", tracks=None, drops=None, brief=None):
     """Keep true visual matches hard-cut; actively dress joins with quick eased presets and speed scaling."""
     if style not in STYLE_LOOK:
         style = "flow"
+    emotional = _is_emotional_brief(brief) and style == "flow"
     look = STYLE_LOOK[style]
     for shot in plan:
         shot["look"] = look
@@ -721,8 +1317,9 @@ def dress(plan, beats, start, duration, flow=None, kicks=None, downbeats=None, s
         if ph0:
             plan[0].setdefault("phrase_mode", ph0["mode"])
     if len(plan) < 2 or not marks:
-        assign_speed(plan, tracks, marks, style, phrases=phrases)
+        assign_speed(plan, tracks, marks, style, phrases=phrases, brief=brief)
         _label_presets(plan)
+        accent_shots(plan, style, marks, brief=brief)
         return plan
     peak = max(item.get("energy", 0) for item in marks) or 1
     hardest = max(marks, key=lambda item: (item.get("accent", 0), item.get("energy", 0)))
@@ -766,11 +1363,19 @@ def dress(plan, beats, start, duration, flow=None, kicks=None, downbeats=None, s
         # or true visual matches / scale-jump dissolves).
         if not asked and multi_phrase and style == "flow" and local not in {"match"}:
             if (on_boundary and (cur_ph.get("is_drop") or (prev_ph["mode"] == "build" and cur_ph["mode"] == "flurry"))) or float(mark.get("drop") or 0) >= 0.55:
-                local = ("impact", "whip_zoom_in", "glitch", "exposure_flash")[i % 4]
+                if emotional:
+                    local = ("leak", "exposure_flash", "dissolve", "dip_white")[i % 4]
+                else:
+                    local = ("impact", "whip_zoom_in", "glitch", "exposure_flash")[i % 4]
             elif on_boundary and cur_ph["mode"] == "ride" and not (scale_jump(left, right) or motion_stops(left, right)):
-                local = ("dissolve", "whip_zoom_out", "cut")[i % 3]
+                local = ("dissolve", "blur_dissolve" if emotional else "whip_zoom_out", "cut")[i % 3]
             elif cur_ph and cur_ph["mode"] == "flurry" and local == "cut" and (action or near):
                 local = "fast_dissolve" if i % 2 == 0 else "dissolve"
+        if not asked and emotional:
+            if shot.get("anchor"):
+                local = "leak" if i % 2 == 0 else "exposure_flash"
+            else:
+                local = _soften_transition(local, index=i)
         choice = asked or local
         shot["transition"] = "cut"
         if choice == "match":
@@ -794,7 +1399,7 @@ def dress(plan, beats, start, duration, flow=None, kicks=None, downbeats=None, s
             bridge_streak = 0
             continue
         if not asked and not flow_bridge and i - last_heavy < 2:
-            choice = _fallback_transition(choice, style, duration, counts, prev_tr) or "cut"
+            choice = _fallback_transition(choice, style, duration, counts, prev_tr, emotional=emotional) or "cut"
             if choice == "cut":
                 prev_tr = "cut"
                 bridge_streak = 0
@@ -803,7 +1408,7 @@ def dress(plan, beats, start, duration, flow=None, kicks=None, downbeats=None, s
         if asked:
             cap = max(cap, 2)
         if cap <= 0 or counts.get(choice, 0) >= cap or (not asked and choice == prev_tr and not choice.endswith("dissolve")):
-            alt = None if asked else _fallback_transition(choice, style, duration, counts, prev_tr)
+            alt = None if asked else _fallback_transition(choice, style, duration, counts, prev_tr, emotional=emotional)
             if not alt:
                 prev_tr = "cut"
                 bridge_streak = 0
@@ -827,9 +1432,9 @@ def dress(plan, beats, start, duration, flow=None, kicks=None, downbeats=None, s
         if pull:
             shot["correct"] = pull
             shot["reason"] = (shot.get("reason") or "") + "; color correction, background differs"
-    assign_speed(plan, tracks, marks, style, phrases=phrases)
+    assign_speed(plan, tracks, marks, style, phrases=phrases, brief=brief)
     _label_presets(plan)
-    accent_shots(plan, style, marks)
+    accent_shots(plan, style, marks, brief=brief)
     return plan
 
 
@@ -869,18 +1474,18 @@ def parse_plan(text):
 
 
 def settle(plan, tracks, beats, start, duration, kicks=None, downbeats=None, style="flow", note="",
-          flow=None, drops=None):
+          flow=None, drops=None, brief=None):
     """Keep beam out-points, clamp start/end, and dress joins."""
     plan = merge_runs(plan, tracks)
     if plan:
         plan[0]["start"] = 0.0
         plan[-1]["end"] = float(duration)
     plan = dress(plan, beats, duration=duration, start=start, flow=flow,
-                 kicks=kicks, downbeats=downbeats, style=style, tracks=tracks, drops=drops)
+                 kicks=kicks, downbeats=downbeats, style=style, tracks=tracks, drops=drops, brief=brief)
     return merge_runs(plan, tracks)
 
 
-def cut_record(plan, planner, director, phrases=None):
+def cut_record(plan, planner, director, phrases=None, brief=None, climax=None):
     cuts = []
     for shot in plan:
         excerpt = shot["excerpt"]
@@ -902,10 +1507,21 @@ def cut_record(plan, planner, director, phrases=None):
             "speed": spd["preset"],
             "speed_rate": spd["rate"],
             "planned_speed": round(float(shot.get("planned_speed") or 1.0), 4),
+            "moment_id": shot.get("moment_id") or "",
+            "moment_action": shot.get("moment_action") or "",
+            "mood": shot.get("mood") or "",
+            "semantic_fit": shot.get("semantic_fit", 0.0),
+            "anchor": bool(shot.get("anchor")),
             "reason": shot.get("reason") or "",
             "candidates": shot.get("candidates") or [],
         })
-    return {"planner": planner, "director": director, "phrases": phrases or [], "cuts": cuts}
+    rec = {"planner": planner, "director": director, "phrases": phrases or [], "cuts": cuts}
+    if climax is not None:
+        rec["climax"] = climax
+    summary = _summarize_brief(brief, climax=climax)
+    if summary is not None:
+        rec["brief"] = summary
+    return rec
 
 
 def _sequence_sheets(ffmpeg, clips, sequences, work):
@@ -963,15 +1579,48 @@ def direct(ffmpeg, clips, beats, duration=60, start=0, work=None, kicks=None, do
     stories = watch_clips(ffmpeg, clips, tracks, work / "watch", see)
     for story in stories:
         try:
-            tracks[story["clip"] - 1]["about"] = story.get("about") or tracks[story["clip"] - 1].get("about") or ""
-            tracks[story["clip"] - 1]["cast"] = story.get("cast") or ""
+            target = tracks[story["clip"] - 1]
+            target["about"] = story.get("about") or target.get("about") or ""
+            target["cast"] = story.get("cast") or ""
+            target["moments"] = list(story.get("moments") or [])
+            target["story_source"] = str(story.get("source") or "")
         except (IndexError, TypeError, KeyError):
             continue
     raw, usage = "", {}
     if style not in STYLE_LOOK:
         style = "flow"
     source, error = "beam", ""
-    sequences = beam_search(tracks, beats, duration, start, kicks, downbeats, note, drops=drops)
+    phrases = segment_phrases(beats, start, duration, kicks, downbeats, drops)
+    climax = _detect_climax(phrases, beats, start, duration, drops=drops)
+    brief = None
+    if note:
+        local = local_brief(note, tracks, phrases, climax)
+        brief = local
+        plan_brief_fn = getattr(grok_mod, "plan_brief", None)
+        if use_model and api_key() and plan_brief_fn is not None:
+            try:
+                remote, b_usage, _b_raw = plan_brief_fn(note, tracks, phrases, climax, style=style)
+                brief = _merge_brief(remote, local)
+                if b_usage:
+                    usage = b_usage
+            except (ValueError, TypeError, OSError, KeyError) as exc:
+                error = str(exc)
+                brief = local
+        # One targeted moment drill-down pass if a requested climax moment wasn't spotted yet.
+        missing = (brief or {}).get("missing_anchor")
+        refine_fn = getattr(watch_mod, "refine_moment_search", None)
+        find_fn = getattr(grok_mod, "find_moment", None)
+        if missing and use_model and api_key() and ffmpeg and refine_fn is not None and find_fn is not None:
+            query = str(missing.get("query") or "")
+            suspects = list(missing.get("suspect_clips") or [])
+            if query:
+                try:
+                    hits = refine_fn(ffmpeg, clips, tracks, work / "watch", query, suspects, find_fn)
+                    if hits:
+                        brief = _apply_refined_moments(brief, hits, tracks, note, climax)
+                except (ValueError, TypeError, OSError, KeyError) as exc:
+                    error = error or str(exc)
+    sequences = beam_search(tracks, beats, duration, start, kicks, downbeats, note, drops=drops, brief=brief)
     if not sequences:
         raise ValueError("Could not build a flow sequence from these clips.")
     chosen, why = 0, ""
@@ -979,7 +1628,10 @@ def direct(ffmpeg, clips, beats, duration=60, start=0, work=None, kicks=None, do
         try:
             from .grok import pick_sequence
             images = _sequence_sheets(ffmpeg, clips, sequences, work)
-            chosen, why, usage, raw = pick_sequence(sequences, note, style, images)
+            try:
+                chosen, why, usage, raw = pick_sequence(sequences, note, style, images, brief=brief)
+            except TypeError:
+                chosen, why, usage, raw = pick_sequence(sequences, note, style, images)
             chosen = max(0, min(int(chosen), len(sequences) - 1))
             source = usage.get("model", "grok")
         except (ValueError, TypeError, OSError, KeyError) as exc:
@@ -987,18 +1639,21 @@ def direct(ffmpeg, clips, beats, duration=60, start=0, work=None, kicks=None, do
             source = "beam"
             error = str(exc)
     plan = sequences[chosen]["plan"]
-    phrases = sequences[chosen].get("phrases") or []
+    phrases = sequences[chosen].get("phrases") or phrases
+    climax = sequences[chosen].get("climax") or climax
     if why:
         plan[0]["reason"] = f"{plan[0].get('reason', '')}; director sequence {chosen}: {why}".strip("; ")
-    plan = settle(plan, tracks, beats, start, duration, kicks, downbeats, style, note, drops=drops)
-    record = cut_record(plan, "beam", source, phrases=phrases)
+    plan = settle(plan, tracks, beats, start, duration, kicks, downbeats, style, note, drops=drops, brief=brief)
+    record = cut_record(plan, "beam", source, phrases=phrases, brief=brief, climax=climax)
     record.update({"style": style, "note": note, "start": start, "duration": duration, "error": error})
     work.mkdir(parents=True, exist_ok=True)
     (work / "cuts.json").write_text(json.dumps(record, indent=2), encoding="utf-8")
     joins = review_joins(ffmpeg, clips, plan, work / "joins", tracks) if save_joins else []
+    brief_summary = _summarize_brief(brief, climax=climax)
     return plan, {"source": source, "error": error, "raw": raw[:4000], "usage": usage,
                   "excerpts": sum(len(track["samples"]) for track in tracks),
                   "pairs": [], "joins": joins, "arc": [], "flow": [], "phrases": phrases,
+                  "climax": climax, "brief": brief_summary,
                   "style": style, "look": STYLE_LOOK.get(style, "ember"),
                   "embeddings": sum(1 for track in tracks if track.get("vectors")),
                   "stories": [{k: item.get(k) for k in ("clip", "about", "cast", "moments", "source")}
