@@ -96,10 +96,28 @@ function draw() {
     ctx.fillStyle = "#bbb0ff";
     ctx.fillRect(left, 0, 2, h);
     ctx.fillRect(right - 2, 0, 2, h);
+    for (const [drop] of track.drops || []) {
+      const dx = w * drop / track.length;
+      if (drop >= start && drop < start + duration) {
+        ctx.fillStyle = "#ffb86c38";
+        ctx.fillRect(dx - 0.5, 0, 2, h);
+      }
+    }
     ctx.fillStyle = "#90efd3";
     for (const [beat, , strength] of track.beats) {
       if (strength > .7 && beat >= start && beat < start + duration) {
         ctx.fillRect(w * beat / track.length, h - 5, 2, 5);
+      }
+    }
+    for (const [drop] of track.drops || []) {
+      const dx = w * drop / track.length;
+      if (drop >= start && drop < start + duration) {
+        ctx.fillStyle = "#ffb86c";
+        ctx.fillRect(dx - 1, 0, 3, 8);
+        ctx.fillRect(dx - 1, h - 8, 3, 8);
+      } else {
+        ctx.fillStyle = "#ffb86c66";
+        ctx.fillRect(dx - 0.5, 0, 2, 5);
       }
     }
   }
@@ -205,7 +223,10 @@ async function selectSong(file) {
     const peak = Math.max(.001, ...waveform);
     bars = waveform.map(x => Math.sqrt(x / peak));
     $("trackName").textContent = file.name;
-    $("trackInfo").textContent = `${time(track.length)}  ·  ${track.bpm} BPM  ·  ${track.beats.length} beats`;
+    const dropCount = (track.drops || []).length;
+    const dropLabel = dropCount ? `  ·  ${dropCount} ${dropCount === 1 ? "drop" : "drops"}` : "";
+    $("trackInfo").textContent = `${time(track.length)}  ·  ${track.bpm} BPM  ·  ${track.beats.length} beats${dropLabel}`;
+    if ($("waveLegend")) $("waveLegend").hidden = false;
     $("songBtn").textContent = "Replace";
     $("wave").classList.add("active");
     duration = Math.min(duration, Math.floor(track.length));

@@ -1120,3 +1120,230 @@ class TransitionsAndSpeedTest(unittest.TestCase):
             self.assertEqual(spd_tight["preset"], "normal")
             self.assertNotIn("setpts=", calls[1][calls[1].index("-vf") + 1])
 
+
+class BeatTimingPacingTest(unittest.TestCase):
+    def test_segment_phrases_detects_build_flurry_ride_and_flat_contrast(self):
+        from src.editor.audio import phrase_at, segment_phrases
+
+        # 30s dynamic song: quiet build (0-4s), loud drop flurry (4-12s),
+        # steady high ride (12-24s), quiet breather (24-30s).
+        beats, kicks, downs = [], [], []
+        for i in range(60):
+            t = round(i * 0.5, 2)
+            if t < 4.0:
+                e, acc = 0.14 + t * 0.01, 0.45
+            elif t < 12.0:
+                e, acc = 0.34, 0.90 if i % 2 == 0 else 0.70
+                kicks.append((t, 0.85))
+            elif t < 24.0:
+                e, acc = 0.31, 0.65 if i % 4 == 0 else 0.40
+                if i % 4 == 0:
+                    kicks.append((t, 0.75))
+            else:
+                e, acc = 0.16, 0.35
+            beats.append((t, e, acc))
+            if i % 4 == 0:
+                downs.append(t)
+
+        phrases = segment_phrases(beats, 0.0, 30.0, kicks, downs)
+        self.assertGreaterEqual(len(phrases), 4)
+        self.assertEqual(phrases[0]["start"], 0.0)
+        self.assertEqual(phrases[-1]["end"], 30.0)
+        self.assertEqual(phrases[0]["mode"], "build")
+        modes = [p["mode"] for p in phrases]
+        self.assertIn("flurry", modes)
+        self.assertIn("ride", modes)
+        self.assertIn("breather", modes)
+        # Phrase lookup covers entire window cleanly.
+        self.assertEqual(phrase_at(phrases, 0.0)["mode"], "build")
+        self.assertEqual(phrase_at(phrases, 29.5)["mode"], phrases[-1]["mode"])
+
+        # Flat wall-of-sound song must still generate both flurry and ride contrast phrases!
+        flat_beats = [(round(i * 0.5, 2), 0.32, 0.65) for i in range(60)]
+        flat_kicks = [(round(i * 0.5, 2), 0.70) for i in range(60)]
+        flat_downs = [round(i * 2.0, 2) for i in range(15)]
+        flat_phrases = segment_phrases(flat_beats, 0.0, 30.0, flat_kicks, flat_downs)
+        flat_modes = [p["mode"] for p in flat_phrases]
+        self.assertIn("flurry", flat_modes)
+        self.assertIn("ride", flat_modes)
+        for a, b, c in zip(flat_modes, flat_modes[1:], flat_modes[2:]):
+            self.assertFalse(a == b == c)
+
+        # Short < 8s window falls back cleanly to single action phrase.
+        short = segment_phrases(beats, 0.0, 4.0, kicks, downs)
+        self.assertEqual(len(short), 1)
+        self.assertEqual(short[0]["mode"], "action")
+
+    def test_scale_speed_preset_preserves_exact_average_rate(self):
+        from src.editor.looks import scale_speed_preset, speed_average_rate, speed_source_seconds
+
+        for preset, target in (("ramp_out", 1.22), ("beat_burst", 1.15), ("ramp_inout", 1.28), ("normal", 0.90)):
+            spec = scale_speed_preset(preset, target)
+            self.assertAlmostEqual(speed_average_rate(spec), target, places=2)
+            self.assertAlmostEqual(speed_source_seconds(spec, 2.5), 2.5 * target, places=2)
+
+    def test_elastic_beat_snapping_and_phrase_pacing_end_to_end(self):
+        from src.editor.director import cut_record, settle
+        from src.editor.flow import pair_cost, search
+        from src.editor.handles import card_from_samples
+        from src.editor.looks import speed_average_rate, speed_source_seconds
+
+        def make_clip(clip_id, hero=False):
+            # Hero clips have a 5.4s continuous sakuga span; connector clips have a crisp 1.3s burst.
+            total_s = 16.0
+            a_end = 9.4 if hero else 5.3
+            samples = []
+            for i in range(int(total_s * 10)):
+                t = round(i / 10, 2)
+                if 4.0 <= t <= a_end:
+                    flash = (i % 6 == 0)
+                    look = {"r": 120, "g": 95, "b": 85, "y": 180.0 if flash else 85.0,
+                            "cx": 0.5, "cy": 0.5, "contrast": 52.0 if flash else 42.0,
+                            "act_fill": 0.38, "blob": 0.30}
+                    move = {"dx": 3, "dy": 0, "mag": 62.0 if flash else 46.0, "sad": 9.0}
+                    subj = {"dx": 3, "dy": 0, "mag": 3.4}
+                else:
+                    look = {"r": 45, "g": 45, "b": 48, "y": 45.0, "cx": 0.5, "cy": 0.5,
+                            "contrast": 8.0, "act_fill": 0.01, "blob": 0.30}
+                    move = {"dx": 0, "dy": 0, "mag": 2.0, "sad": 1.0}
+                    subj = {"dx": 0, "dy": 0, "mag": 0.0}
+                samples.append({"t": t, "hold": False, "look": look, "move": move,
+                                "camera": {"dx": 0, "dy": 0, "mag": 0.0}, "subject": subj})
+            return {"clip": clip_id, "seconds": total_s, "samples": samples,
+                    "path": Path(f"clip_{clip_id}.mp4"), "card": card_from_samples(samples, total_s)}
+
+        # Mix of 4 hero sakuga clips and 6 quick connector clips over a 24s build->flurry->ride track.
+        tracks = [make_clip(i, hero=(i <= 4)) for i in range(1, 11)]
+        beats, kicks, downs = [], [], []
+        for i in range(48):
+            t = round(i * 0.5, 2)
+            if t < 4.0:
+                e, acc = 0.14, 0.45
+            elif t < 12.0:
+                e, acc = 0.35, 0.90 if i % 2 == 0 else 0.72
+                kicks.append((t, 0.88))
+            else:
+                e, acc = 0.32, 0.80 if i % 4 == 0 else 0.45
+                if i % 4 == 0:
+                    kicks.append((t, 0.82))
+            beats.append((t, e, acc))
+            if i % 4 == 0:
+                downs.append(t)
+
+        seqs = search(tracks, beats, 24.0, 0.0, kicks=kicks, downbeats=downs)
+        self.assertTrue(seqs)
+        raw_plan = seqs[0]["plan"]
+        phrases = seqs[0]["phrases"]
+        self.assertGreaterEqual(len(phrases), 3)
+        self.assertEqual(raw_plan[0]["start"], 0.0)
+        self.assertEqual(raw_plan[-1]["end"], 24.0)
+
+        # Verify contrasting pacing: both short connectors (<= 2.0s) AND at least one hero ride-out (>= 3.8s).
+        durs = [sh["end"] - sh["start"] for sh in raw_plan]
+        self.assertTrue(any(d <= 2.0 for d in durs), f"Expected short connectors in {durs}")
+        self.assertTrue(any(d >= 3.8 for d in durs), f"Expected hero ride-out in {durs}")
+
+        # pair_cost contract remains exact even with elastic speed-snapped excerpts.
+        for left, right in zip(raw_plan, raw_plan[1:]):
+            expected = pair_cost(
+                tracks[left["excerpt"]["clip"] - 1], left["excerpt"]["start"] + left["excerpt"]["dur"],
+                tracks[right["excerpt"]["clip"] - 1], right["excerpt"]["start"],
+                left.get("phase") or "", right.get("phase") or "",
+            )
+            self.assertAlmostEqual(right["flow"], round(expected, 1), places=1)
+
+        # settle() shapes elastic planned_speed cleanly while respecting every clip's headroom.
+        dressed = settle(raw_plan, tracks, beats, 0.0, 24.0, kicks=kicks, downbeats=downs, style="flow")
+        for sh in dressed:
+            tr = tracks[sh["excerpt"]["clip"] - 1]
+            slot = sh["end"] - sh["start"]
+            needed = speed_source_seconds(sh["speed"], slot)
+            self.assertLessEqual(sh["excerpt"]["start"] + needed, tr["seconds"] + 0.05)
+            planned = float(sh.get("planned_speed") or 1.0)
+            if abs(planned - 1.0) >= 0.04:
+                self.assertAlmostEqual(speed_average_rate(sh["speed"]), planned, places=1)
+
+        rec = cut_record(dressed, "beam", "beam", phrases=phrases)
+        self.assertEqual(rec["phrases"], phrases)
+        self.assertTrue(all("phrase_mode" in item and "planned_speed" in item for item in rec["cuts"]))
+
+    def test_crescendo_drop_and_brickwall_chorus_stay_phase_locked(self):
+        """Pre-drop silence + brickwalled bass-boosted chorus must not drift off-phase or starve chorus accents."""
+        bpm = 119.0
+        beat_s = 60.0 / bpm
+        drop_beat = 24  # ~12.10s
+        drop_t = drop_beat * beat_s
+        total_s = 32
+        pcm = array("f", [0.0]) * (total_s * audio.RATE)
+
+        # Build pre-chorus (beats 0..19), silent break with off-beat vocal blip (beats 20..23),
+        # then brickwalled bass-boosted chorus (beats 24..end) with sustained 38 Hz sub-bass!
+        for b in range(int(total_s / beat_s)):
+            st = round(b * beat_s * audio.RATE)
+            if 20 <= b <= 23:
+                # Tiny off-beat breath/reverb blip inside the pre-drop silence (trap for greedy trackers).
+                blip = st + round(0.18 * audio.RATE)
+                for k in range(180):
+                    if blip + k < len(pcm):
+                        pcm[blip + k] += 0.06 * math.sin(2 * math.pi * 650 * k / audio.RATE) * math.exp(-k / 60)
+                continue
+            loud = b >= drop_beat
+            amp = 0.85 if loud else 0.38
+            for k in range(700):
+                if st + k >= len(pcm):
+                    break
+                # Crisp multi-band kick + snare/synth attack on every beat.
+                kick = amp * math.sin(2 * math.pi * 72 * k / audio.RATE) * math.exp(-k / 160)
+                snap = (0.45 * amp) * math.sin(2 * math.pi * 1200 * k / audio.RATE) * math.exp(-k / 45)
+                pcm[st + k] += kick + snap
+
+        # Add continuous sustained 38 Hz bass-boost bed + brickwall soft-clipping across the chorus.
+        drop_sample = round(drop_t * audio.RATE)
+        for idx in range(drop_sample, len(pcm)):
+            sub = 0.52 * math.sin(2 * math.pi * 38.0 * (idx - drop_sample) / audio.RATE)
+            val = pcm[idx] + sub
+            pcm[idx] = max(-0.98, min(0.98, val))
+
+        info = audio.analyze(pcm)
+        self.assertIn(info["bpm"], (118, 119, 120))
+        self.assertTrue(info["drops"], "Expected macro crescendo drop to be detected")
+        best_drop = max(info["drops"], key=lambda item: item[1])
+        self.assertLessEqual(abs(best_drop[0] - drop_t), 0.12, f"Drop {best_drop} missed true drop {drop_t:.2f}s")
+        self.assertGreaterEqual(best_drop[1], 0.80)
+
+        # Every chorus beat after the drop must remain locked to the true 119 BPM grid (no half-beat drift).
+        chorus_beats = [b for b in info["beats"] if drop_t - 0.08 <= b[0] <= 26.0]
+        self.assertGreaterEqual(len(chorus_beats), 20)
+        phase_errs = []
+        for bt, _, _ in chorus_beats:
+            nearest_k = round(bt / beat_s)
+            phase_errs.append(abs(bt - nearest_k * beat_s))
+        phase_errs.sort()
+        med_err = phase_errs[len(phase_errs) // 2]
+        self.assertLessEqual(med_err, 0.05, f"Beat tracker drifted off phase in chorus: median err={med_err:.3f}s")
+
+        # Drop beat gets top accent, and loud brickwalled chorus beats are not starved of >0.7 accents.
+        drop_beat_info = min(info["beats"], key=lambda b: abs(b[0] - drop_t))
+        self.assertGreaterEqual(drop_beat_info[2], 0.80)
+        strong_chorus = sum(1 for _, _, acc in chorus_beats if acc > 0.7)
+        self.assertGreaterEqual(strong_chorus, len(chorus_beats) // 3)
+
+        # Downbeats and phrase segmentation anchor directly onto the detected drop!
+        nearest_db = min(info["downbeats"], key=lambda d: abs(d - drop_t))
+        self.assertLessEqual(abs(nearest_db - drop_t), 0.12)
+        phrases = audio.segment_phrases(info["beats"], 0.0, float(total_s),
+                                        info["kicks"], info["downbeats"], info["drops"])
+        drop_phrases = [ph for ph in phrases if ph.get("is_drop")]
+        self.assertTrue(drop_phrases, f"Expected a drop-anchored phrase in {phrases}")
+        self.assertLessEqual(abs(drop_phrases[0]["start"] - drop_t), 0.12)
+        self.assertEqual(drop_phrases[0]["mode"], "flurry")
+        drop_idx = phrases.index(drop_phrases[0])
+        if drop_idx > 0:
+            self.assertEqual(phrases[drop_idx - 1]["mode"], "build")
+
+        # Steady flat track produces zero false-positive drops.
+        flat_info = audio.analyze(thumps(20))
+        self.assertEqual(flat_info["drops"], [])
+
+
+

@@ -235,7 +235,7 @@ class Project:
             output.writeframes(pcm)
         plan, report = direct(media.ffmpeg(), clips, track["beats"], seconds, start, dest,
                               track.get("kicks"), track.get("downbeats"), track.get("bpm"),
-                              style=style, note=note)
+                              style=style, note=note, drops=track.get("drops"))
         timeline, video, shots = render(dest, clips, plan, music, seconds,
                                         f"AnimeEditor+ • {seconds}s • {dest.name}", look)
         verdict = review(media.ffmpeg(), video, plan, clips, report.get("tracks") or [],

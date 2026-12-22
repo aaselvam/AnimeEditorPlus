@@ -1112,6 +1112,9 @@ def highlight_segments(samples, seconds, card=None, max_segments=None):
             technique = tech if tech != "dead" else "impact"
         if not phase:
             phase = "impact" if peak_imp >= 0.45 else ("follow" if mean_sal >= 0.38 else technique)
+        peak_i = max(range(i_in, i_out + 1), key=lambda k: sal[k]["score"] + sal[k]["impact"] * 0.35)
+        peak_off = round(max(0.0, times[peak_i] - t_in), 2)
+        peak_str = round(min(1.0, sal[peak_i]["score"] * 0.65 + sal[peak_i]["impact"] * 0.35), 3)
         raw_candidates.append({
             "in": round(t_in, 2),
             "out": round(t_out, 2),
@@ -1119,6 +1122,8 @@ def highlight_segments(samples, seconds, card=None, max_segments=None):
             "technique": technique,
             "quality": quality,
             "tier": _segment_tier(dur),
+            "peak_offset": peak_off,
+            "peak_strength": peak_str,
         })
 
     shot_bounds = set()
@@ -1209,7 +1214,7 @@ def highlight_segments(samples, seconds, card=None, max_segments=None):
                 if ms >= 0.34 and ar >= 0.62:
                     best_hero = (q, lead, tail)
             else:
-                for target_len in (6.0, 4.9, 4.1):
+                for target_len in (6.4, 5.3, 4.2):
                     w_steps = max(4, int(round(target_len * SCAN_FPS)))
                     if tail - lead + 1 < w_steps:
                         continue
@@ -1313,6 +1318,7 @@ def highlight_segments(samples, seconds, card=None, max_segments=None):
                 q, ms, ar, _pi = _score_window(sal, samples, i_in, i_out, floor)
                 if dur >= 3.8 and (ms < 0.34 or ar < 0.62):
                     continue
+                peak_i = max(range(i_in, i_out + 1), key=lambda k: sal[k]["score"] + sal[k]["impact"] * 0.35)
                 raw_candidates.append({
                     "in": round(inn_t, 2),
                     "out": round(out_t, 2),
@@ -1320,6 +1326,8 @@ def highlight_segments(samples, seconds, card=None, max_segments=None):
                     "technique": tech or "impact",
                     "quality": q,
                     "tier": _segment_tier(dur),
+                    "peak_offset": round(max(0.0, times[peak_i] - inn_t), 2),
+                    "peak_strength": round(min(1.0, sal[peak_i]["score"] * 0.65 + sal[peak_i]["impact"] * 0.35), 3),
                 })
             else:
                 add_candidate(i_in, i_out, phase, technique=tech)

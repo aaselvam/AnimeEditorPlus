@@ -3,14 +3,15 @@ import json
 import re
 from pathlib import Path
 
+from .audio import phrase_at, segment_phrases
 from .embed import attach_embeddings, join_similarity, visual_cost
 from .eye import W, H, cosine, describe, grab, join_score, motion, still
 from .grok import api_key, see_clips
 from .handles import handle_near, handle_score, live_end, scan_card
 from . import limits
 from .library import DEFAULT, lookup
-from .looks import (STYLE_LOOK, XFADES, budget, fusion_name, speed_is_active,
-                    speed_source_seconds, speed_spec)
+from .looks import (STYLE_LOOK, XFADES, budget, fusion_name, scale_speed_preset,
+                    speed_is_active, speed_source_seconds, speed_spec)
 from .media import ffmpeg_stream_frames
 from .watch import watch_clips
 
@@ -147,16 +148,18 @@ def excerpt_join(prev, item, tracks):
     return base + (visual_cost(left, right, out_t, in_t) if left and right else 0)
 
 
-def phrase_marks(beats, start, duration, kicks=None, downbeats=None):
+def phrase_marks(beats, start, duration, kicks=None, downbeats=None, drops=None):
     local = [(t - start, energy, accent) for t, energy, accent in beats if start <= t < start + duration]
     kick_times = [t - start for t, *_ in (kicks or []) if start <= t < start + duration]
     down_times = [t - start for t in (downbeats or []) if start <= t < start + duration]
+    drop_hits = [(t - start, float(s)) for t, s in (drops or []) if start - 0.06 <= t <= start + duration + 0.06]
     marks = []
     for i, (t, energy, accent) in enumerate(local):
         kick = any(abs(t - hit) <= 0.04 for hit in kick_times)
         bar = any(abs(t - hit) <= 0.04 for hit in down_times) if down_times else i % 4 == 0
         loop = i % 8 == 0 or (bar and i % 8 < 4)
-        marks.append({"t": t, "energy": energy, "accent": accent, "bar": bar, "loop": loop, "kick": kick})
+        drop = max((s for hit, s in drop_hits if abs(t - hit) <= 0.06), default=0.0)
+        marks.append({"t": t, "energy": energy, "accent": accent, "bar": bar, "loop": loop, "kick": kick, "drop": drop})
     return marks
 
 
@@ -553,11 +556,14 @@ def _source_headroom(shot, tracks):
     return max(0.0, limit - float(excerpt.get("start") or 0))
 
 
-def assign_speed(plan, tracks, marks, style="flow"):
-    """Assign tasteful constant speed scaling and eased velocity ramps with guaranteed source headroom."""
-    if not plan or not tracks:
-        for shot in plan or []:
-            shot.setdefault("speed", speed_spec("normal"))
+def assign_speed(plan, tracks, marks, style="flow", phrases=None):
+    """Assign constant speed scaling and eased velocity ramps, honoring elastic beat-snapped rates."""
+    if not plan:
+        return
+    if not tracks:
+        for shot in plan:
+            planned = float(shot.get("planned_speed") or 1.0)
+            shot["speed"] = speed_spec(planned) if abs(planned - 1.0) >= 0.04 else speed_spec("normal")
         return
     target_cap = max(1, round(len(plan) * 0.55))
     applied = 0
@@ -572,14 +578,37 @@ def assign_speed(plan, tracks, marks, style="flow"):
         next_tr = plan[i + 1].get("transition") if i + 1 < len(plan) else "cut"
         phase = str(shot.get("phase") or (shot.get("excerpt") or {}).get("phase") or "")
         energy = float((shot.get("excerpt") or {}).get("energy") or 0)
+        ph = phrase_at(phrases, shot.get("start", 0)) if phrases else None
+        phrase_mode = shot.get("phrase_mode") or (ph["mode"] if ph else "action")
+        planned = float(shot.get("planned_speed") or 1.0)
 
+        # 1. If flow.search elastically beat-snapped this shot, preserve its exact average rate
+        #    while shaping the velocity curve to fit the musical phrase!
+        if abs(planned - 1.0) >= 0.04:
+            if (i == 0 or phrase_mode == "build") and planned >= 1.08 and slot >= 1.5:
+                shaped = scale_speed_preset("ramp_out", planned)
+            elif i == len(plan) - 1 or phrase_mode == "ride" or planned < 0.96:
+                shaped = speed_spec(planned)
+            elif phrase_mode == "flurry" and slot >= 1.1 and planned >= 1.08:
+                shaped = scale_speed_preset("beat_burst", planned)
+            elif (tr.startswith(("whip", "slide")) or tr in {"zoom", "spin_cw", "spin_ccw"}) and slot >= 1.6 and planned >= 1.05:
+                shaped = scale_speed_preset("ramp_inout", planned)
+            else:
+                shaped = speed_spec(planned)
+            if speed_source_seconds(shaped, slot) <= headroom + 0.04:
+                shot["speed"] = shaped
+                last_preset = shaped["preset"]
+                applied += 1
+                continue
+
+        # 2. Otherwise assign phrase-aware speed scaling / ramping when clip headroom supports it.
         candidates = []
-        if i == 0 and slot >= 1.8:
-            # Accelerating ease-in ramp into the first cut/drop (1.0x -> 1.4x -> 1.9x -> 2.75x).
+        if (i == 0 and slot >= 1.8) or (phrase_mode == "build" and slot >= 1.8):
             candidates = ["ramp_out", "fast_125"]
         elif i == len(plan) - 1 and slot >= 2.0:
-            # Energetic speed-scaled finale (1.40x) or eased entry ramp into the finish.
             candidates = ["fast_140", "fast_125", "ramp_in"]
+        elif phrase_mode == "breather" and slot >= 2.2:
+            candidates = ["slow_80"]
         elif applied < target_cap:
             if phase == "impact" and slot >= 1.4:
                 candidates = ["impact_slowmo", "ramp_in", "fast_125"]
@@ -589,6 +618,8 @@ def assign_speed(plan, tracks, marks, style="flow"):
                 candidates = ["ramp_out", "beat_burst", "fast_125"]
             elif tr in {"dissolve", "fast_dissolve", "blur_dissolve"} and slot >= 1.0:
                 candidates = ["ramp_in", "fast_125", "beat_burst"]
+            elif phrase_mode == "flurry" and 0.95 <= slot <= 2.2:
+                candidates = ["beat_burst", "fast_125"]
             elif 0.95 <= slot <= 2.4 and (style in {"whip", "mix", "zoom"} or i % 2 == 1):
                 candidates = ["beat_burst", "fast_125", "ramp_in"]
             elif slot >= 2.6 and energy >= 16:
@@ -675,16 +706,22 @@ def _fallback_transition(choice, style, duration, counts, prev_tr):
     return None
 
 
-def dress(plan, beats, start, duration, flow=None, kicks=None, downbeats=None, style="flow", tracks=None):
+def dress(plan, beats, start, duration, flow=None, kicks=None, downbeats=None, style="flow", tracks=None, drops=None):
     """Keep true visual matches hard-cut; actively dress joins with quick eased presets and speed scaling."""
     if style not in STYLE_LOOK:
         style = "flow"
     look = STYLE_LOOK[style]
     for shot in plan:
         shot["look"] = look
-    marks = phrase_marks(beats, start, duration, kicks, downbeats)
+    marks = phrase_marks(beats, start, duration, kicks, downbeats, drops)
+    phrases = segment_phrases(beats, start, duration, kicks, downbeats, drops)
+    multi_phrase = len(phrases) >= 2
+    if plan and multi_phrase:
+        ph0 = phrase_at(phrases, plan[0].get("start", 0))
+        if ph0:
+            plan[0].setdefault("phrase_mode", ph0["mode"])
     if len(plan) < 2 or not marks:
-        assign_speed(plan, tracks, marks, style)
+        assign_speed(plan, tracks, marks, style, phrases=phrases)
         _label_presets(plan)
         return plan
     peak = max(item.get("energy", 0) for item in marks) or 1
@@ -693,6 +730,16 @@ def dress(plan, beats, start, duration, flow=None, kicks=None, downbeats=None, s
     for i in range(1, len(plan)):
         shot = plan[i]
         left, right = plan[i - 1]["excerpt"], shot["excerpt"]
+        cur_ph = phrase_at(phrases, min(duration - 0.05, shot["start"] + 0.15)) if multi_phrase else None
+        prev_ph = phrase_at(phrases, min(duration - 0.05, plan[i - 1]["start"] + 0.15)) if multi_phrase else None
+        if cur_ph:
+            shot["phrase_mode"] = cur_ph["mode"]
+        on_boundary = bool(
+            multi_phrase and cur_ph and prev_ph and cur_ph is not prev_ph
+            and abs(shot["start"] - cur_ph["start"]) <= 0.14
+        )
+        if on_boundary:
+            shot["phrase_boundary"] = True
         if left.get("clip") == right.get("clip"):
             shot["transition"] = "cut"
             prev_tr = "cut"
@@ -701,7 +748,7 @@ def dress(plan, beats, start, duration, flow=None, kicks=None, downbeats=None, s
         mark = min(marks, key=lambda item: abs(item["t"] - shot["start"]))
         near = abs(mark["t"] - shot["start"]) <= 0.08
         if not near:
-            mark = dict(mark, accent=0, loop=False, kick=False, bar=False)
+            mark = dict(mark, accent=0, loop=False, kick=False, bar=False, drop=0.0)
         quiet = bool(mark.get("loop")) and mark.get("energy", 1) < 0.6 * peak
         action = False
         if tracks:
@@ -715,6 +762,15 @@ def dress(plan, beats, start, duration, flow=None, kicks=None, downbeats=None, s
         asked = asked_bridge(flow, left, right)
         local = pick_join(style, left, right, mark, carried(flow, left, right),
                           near and mark is hardest, quiet, action, index=i)
+        # Phrase-aware transition cadence for multi-phrase edits (never overrides explicit director bridges
+        # or true visual matches / scale-jump dissolves).
+        if not asked and multi_phrase and style == "flow" and local not in {"match"}:
+            if (on_boundary and (cur_ph.get("is_drop") or (prev_ph["mode"] == "build" and cur_ph["mode"] == "flurry"))) or float(mark.get("drop") or 0) >= 0.55:
+                local = ("impact", "whip_zoom_in", "glitch", "exposure_flash")[i % 4]
+            elif on_boundary and cur_ph["mode"] == "ride" and not (scale_jump(left, right) or motion_stops(left, right)):
+                local = ("dissolve", "whip_zoom_out", "cut")[i % 3]
+            elif cur_ph and cur_ph["mode"] == "flurry" and local == "cut" and (action or near):
+                local = "fast_dissolve" if i % 2 == 0 else "dissolve"
         choice = asked or local
         shot["transition"] = "cut"
         if choice == "match":
@@ -726,13 +782,14 @@ def dress(plan, beats, start, duration, flow=None, kicks=None, downbeats=None, s
             prev_tr = "cut"
             bridge_streak = 0
             continue
-        # Quick flow bridges (cross dissolves, whips, slides) can chain up to 3 in a row
-        # before taking a crisp hard-cut breather so transitions keep punch and contrast.
+        # Quick flow bridges (cross dissolves, whips, slides) can chain smoothly during flurries (up to 4)
+        # or up to 3 in general before taking a crisp hard-cut breather so transitions keep contrast.
         flow_bridge = (
             str(choice).startswith(("whip_", "slide_"))
             or choice in {"dissolve", "fast_dissolve", "blur_dissolve"}
         )
-        if not asked and style == "flow" and flow_bridge and bridge_streak >= 3 and not (scale_jump(left, right) or motion_stops(left, right)):
+        max_streak = 4 if (cur_ph and cur_ph["mode"] == "flurry") else 3
+        if not asked and style == "flow" and flow_bridge and bridge_streak >= max_streak and not (scale_jump(left, right) or motion_stops(left, right)):
             prev_tr = "cut"
             bridge_streak = 0
             continue
@@ -770,7 +827,7 @@ def dress(plan, beats, start, duration, flow=None, kicks=None, downbeats=None, s
         if pull:
             shot["correct"] = pull
             shot["reason"] = (shot.get("reason") or "") + "; color correction, background differs"
-    assign_speed(plan, tracks, marks, style)
+    assign_speed(plan, tracks, marks, style, phrases=phrases)
     _label_presets(plan)
     accent_shots(plan, style, marks)
     return plan
@@ -812,18 +869,18 @@ def parse_plan(text):
 
 
 def settle(plan, tracks, beats, start, duration, kicks=None, downbeats=None, style="flow", note="",
-          flow=None):
+          flow=None, drops=None):
     """Keep beam out-points, clamp start/end, and dress joins."""
     plan = merge_runs(plan, tracks)
     if plan:
         plan[0]["start"] = 0.0
         plan[-1]["end"] = float(duration)
     plan = dress(plan, beats, duration=duration, start=start, flow=flow,
-                 kicks=kicks, downbeats=downbeats, style=style, tracks=tracks)
+                 kicks=kicks, downbeats=downbeats, style=style, tracks=tracks, drops=drops)
     return merge_runs(plan, tracks)
 
 
-def cut_record(plan, planner, director):
+def cut_record(plan, planner, director, phrases=None):
     cuts = []
     for shot in plan:
         excerpt = shot["excerpt"]
@@ -837,15 +894,18 @@ def cut_record(plan, planner, director):
             "flow": shot.get("flow"),
             "beat": shot.get("beat", 0),
             "phase": excerpt.get("phase") or shot.get("phase") or "",
+            "phrase_mode": shot.get("phrase_mode") or "action",
+            "phrase_boundary": bool(shot.get("phrase_boundary")),
             "preset": shot.get("preset") or fusion_name(shot.get("transition")),
             "transition": shot.get("transition"),
             "effect": shot.get("effect") or "none",
             "speed": spd["preset"],
             "speed_rate": spd["rate"],
+            "planned_speed": round(float(shot.get("planned_speed") or 1.0), 4),
             "reason": shot.get("reason") or "",
             "candidates": shot.get("candidates") or [],
         })
-    return {"planner": planner, "director": director, "cuts": cuts}
+    return {"planner": planner, "director": director, "phrases": phrases or [], "cuts": cuts}
 
 
 def _sequence_sheets(ffmpeg, clips, sequences, work):
@@ -881,7 +941,7 @@ def _sequence_sheets(ffmpeg, clips, sequences, work):
 
 
 def direct(ffmpeg, clips, beats, duration=60, start=0, work=None, kicks=None, downbeats=None, bpm=None,
-           style="flow", note="", use_model=True, save_joins=False):
+           style="flow", note="", use_model=True, save_joins=False, drops=None):
     from . import flow as flow_mod
     from .flow import search as beam_search
 
@@ -911,7 +971,7 @@ def direct(ffmpeg, clips, beats, duration=60, start=0, work=None, kicks=None, do
     if style not in STYLE_LOOK:
         style = "flow"
     source, error = "beam", ""
-    sequences = beam_search(tracks, beats, duration, start, kicks, downbeats, note)
+    sequences = beam_search(tracks, beats, duration, start, kicks, downbeats, note, drops=drops)
     if not sequences:
         raise ValueError("Could not build a flow sequence from these clips.")
     chosen, why = 0, ""
@@ -927,17 +987,18 @@ def direct(ffmpeg, clips, beats, duration=60, start=0, work=None, kicks=None, do
             source = "beam"
             error = str(exc)
     plan = sequences[chosen]["plan"]
+    phrases = sequences[chosen].get("phrases") or []
     if why:
         plan[0]["reason"] = f"{plan[0].get('reason', '')}; director sequence {chosen}: {why}".strip("; ")
-    plan = settle(plan, tracks, beats, start, duration, kicks, downbeats, style, note)
-    record = cut_record(plan, "beam", source)
+    plan = settle(plan, tracks, beats, start, duration, kicks, downbeats, style, note, drops=drops)
+    record = cut_record(plan, "beam", source, phrases=phrases)
     record.update({"style": style, "note": note, "start": start, "duration": duration, "error": error})
     work.mkdir(parents=True, exist_ok=True)
     (work / "cuts.json").write_text(json.dumps(record, indent=2), encoding="utf-8")
     joins = review_joins(ffmpeg, clips, plan, work / "joins", tracks) if save_joins else []
     return plan, {"source": source, "error": error, "raw": raw[:4000], "usage": usage,
                   "excerpts": sum(len(track["samples"]) for track in tracks),
-                  "pairs": [], "joins": joins, "arc": [], "flow": [],
+                  "pairs": [], "joins": joins, "arc": [], "flow": [], "phrases": phrases,
                   "style": style, "look": STYLE_LOOK.get(style, "ember"),
                   "embeddings": sum(1 for track in tracks if track.get("vectors")),
                   "stories": [{k: item.get(k) for k in ("clip", "about", "cast", "moments", "source")}

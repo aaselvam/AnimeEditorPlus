@@ -36,7 +36,17 @@ Lower is better. The terms are:
 
 At each step every live state tries unused clips first (O(1) set-size check), then unused segments. Each state keeps its best 5 candidates. Sample and beat lookups use `bisect_left` over pre-indexed timestamp arrays, per-segment features and `direction_bias` are precomputed once, and `(left, right)` pair metrics are memoized across steps.
 
-Beam states are ranked by **time-normalized cost per second** (`rank_cost / max(0.5, t)`), combining a neutralized cut baseline (so adding extra cuts never earns free negative score), duration-pacing regularization (preventing consecutive micro-cut spam while letting high-salience hero spans ride), interior highlight `quality` reward proportional to `play`, and beat bonuses. `shot["flow"]` continues to report the exact `pair_cost`. Finished sequences are ranked, fitted to the exact duration at 24 fps, and the top 3 are returned.
+Beam states are ranked by **time-normalized cost per second** (`rank_cost / max(0.5, t)`), combining a neutralized cut baseline (so adding extra cuts never earns free negative score), duration-pacing regularization, musical phrase pacing (`_phrase_pacing_cost`), elastic beat snapping (`_elastic_snap`), internal impact-peak alignment for hero ride-outs, interior highlight `quality` reward proportional to `play`, and beat bonuses. `shot["flow"]` continues to report the exact `pair_cost`.
+
+## Dynamic beat timing & elastic snapping
+
+For multi-phrase windows (`>= 8s`), `search` reads `audio.segment_phrases` and guides shot lengths to match each phrase's pacing mode:
+
+- `flurry` phrases reward quick `0.75–1.95s` connector cuts and relax consecutive short-shot damping.
+- `ride` phrases reward sustained `3.6–6.85s` high-salience hero ride-outs (with a flow-first fallback when no hero clips exist) and reward aligning a hero shot's internal impact peak onto an internal kick.
+- `build` phrases favor `2.0–4.5s` lead-ins ending on the drop boundary.
+
+`_elastic_snap` pulls a segment's natural out-point onto a nearby phrase boundary or hard kick via gentle speed scaling (`0.85x–1.38x`), preserving the full source excerpt `[in, out]` without chopping follow-through. `_fit` locks beat-snapped cuts directly to cumulative 24-fps target frames to prevent cumulative rounding drift. Finished sequences are ranked and the top 3 (each carrying its `phrases` list) are returned.
 
 Previously this search took 9.3 seconds on the warm yutapon preview; after indexing and memoization, the synthetic 690-segment benchmark completes in ~167 ms (uncapped CPU). See [bottlenecks.md](bottlenecks.md).
 

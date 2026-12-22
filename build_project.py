@@ -135,7 +135,7 @@ def main():
     plan, report = direct(tool, clips, beats, args.seconds, start, work,
                           heard.get("kicks"), heard.get("downbeats"), heard.get("bpm"),
                           style=args.style, note=args.note, use_model=not args.no_director,
-                          save_joins=args.review_joins)
+                          save_joins=args.review_joins, drops=heard.get("drops"))
     look = STYLE_LOOK[args.style]
     music = section(tool, song, start, args.seconds, work)
     timeline, video, _ = render(work, clips, plan, music, args.seconds,
