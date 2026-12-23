@@ -192,7 +192,7 @@ def ffmpeg_args(argv):
     return out
 
 
-def arm(encode=False):
+def arm(encode=False, claim_instance=True):
     """Apply the process, job, CPU, and GPU caps once."""
     global _armed, _encode
     with _lock:
@@ -202,7 +202,8 @@ def arm(encode=False):
         _hide_gpu()
         _limit_threads()
         if sys.platform == "win32":
-            _claim_instance()
+            if claim_instance:
+                _claim_instance()
             _arm_windows(encode)
         _armed = True
 
@@ -442,6 +443,7 @@ def _set_job_memory(kernel32, job, job_memory, process_memory):
     JOB_OBJECT_LIMIT_JOB_MEMORY = 0x00000200
     JOB_OBJECT_LIMIT_ACTIVE_PROCESS = 0x00000008
     JOB_OBJECT_LIMIT_PRIORITY_CLASS = 0x00000020
+    JOB_OBJECT_LIMIT_BREAKAWAY_OK = 0x00000800
     JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
     BELOW_NORMAL_PRIORITY_CLASS = 0x00004000
 
@@ -449,6 +451,7 @@ def _set_job_memory(kernel32, job, job_memory, process_memory):
     info.BasicLimitInformation.LimitFlags = (
         JOB_OBJECT_LIMIT_PROCESS_MEMORY | JOB_OBJECT_LIMIT_JOB_MEMORY
         | JOB_OBJECT_LIMIT_ACTIVE_PROCESS | JOB_OBJECT_LIMIT_PRIORITY_CLASS
+        | JOB_OBJECT_LIMIT_BREAKAWAY_OK
         | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)
     info.BasicLimitInformation.ActiveProcessLimit = MAX_PROCESSES
     info.BasicLimitInformation.PriorityClass = BELOW_NORMAL_PRIORITY_CLASS
