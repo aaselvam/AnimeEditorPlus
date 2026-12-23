@@ -1,10 +1,12 @@
 """Look at join frames and score whether two shots share motion, color, and framing."""
+import math
 from operator import sub as _sub
 from pathlib import Path
 
 from .media import ffmpeg_run
 
 W, H = 32, 18
+SCALE_W, SCALE_H = 64, 36
 
 
 def grab(ffmpeg, path, when, dest):
@@ -75,7 +77,7 @@ def subject_fill(raw):
     return sum(1 for value in ys if abs(value - mid) > 16) / len(ys)
 
 
-def foreground(raw, width=W, height=H):
+def foreground(raw, width=W, height=H, return_mask=False):
     """Subject position from pixels that differ from the border, not from the background."""
     margin = 3 if width > W else 2
     rs, gs, bs = [], [], []
@@ -101,7 +103,7 @@ def foreground(raw, width=W, height=H):
                 gs.append(raw[i + 1])
                 bs.append(raw[i + 2])
     if not rs:
-        return None
+        return (None, None, None) if return_mask else None
     mid = len(rs) // 2
     bg0 = sorted(rs)[mid]
     bg1 = sorted(gs)[mid]
@@ -125,12 +127,225 @@ def foreground(raw, width=W, height=H):
                 hit += 1
             idx += 1
     if mass < 1 or hit < 4:
-        return None
-    return {
+        return (None, mask, bg) if return_mask else None
+    info = {
         "fg_cx": sx / mass / width, "fg_cy": sy / mass / height, "fg_fill": hit / total,
         "bg_r": bg0, "bg_g": bg1, "bg_b": bg2,
         "blob": _largest_blob(raw, bg, width, height, mask=mask),
     }
+    return (info, mask, bg) if return_mask else info
+
+
+def _compute_fg_mask(raw, width, height, bg=None):
+    """Build foreground binary mask from RGB24 frame using border-median background."""
+    if bg is None:
+        margin = 3 if width > W else 2
+        rs, gs, bs = [], [], []
+        right_edge = width - margin
+        bottom_edge = height - margin
+        for y in range(height):
+            row = y * width * 3
+            if y < margin or y >= bottom_edge:
+                for x in range(width):
+                    i = row + x * 3
+                    rs.append(raw[i])
+                    gs.append(raw[i + 1])
+                    bs.append(raw[i + 2])
+            else:
+                for x in range(margin):
+                    i = row + x * 3
+                    rs.append(raw[i])
+                    gs.append(raw[i + 1])
+                    bs.append(raw[i + 2])
+                for x in range(right_edge, width):
+                    i = row + x * 3
+                    rs.append(raw[i])
+                    gs.append(raw[i + 1])
+                    bs.append(raw[i + 2])
+        if not rs:
+            return bytearray(width * height), (0, 0, 0)
+        mid = len(rs) // 2
+        bg = (sorted(rs)[mid], sorted(gs)[mid], sorted(bs)[mid])
+    bg0, bg1, bg2 = bg
+    total = width * height
+    mask = bytearray(total)
+    for idx in range(total):
+        i = idx * 3
+        if abs(raw[i] - bg0) + abs(raw[i + 1] - bg1) + abs(raw[i + 2] - bg2) >= 48:
+            mask[idx] = 1
+    return mask, bg
+
+
+def _rgb_to_hsv_bins(r, g, b):
+    """Quantize mean RGB (0..255) into (hue_bin 0..11, sat_bin 0..3, luma_bin 0..7)."""
+    ri = int(r)
+    gi = int(g)
+    bi = int(b)
+    mx = r if r >= g and r >= b else (g if g >= b else b)
+    mn = r if r <= g and r <= b else (g if g <= b else b)
+    d = mx - mn
+    luma_val = (ri * 77 + gi * 150 + bi * 29) >> 8
+    luma_bin = luma_val >> 5
+    if luma_bin > 7:
+        luma_bin = 7
+    elif luma_bin < 0:
+        luma_bin = 0
+    if mx <= 1e-6 or d <= 1e-6:
+        return 0, 0, luma_bin
+    sat = d / mx
+    sat_bin = int(sat * 4.0)
+    if sat_bin > 3:
+        sat_bin = 3
+    if mx == r:
+        h = ((g - b) / d) % 6.0
+    elif mx == g:
+        h = (b - r) / d + 2.0
+    else:
+        h = (r - g) / d + 4.0
+    hue_bin = int(h * 2.0) % 12
+    return hue_bin, sat_bin, luma_bin
+
+
+def fg_grid(raw, mask=None, bg=None, width=SCALE_W, height=SCALE_H, cols=4, rows=3):
+    """Compact cols x rows foreground occupancy & quantized color grid.
+
+    Returns 12 elements of [occ, hue_bin, sat_bin, luma_bin] ints:
+    occ in 0..100 (%), hue_bin in 0..11, sat_bin in 0..3, luma_bin in 0..7.
+    """
+    n_cells = cols * rows
+    total = width * height
+    if not raw or len(raw) < total * 3:
+        return [[0, 0, 0, 0] for _ in range(n_cells)]
+    if mask is None:
+        mask, _bg = _compute_fg_mask(raw, width, height, bg=bg)
+    col_lut = [min(cols - 1, (x * cols) // width) for x in range(width)]
+    tot = [0] * n_cells
+    hit = [0] * n_cells
+    sr = [0] * n_cells
+    sg = [0] * n_cells
+    sb = [0] * n_cells
+    idx = 0
+    for y in range(height):
+        r_off = min(rows - 1, (y * rows) // height) * cols
+        p = y * width * 3
+        for x in range(width):
+            cell = r_off + col_lut[x]
+            tot[cell] += 1
+            if mask[idx]:
+                hit[cell] += 1
+                sr[cell] += raw[p]
+                sg[cell] += raw[p + 1]
+                sb[cell] += raw[p + 2]
+            idx += 1
+            p += 3
+    out = []
+    for c in range(n_cells):
+        cnt = hit[c]
+        if cnt == 0 or tot[c] == 0:
+            out.append([0, 0, 0, 0])
+            continue
+        occ = int(round(100.0 * cnt / tot[c]))
+        if occ > 100:
+            occ = 100
+        hb, sat_b, lum_b = _rgb_to_hsv_bins(sr[c] / cnt, sg[c] / cnt, sb[c] / cnt)
+        out.append([occ, hb, sat_b, lum_b])
+    return out
+
+
+def edge_orientation_hist(luma_buf, mask=None, width=SCALE_W, height=SCALE_H, bins=8):
+    """8-bin L1-normalized Sobel edge orientation histogram on foreground pixels."""
+    total = width * height
+    if not luma_buf or len(luma_buf) < total or width < 3 or height < 3:
+        return [0.0] * bins
+    hist = [0.0] * bins
+    scale = bins / math.pi
+    has_mask = mask is not None and len(mask) >= total
+    for y in range(1, height - 1):
+        row = y * width
+        row_u = row - width
+        row_d = row + width
+        for x in range(1, width - 1):
+            idx = row + x
+            if has_mask and not mask[idx]:
+                continue
+            tl = luma_buf[row_u + x - 1]
+            t = luma_buf[row_u + x]
+            tr = luma_buf[row_u + x + 1]
+            l = luma_buf[row + x - 1]
+            r = luma_buf[row + x + 1]
+            bl = luma_buf[row_d + x - 1]
+            b = luma_buf[row_d + x]
+            br = luma_buf[row_d + x + 1]
+            gx = -tl + tr - 2 * l + 2 * r - bl + br
+            gy = -tl - 2 * t - tr + bl + 2 * b + br
+            g2 = gx * gx + gy * gy
+            if g2 < 400:
+                continue
+            mag = g2 ** 0.5
+            angle = math.atan2(gy, gx) % math.pi
+            b_idx = int(angle * scale) % bins
+            hist[b_idx] += mag
+    norm = sum(hist)
+    if norm <= 1e-9:
+        return [0.0] * bins
+    return [round(v / norm, 3) for v in hist]
+
+
+def cosine_vec(a, b):
+    """Cosine similarity between two equal-length numeric vectors."""
+    if not a or not b or len(a) != len(b):
+        return 0.0
+    dot = na = nb = 0.0
+    for x, y in zip(a, b):
+        dot += x * y
+        na += x * x
+        nb += y * y
+    if na <= 1e-12 or nb <= 1e-12:
+        return 0.0
+    val = dot / ((na * nb) ** 0.5)
+    return max(-1.0, min(1.0, val))
+
+
+def fg_grid_cost(grid_a, grid_b):
+    """Spatial IoU mismatch + foreground color-zone distance (0.0=identical, 1.0=disjoint)."""
+    if not grid_a or not grid_b or len(grid_a) != len(grid_b):
+        return 0.5
+    inter = union = 0.0
+    color_num = color_den = 0.0
+    for cell_a, cell_b in zip(grid_a, grid_b):
+        if len(cell_a) < 4 or len(cell_b) < 4:
+            continue
+        fa = max(0.0, min(1.0, cell_a[0] / 100.0))
+        fb = max(0.0, min(1.0, cell_b[0] / 100.0))
+        lo = fa if fa < fb else fb
+        hi = fa if fa > fb else fb
+        inter += lo
+        union += hi
+        if lo > 0.0:
+            dh = abs(cell_a[1] - cell_b[1])
+            if dh > 6:
+                dh = 12 - dh
+            dh_norm = dh / 6.0
+            sat_factor = min(1.0, (cell_a[2] + cell_b[2]) / 3.0)
+            ds_norm = abs(cell_a[2] - cell_b[2]) / 3.0
+            dl_norm = abs(cell_a[3] - cell_b[3]) / 7.0
+            cdist = 0.55 * (dh_norm * sat_factor) + 0.20 * ds_norm + 0.25 * dl_norm
+            color_num += lo * cdist
+            color_den += lo
+    if union <= 1e-6:
+        return 0.5
+    iou_cost = 1.0 - (inter / union)
+    color_cost = (color_num / color_den) if color_den > 1e-6 else 1.0
+    return round(max(0.0, min(1.0, 0.55 * iou_cost + 0.45 * color_cost)), 4)
+
+
+def eoh_cost(eoh_a, eoh_b):
+    """Edge orientation histogram distance (0.0=aligned, 1.0=orthogonal; 0.5=missing)."""
+    if not eoh_a or not eoh_b or len(eoh_a) != len(eoh_b):
+        return 0.5
+    if sum(abs(v) for v in eoh_a) <= 1e-9 or sum(abs(v) for v in eoh_b) <= 1e-9:
+        return 0.5
+    return round(max(0.0, min(1.0, 1.0 - cosine_vec(eoh_a, eoh_b))), 4)
 
 
 def _largest_blob(raw, bg, width, height, mask=None):
@@ -295,11 +510,21 @@ def split_motion(prev, curr, search=6, width=W, height=H,
         return ordered[len(ordered) // 2]
 
     cdx, cdy = median(block[2] for block in edge), median(block[3] for block in edge)
+    outer = [block for block in blocks if block[0] != 1 or block[1] != 1]
+    if outer:
+        zoom = round(sum((block[0] - 1) * block[2] + (block[1] - 1) * block[3] for block in outer) / len(outer), 3)
+        roll = round(sum((block[0] - 1) * block[3] - (block[1] - 1) * block[2] for block in outer) / len(outer), 3)
+    else:
+        zoom = 0.0
+        roll = 0.0
     center = next(block for block in blocks if block[0] == 1 and block[1] == 1)
     sdx, sdy = center[2] - cdx, center[3] - cdy
     mag = sum(map(abs, map(_sub, a, b))) / len(a)
     move = {"dx": int(center[2]), "dy": int(center[3]), "mag": round(mag, 2), "sad": round(center[4], 2)}
-    camera = {"dx": int(cdx), "dy": int(cdy), "mag": round((cdx * cdx + cdy * cdy) ** 0.5, 2)}
+    camera = {
+        "dx": int(cdx), "dy": int(cdy), "mag": round((cdx * cdx + cdy * cdy) ** 0.5, 2),
+        "zoom": zoom, "roll": roll,
+    }
     subject = {"dx": int(sdx), "dy": int(sdy), "mag": round((sdx * sdx + sdy * sdy) ** 0.5, 2)}
     return move, camera, subject
 

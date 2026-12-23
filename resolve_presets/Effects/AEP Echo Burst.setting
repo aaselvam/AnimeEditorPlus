@@ -1,0 +1,34 @@
+{
+	Tools = ordered() {
+		AEP_EchoBurst = GroupOperator {
+			Inputs = ordered() {
+				MainInput1 = InstanceInput { SourceOp = "EchoA", Source = "Input", },
+				MainInput2 = InstanceInput { SourceOp = "EchoB", Source = "Input", },
+			},
+			Outputs = { MainOutput1 = InstanceOutput { SourceOp = "EchoMerge", Source = "Output", } },
+			ViewInfo = GroupInfo { Pos = { 0, 0 } },
+			Tools = ordered() {
+				Progress = LUTLookup { Inputs = { Source = Input { Value = FuID { "Duration" }, }, Curve = Input { Value = FuID { "Easing" }, }, EaseIn = Input { Value = FuID { "Quad" }, }, EaseOut = Input { Value = FuID { "Sine" }, }, Scale = Input { Value = 1, }, Offset = Input { Value = 0, }, }, },
+				EchoA = Transform { Inputs = { Center = Input { SourceOp = "EchoAPath", Source = "Value", }, Size = Input { Value = 1, }, Edges = Input { Value = 3, }, }, ViewInfo = OperatorInfo { Pos = { 0, 0 } }, },
+				EchoAPath = XYPath { ShowKeyPoints = false, DrawMode = "ModifyOnly", Inputs = {
+					X = Input { Value = 0.5, },
+					Y = Input { Value = 0.5, },
+				}, },
+				EchoB = Transform { Inputs = { Center = Input { SourceOp = "EchoBPath", Source = "Value", }, Size = Input { Value = 1.03, }, Edges = Input { Value = 3, }, }, ViewInfo = OperatorInfo { Pos = { 0, 0 } }, },
+				EchoBPath = XYPath { ShowKeyPoints = false, DrawMode = "ModifyOnly", Inputs = {
+					X = Input { SourceOp = "EchoBPathX", Source = "Value", },
+					Y = Input { Value = 0.5, },
+				}, },
+				EchoBPathX = LUTLookup { Inputs = { Source = Input { Value = FuID { "Duration" }, }, Curve = Input { Value = FuID { "Easing" }, }, EaseIn = Input { Value = FuID { "Sine" }, }, EaseOut = Input { Value = FuID { "Quad" }, }, Scale = Input { Value = 0.008, }, Offset = Input { Value = 0.5, }, }, },
+				EchoMerge = Merge { Inputs = {
+					Background = Input { SourceOp = "EchoA", Source = "Output", },
+					Foreground = Input { SourceOp = "EchoB", Source = "Output", },
+					ApplyMode = Input { Value = FuID { "Screen" }, },
+					Blend = Input { Value = 0, Expression = "0.55*sin(pi*Progress.Value)", },
+					PerformDepthMerge = Input { Value = 0, },
+				}, ViewInfo = OperatorInfo { Pos = { 180, 0 } }, },
+			},
+		}
+	},
+	ActiveTool = "AEP_EchoBurst"
+}

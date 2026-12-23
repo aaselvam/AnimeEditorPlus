@@ -36,7 +36,7 @@ A warm preview still spends about 12 seconds in `direct()` under the CPU cap, th
 - Handle times are the legal in and out points.
 - A rising swing is not an out point. Prefer impact or the end of follow-through.
 - Hard cut when the picture or motion already continues.
-- Embeddings are optional for loading a clip. The beam currently leaves `USE_CLIP` false unless a preview mode turns it on.
+- Embeddings are optional for loading a clip. The beam uses `USE_CLIP="auto"` and scores cached vectors when they exist.
 
 ## Cache discipline
 

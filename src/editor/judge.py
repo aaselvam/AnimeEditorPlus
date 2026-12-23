@@ -5,7 +5,35 @@ from pathlib import Path
 from .director import merge_runs, parse_plan, unused_ready, window
 from .handles import entry_points
 from .grok import api_key, judge_cut
+from .looks import SPEED_PRESETS
+from .velocity import edge_to_mid_ratio
 from .watch import grab_jpeg, tile
+
+
+_DISSOLVE_TRANSITIONS = frozenset({"dissolve", "fast_dissolve", "blur_dissolve"})
+_CUT_TRANSITIONS = frozenset({"", "cut", "match"})
+_SCALE_MASK_TRANSITIONS = frozenset({
+    "dissolve", "fast_dissolve", "blur_dissolve",
+    "whip_zoom_in", "whip_zoom_out", "zoom_through", "zoom",
+})
+_LUMA_MASK_TRANSITIONS = frozenset({
+    "dissolve", "fast_dissolve", "blur_dissolve",
+    "flash", "exposure_flash", "optical_flash", "impact",
+    "dip_white", "dip_black", "warm_leak", "neon_leak", "leak",
+})
+_PHYSICS_TRANSITIONS = frozenset({
+    "cam_shake_hard", "cam_shake_soft", "cam_shake_hit",
+    "whip_left", "whip_right", "whip_up", "whip_down",
+    "whip_zoom_in", "whip_zoom_out", "zoom_through", "zoom",
+    "spin_cw", "spin_ccw",
+    "optical_flash", "warm_leak", "neon_leak", "exposure_flash", "impact",
+    "rgb_split", "glitch_tear", "glitch",
+})
+_ACTIVE_RAMP_PRESETS = frozenset({
+    "whip_u_curve", "apex_lock_ramp", "beat_pulse_ramp",
+    "riser_accel", "dramatic_slowmo_drop",
+    "ramp_out", "ramp_in", "ramp_inout", "impact_slowmo", "beat_burst",
+})
 
 
 def _spans_overlap(a_in, a_out, b_in, b_out):
@@ -111,7 +139,7 @@ def sample_times(plan, duration):
         times.append(max(0.04, shot["start"] + 0.04))
         mid = (shot["start"] + shot["end"]) / 2
         times.append(mid)
-    times.append(max(0.04, duration - 0.08))
+    times.append(max(0.04, duration - 0.20))
     clean = []
     for t in times:
         t = round(min(duration - 0.04, max(0.04, t)), 2)
@@ -183,10 +211,909 @@ def repair(plan, tracks, duration, brief=None):
     return plan
 
 
-def review(ffmpeg, video, plan, clips, tracks, duration, work, brief=None):
+def _clamp(value, lo, hi):
+    return lo if value < lo else (hi if value > hi else value)
+
+
+def _is_emotional(brief, treatment):
+    if isinstance(brief, dict):
+        if brief.get("pacing") == "emotional" or brief.get("tone") in {"romantic", "calm"}:
+            return True
+    if isinstance(treatment, dict):
+        if treatment.get("look") == "dream_romance":
+            return True
+        if str(treatment.get("velocity_style") or "").lower() in {"emotional", "gentle", "dream"}:
+            return True
+    return False
+
+
+def _shot_start(shot):
+    return float(shot.get("start") if shot.get("start") is not None else shot.get("at", 0.0))
+
+
+def _shot_end(shot):
+    if shot.get("end") is not None:
+        return float(shot["end"])
+    if shot.get("until") is not None:
+        return float(shot["until"])
+    return _shot_start(shot)
+
+
+def _shot_dur(shot):
+    return max(0.0, _shot_end(shot) - _shot_start(shot))
+
+
+def _track_map(tracks):
+    out = {}
+    for tr in (tracks or ()):
+        if isinstance(tr, dict) and tr.get("clip") is not None:
+            out[tr["clip"]] = tr
+    return out
+
+
+def _sample_at(track, t_sec):
+    if not isinstance(track, dict):
+        return None
+    samples = track.get("samples") or track.get("motion")
+    if not isinstance(samples, list) or not samples:
+        return None
+    target = float(t_sec or 0.0)
+    best = None
+    best_d = float("inf")
+    for s in samples:
+        if not isinstance(s, dict):
+            continue
+        st = s.get("t")
+        if st is None:
+            continue
+        d = abs(float(st) - target)
+        if d < best_d:
+            best_d = d
+            best = s
+    return best
+
+
+def _look_from_shot_side(shot, side, tracks_by_clip):
+    excerpt = shot.get("excerpt") if isinstance(shot.get("excerpt"), dict) else {}
+    side_dict = excerpt.get(side) if isinstance(excerpt.get(side), dict) else None
+    if side_dict:
+        return side_dict
+    top_side = shot.get(side)
+    if isinstance(top_side, dict):
+        return top_side
+    cid = excerpt.get("clip", shot.get("clip"))
+    track = tracks_by_clip.get(cid)
+    if track is not None:
+        s_in = float(excerpt.get("start") or 0.0)
+        s_dur = float(excerpt.get("dur") or _shot_dur(shot))
+        when = s_in if side == "head" else (s_in + s_dur)
+        sample = _sample_at(track, when)
+        if sample:
+            look = sample.get("look")
+            if isinstance(look, dict):
+                return look
+            return sample
+    return {}
+
+
+def _frame_luma(shot, side, tracks_by_clip):
+    direct_key = f"{side}_luma"
+    if shot.get(direct_key) is not None:
+        try:
+            return float(shot[direct_key])
+        except (TypeError, ValueError):
+            pass
+    look = _look_from_shot_side(shot, side, tracks_by_clip)
+    val = look.get("y")
+    if val is not None:
+        try:
+            return float(val)
+        except (TypeError, ValueError):
+            return None
+    return None
+
+
+def _frame_scale(shot, side, tracks_by_clip):
+    look = _look_from_shot_side(shot, side, tracks_by_clip)
+    for key in ("blob", "act_fill", "fg_fill", "fill"):
+        val = look.get(key)
+        if val is not None:
+            try:
+                return float(val)
+            except (TypeError, ValueError):
+                continue
+    return None
+
+
+def _frame_motion_mag(shot, side, tracks_by_clip):
+    excerpt = shot.get("excerpt") if isinstance(shot.get("excerpt"), dict) else {}
+    mkey = "exit" if side == "tail" else "enter"
+    mv = excerpt.get(mkey)
+    if isinstance(mv, dict) and mv.get("mag") is not None:
+        try:
+            return float(mv["mag"])
+        except (TypeError, ValueError):
+            pass
+    cid = excerpt.get("clip", shot.get("clip"))
+    track = tracks_by_clip.get(cid)
+    if track is not None:
+        s_in = float(excerpt.get("start") or 0.0)
+        s_dur = float(excerpt.get("dur") or _shot_dur(shot))
+        sample = _sample_at(track, s_in if side == "head" else (s_in + s_dur))
+        if isinstance(sample, dict):
+            for k in ("travel", "motion", "camera"):
+                sub = sample.get(k)
+                if isinstance(sub, dict) and sub.get("mag") is not None:
+                    try:
+                        return float(sub["mag"])
+                    except (TypeError, ValueError):
+                        continue
+    return None
+
+
+def _segments_to_curve(segments, slot_dur):
+    dur = max(0.05, float(slot_dur or 1.0))
+    pts = [(0.0, 0.0)]
+    prev_f = 0.0
+    cum_s = 0.0
+    for item in segments:
+        try:
+            frac = float(item[0])
+            rate = max(0.10, float(item[1]))
+        except (TypeError, ValueError, IndexError):
+            continue
+        if frac <= prev_f + 1e-6:
+            continue
+        dt = (frac - prev_f) * dur
+        cum_s += dt * rate
+        pts.append((frac * dur, cum_s))
+        prev_f = frac
+    if len(pts) < 2:
+        return None
+    return {"kind": "spline", "points": pts, "slot_dur": pts[-1][0], "src_dur": pts[-1][1]}
+
+
+def _shot_edge_mid_ratio(shot):
+    speed = shot.get("speed")
+    if isinstance(speed, dict):
+        kind = str(speed.get("kind") or "")
+        pts = speed.get("points")
+        if kind != "constant" and isinstance(pts, (list, tuple)) and len(pts) >= 2:
+            try:
+                ratio = float(edge_to_mid_ratio(speed))
+                return ratio if ratio > 0 else 1.0
+            except (ValueError, TypeError, ZeroDivisionError):
+                pass
+        segs = speed.get("segments")
+        if kind != "constant" and isinstance(segs, (list, tuple)) and len(segs) > 1:
+            curve = _segments_to_curve(segs, _shot_dur(shot))
+            if curve is not None:
+                try:
+                    ratio = float(edge_to_mid_ratio(curve))
+                    return ratio if ratio > 0 else 1.0
+                except (ValueError, TypeError, ZeroDivisionError):
+                    pass
+        preset = str(speed.get("preset") or "")
+        if preset in SPEED_PRESETS and SPEED_PRESETS[preset]["kind"] == "ramp":
+            curve = _segments_to_curve(SPEED_PRESETS[preset]["segments"], _shot_dur(shot))
+            if curve is not None:
+                try:
+                    ratio = float(edge_to_mid_ratio(curve))
+                    return ratio if ratio > 0 else 1.0
+                except (ValueError, TypeError, ZeroDivisionError):
+                    pass
+        return 1.0
+    if isinstance(speed, str) and speed in SPEED_PRESETS and SPEED_PRESETS[speed]["kind"] == "ramp":
+        curve = _segments_to_curve(SPEED_PRESETS[speed]["segments"], _shot_dur(shot))
+        if curve is not None:
+            try:
+                ratio = float(edge_to_mid_ratio(curve))
+                return ratio if ratio > 0 else 1.0
+            except (ValueError, TypeError, ZeroDivisionError):
+                pass
+    return 1.0
+
+
+def _is_active_speed(shot, em_ratio):
+    speed = shot.get("speed")
+    if isinstance(speed, dict):
+        kind = str(speed.get("kind") or "")
+        preset = str(speed.get("preset") or "")
+        if kind in {"spline", "ramp"} or preset in _ACTIVE_RAMP_PRESETS:
+            return True
+        try:
+            rate = float(speed.get("rate", 1.0))
+        except (TypeError, ValueError):
+            rate = 1.0
+        if preset not in {"", "normal", "constant"} and abs(rate - 1.0) >= 0.05:
+            return True
+        return em_ratio >= 1.08
+    if isinstance(speed, str):
+        if speed in _ACTIVE_RAMP_PRESETS:
+            return True
+        if speed not in {"", "normal", "constant"}:
+            return True
+    elif isinstance(speed, (int, float)):
+        return abs(float(speed) - 1.0) >= 0.05
+    return em_ratio >= 1.08
+
+
+def _has_speed_headroom_issue(shot, tracks_by_clip):
+    if shot.get("stutter") or shot.get("headroom_error"):
+        return True
+    speed = shot.get("speed")
+    if isinstance(speed, dict):
+        try:
+            if speed.get("min_rate") is not None and float(speed["min_rate"]) < 0.35:
+                return True
+            if speed.get("max_rate") is not None and float(speed["max_rate"]) > 3.60:
+                return True
+        except (TypeError, ValueError):
+            pass
+    excerpt = shot.get("excerpt") if isinstance(shot.get("excerpt"), dict) else {}
+    cid = excerpt.get("clip", shot.get("clip"))
+    track = tracks_by_clip.get(cid)
+    if track is not None and track.get("seconds") is not None:
+        clip_secs = float(track["seconds"])
+        s_in = float(excerpt.get("start") or 0.0)
+        if isinstance(speed, dict) and speed.get("src_dur") is not None:
+            need = float(speed["src_dur"])
+        else:
+            need = float(excerpt.get("dur") or _shot_dur(shot))
+        if s_in + need > clip_secs + 0.08:
+            return True
+    return False
+
+
+def _extract_time(item):
+    if isinstance(item, (int, float)):
+        return float(item)
+    if isinstance(item, (tuple, list)) and item and isinstance(item[0], (int, float)):
+        return float(item[0])
+    if isinstance(item, dict):
+        for key in ("t", "at", "time"):
+            val = item.get(key)
+            if isinstance(val, (int, float)):
+                return float(val)
+    return None
+
+
+def _extract_rhythm_targets(marks, phrases, climax):
+    targets = []
+    drops = []
+
+    if isinstance(marks, dict):
+        for key in ("beats", "snares", "kicks", "downbeats", "drops", "sub_beats", "marks"):
+            for item in (marks.get(key) or ()):
+                t = _extract_time(item)
+                if t is not None:
+                    targets.append(t)
+                    if key == "drops" or (isinstance(item, dict) and (item.get("drop") or item.get("kind") == "drop")):
+                        drops.append(t)
+    elif isinstance(marks, (list, tuple)):
+        for item in marks:
+            t = _extract_time(item)
+            if t is not None:
+                targets.append(t)
+                if isinstance(item, dict) and (item.get("drop") or item.get("kind") == "drop"):
+                    drops.append(t)
+
+    if isinstance(climax, dict) and isinstance(climax.get("peak_at"), (int, float)):
+        pk = float(climax["peak_at"])
+        targets.append(pk)
+        drops.append(pk)
+
+    if isinstance(phrases, (list, tuple)):
+        for ph in phrases:
+            if not isinstance(ph, dict):
+                continue
+            if ph.get("mode") in {"drop", "climax"} and isinstance(ph.get("start"), (int, float)):
+                drops.append(float(ph["start"]))
+
+    targets = sorted(set(round(t, 4) for t in targets))
+    drops = sorted(set(round(t, 4) for t in drops))
+    return targets, drops
+
+
+def _shot_is_avoid(shot, tracks_by_clip, brief):
+    if not brief:
+        return False
+    try:
+        fit = float(shot.get("semantic_fit")) if shot.get("semantic_fit") is not None else 0.0
+    except (TypeError, ValueError):
+        fit = 0.0
+    if fit <= -0.35:
+        return True
+    avoid_tags = [str(t).strip().lower() for t in (brief.get("avoid_tags") or []) if str(t).strip()]
+    if avoid_tags:
+        shot_text = " ".join([
+            str(shot.get("moment_action") or ""),
+            str(shot.get("mood") or ""),
+            " ".join(str(t) for t in (shot.get("tags") or ())),
+        ]).lower()
+        if shot_text.strip() and any(t in shot_text for t in avoid_tags) and fit < 0.50:
+            return True
+    excerpt = shot.get("excerpt") if isinstance(shot.get("excerpt"), dict) else {}
+    cid = excerpt.get("clip", shot.get("clip"))
+    track = tracks_by_clip.get(cid)
+    if track is not None and _track_is_avoid(track, brief):
+        return True
+    return False
+
+
+def _detect_set_pieces(plan, phrases, climax, apex_error_ms):
+    executed_kinds = set()
+    count = 0
+
+    for shot in plan:
+        comp = shot.get("composite")
+        if isinstance(comp, dict) and comp.get("kind"):
+            kind = str(comp["kind"])
+            executed_kinds.add(kind)
+            count += 1
+
+        sp_tag = str(shot.get("set_piece") or "").strip().lower()
+        reason_l = str(shot.get("reason") or "").lower()
+        if sp_tag == "metaphor_insert" or "metaphor" in reason_l:
+            executed_kinds.add("metaphor_insert")
+            count += 1
+
+        # Breath-before-drop hold detection.
+        if sp_tag == "breath_before_drop":
+            executed_kinds.add("breath_before_drop")
+            count += 1
+        elif isinstance(phrases, (list, tuple)):
+            s0, s1 = _shot_start(shot), _shot_end(shot)
+            for ph in phrases:
+                bw = ph.get("breath_window") if isinstance(ph, dict) else None
+                if isinstance(bw, (list, tuple)) and len(bw) == 2 and bw[0] is not None and bw[1] is not None:
+                    ov = min(s1, float(bw[1])) - max(s0, float(bw[0]))
+                    if ov >= 0.20 and (s1 - s0) >= 0.35:
+                        executed_kinds.add("breath_before_drop")
+                        count += 1
+                        break
+
+        # Beat-locked climax anchor detection.
+        if shot.get("anchor"):
+            spd = shot.get("speed")
+            is_apex_ramp = isinstance(spd, dict) and str(spd.get("preset") or "") == "apex_lock_ramp"
+            has_apex = shot.get("apex_tl") is not None or (isinstance(spd, dict) and spd.get("apex_tl") is not None)
+            if apex_error_ms is not None:
+                locked = apex_error_ms <= 85.0
+            else:
+                locked = is_apex_ramp or has_apex
+            if locked:
+                executed_kinds.add("apex_beat_lock")
+                count += 1
+
+    # Rapid motif montage: >= 3 consecutive short shots sharing a motif (or tagged motif_montage).
+    run_motif = ""
+    run_durs = []
+    motif_found = False
+    for shot in plan:
+        sp_tag = str(shot.get("set_piece") or "").strip().lower()
+        if sp_tag == "motif_montage":
+            motif_found = True
+            break
+        motifs = shot.get("motifs") or ()
+        cur = str(shot.get("motif") or (motifs[0] if isinstance(motifs, (list, tuple)) and motifs else "")).strip().lower()
+        if cur and cur == run_motif:
+            run_durs.append(_shot_dur(shot))
+        else:
+            if len(run_durs) >= 3 and (sum(run_durs) / len(run_durs)) <= 0.85:
+                motif_found = True
+                break
+            run_motif = cur
+            run_durs = [_shot_dur(shot)] if cur else []
+    if not motif_found and len(run_durs) >= 3 and (sum(run_durs) / len(run_durs)) <= 0.85:
+        motif_found = True
+    if motif_found:
+        executed_kinds.add("motif_montage")
+        count += 1
+
+    return count, executed_kinds
+
+
+def score_aesthetics(plan, tracks=None, marks=None, phrases=None, brief=None, treatment=None, climax=None):
+    """Score a candidate edit plan across 5 aesthetic dimensions (0-20 each, total 0-100)."""
+    plan = list(plan or ())
+    if not plan:
+        return {
+            "total": 0,
+            "subscores": {
+                "rhythm_apex": 0,
+                "foreground_flow": 0,
+                "velocity_craft": 0,
+                "creative_craft": 0,
+                "narrative_unity": 0,
+            },
+            "metrics": {
+                "cuts_within_60ms_pct": 0.0,
+                "cuts_within_85ms_pct": 0.0,
+                "apex_error_ms": None,
+                "mean_flow_cost": 0.0,
+                "match_cut_ratio": 0.0,
+                "edge_mid_ratio": 1.0,
+                "set_pieces_executed": 0,
+                "transition_variety": 0.0,
+                "avoid_ratio": 0.0,
+                "inspect_issues": 0,
+            },
+            "defects": [],
+        }
+
+    n_shots = len(plan)
+    n_joins = max(0, n_shots - 1)
+    tracks_by_clip = _track_map(tracks)
+    emotional = _is_emotional(brief, treatment)
+    defects = []
+
+    # ------------------------------------------------------------------
+    # 1. Rhythm & Apex Precision (0..20)
+    # ------------------------------------------------------------------
+    targets, drops = _extract_rhythm_targets(marks, phrases, climax)
+    cut_times = [_shot_start(plan[i]) for i in range(1, n_shots)]
+    within_60 = 0
+    within_85 = 0
+    if targets and cut_times:
+        for idx, ct in enumerate(cut_times, start=1):
+            err_ms = min(abs(ct - t) for t in targets) * 1000.0
+            if err_ms <= 60.0:
+                within_60 += 1
+            if err_ms <= 85.0:
+                within_85 += 1
+            if err_ms > 90.0:
+                defects.append({
+                    "kind": "off_beat_cut",
+                    "shot_index": idx,
+                    "at": round(ct, 3),
+                    "severity": round(min(1.0, (err_ms - 90.0) / 180.0), 3),
+                    "detail": f"Cut at {ct:.2f}s is {err_ms:.0f}ms off nearest beat/snare/kick.",
+                })
+        r60 = within_60 / len(cut_times)
+        r85 = within_85 / len(cut_times)
+        cuts_within_60ms_pct = round(r60 * 100.0, 1)
+        cuts_within_85ms_pct = round(r85 * 100.0, 1)
+        sync_pts = 13.0 * _clamp((0.75 * r60 + 0.25 * r85) / 0.75, 0.0, 1.0)
+    else:
+        cuts_within_60ms_pct = 0.0
+        cuts_within_85ms_pct = 0.0
+        sync_pts = 6.0
+
+    # Apex accuracy across anchor / apex_tl shots.
+    apex_error_ms = None
+    apex_info = None
+    peak_at = climax.get("peak_at") if isinstance(climax, dict) else None
+    for idx, shot in enumerate(plan):
+        err = None
+        if shot.get("apex_error_ms") is not None:
+            try:
+                err = abs(float(shot["apex_error_ms"]))
+            except (TypeError, ValueError):
+                err = None
+        else:
+            spd = shot.get("speed")
+            apex_tl = shot.get("apex_tl")
+            if apex_tl is None and isinstance(spd, dict):
+                apex_tl = spd.get("apex_tl")
+            if peak_at is not None and apex_tl is not None:
+                try:
+                    err = abs((_shot_start(shot) + float(apex_tl)) - float(peak_at)) * 1000.0
+                except (TypeError, ValueError):
+                    err = None
+        if err is not None:
+            if apex_info is None or (shot.get("anchor") and not apex_info[2]) or (bool(shot.get("anchor")) == apex_info[2] and err > apex_info[0]):
+                apex_info = (err, idx, bool(shot.get("anchor")), _shot_start(shot))
+
+    if apex_info is not None:
+        apex_error_ms = round(apex_info[0], 1)
+        if apex_error_ms <= 42.0:
+            apex_pts = 7.0
+        elif apex_error_ms <= 120.0:
+            apex_pts = 7.0 - 3.5 * ((apex_error_ms - 42.0) / 78.0)
+        elif apex_error_ms <= 300.0:
+            apex_pts = 3.5 * (1.0 - (apex_error_ms - 120.0) / 180.0)
+        else:
+            apex_pts = 0.0
+        if apex_error_ms > 120.0:
+            defects.append({
+                "kind": "off_beat_apex",
+                "shot_index": apex_info[1],
+                "at": round(apex_info[3], 3),
+                "severity": round(min(1.0, (apex_error_ms - 42.0) / 200.0), 3),
+                "detail": f"Climax apex is {apex_error_ms:.0f}ms off target beat (<=42ms recommended).",
+            })
+    elif drops and cut_times:
+        hit_scores = []
+        for d in drops:
+            min_ms = min(abs(ct - d) for ct in cut_times) * 1000.0
+            if min_ms <= 60.0:
+                hit_scores.append(1.0)
+            elif min_ms <= 120.0:
+                hit_scores.append(1.0 - 0.5 * ((min_ms - 60.0) / 60.0))
+            else:
+                hit_scores.append(0.0)
+        apex_pts = 7.0 * (sum(hit_scores) / len(hit_scores))
+    else:
+        apex_pts = 4.5
+
+    rhythm_apex = int(_clamp(round(sync_pts + apex_pts), 0, 20))
+
+    # ------------------------------------------------------------------
+    # 2. Foreground & Motion Flow (0..20)
+    # ------------------------------------------------------------------
+    flow_vals = []
+    match_count = 0
+    scale_jumps = 0
+    stopped_count = 0
+    for i in range(1, n_shots):
+        left, right = plan[i - 1], plan[i]
+        tr = str(right.get("transition") or "cut")
+        has_comp = isinstance(right.get("composite"), dict) and bool(right["composite"].get("kind"))
+
+        fv = right.get("flow")
+        flow_num = None
+        if fv is not None:
+            try:
+                flow_num = float(fv)
+                flow_vals.append(flow_num)
+            except (TypeError, ValueError):
+                flow_num = None
+        if flow_num is not None and flow_num > 18.0:
+            defects.append({
+                "kind": "weak_join",
+                "shot_index": i,
+                "at": round(_shot_start(right), 3),
+                "severity": round(min(1.0, (flow_num - 18.0) / 30.0), 3),
+                "detail": f"Weak flow join cost {flow_num:.1f} (> 18.0).",
+            })
+
+        mcs = right.get("match_cut_score")
+        is_match = False
+        if mcs is not None:
+            try:
+                is_match = float(mcs) >= 0.65
+            except (TypeError, ValueError):
+                is_match = False
+        elif tr == "match":
+            is_match = True
+        elif flow_num is not None and flow_num <= 4.0:
+            is_match = True
+        if is_match:
+            match_count += 1
+
+        gap = right.get("scale_gap")
+        is_scale_jump = False
+        if gap is not None:
+            try:
+                is_scale_jump = float(gap) >= 0.18
+            except (TypeError, ValueError):
+                is_scale_jump = False
+        else:
+            ls = _frame_scale(left, "tail", tracks_by_clip)
+            rs = _frame_scale(right, "head", tracks_by_clip)
+            if ls is not None and rs is not None:
+                is_scale_jump = abs(ls - rs) >= 0.18
+        if is_scale_jump:
+            scale_jumps += 1
+            if tr not in _SCALE_MASK_TRANSITIONS and not has_comp:
+                defects.append({
+                    "kind": "scale_jump",
+                    "shot_index": i,
+                    "at": round(_shot_start(right), 3),
+                    "severity": 0.55,
+                    "detail": "Unmasked scale jump across cut.",
+                })
+
+        if right.get("stopped") is True:
+            stopped_count += 1
+        elif right.get("stopped") is None:
+            out_mag = _frame_motion_mag(left, "tail", tracks_by_clip)
+            in_mag = _frame_motion_mag(right, "head", tracks_by_clip)
+            if out_mag is not None and in_mag is not None and out_mag >= 12.0 and in_mag < 4.0:
+                stopped_count += 1
+
+    mean_flow_cost = round((sum(flow_vals) / len(flow_vals)) if flow_vals else 10.0, 2)
+    match_cut_ratio = round((match_count / n_joins) if n_joins else 0.0, 3)
+    scale_jump_rate = (scale_jumps / n_joins) if n_joins else 0.0
+    stopped_rate = (stopped_count / n_joins) if n_joins else 0.0
+
+    flow_pts = 10.0 * _clamp((28.0 - mean_flow_cost) / 28.0, 0.0, 1.0)
+    match_pts = 6.0 * _clamp(match_cut_ratio / 0.45, 0.0, 1.0)
+    cont_pts = 4.0 * _clamp(1.0 - 2.0 * scale_jump_rate - 2.0 * stopped_rate, 0.0, 1.0)
+    foreground_flow = int(_clamp(round(flow_pts + match_pts + cont_pts), 0, 20))
+
+    # ------------------------------------------------------------------
+    # 3. Velocity Dynamism & Fluidity (0..20)
+    # ------------------------------------------------------------------
+    em_ratios = []
+    active_count = 0
+    active_presets = set()
+    headroom_issues = 0
+    durs = []
+    worst_flat_idx = 0
+    worst_flat_em = float("inf")
+
+    for i, shot in enumerate(plan):
+        durs.append(_shot_dur(shot))
+        em = _shot_edge_mid_ratio(shot)
+        em_ratios.append(em)
+        active = _is_active_speed(shot, em)
+        if active:
+            active_count += 1
+            spd = shot.get("speed")
+            if isinstance(spd, dict):
+                active_presets.add(str(spd.get("preset") or spd.get("kind") or "ramp"))
+            elif isinstance(spd, str) and spd:
+                active_presets.add(spd)
+            else:
+                active_presets.add("ramp")
+        if em < worst_flat_em:
+            worst_flat_em = em
+            worst_flat_idx = i
+        if _has_speed_headroom_issue(shot, tracks_by_clip):
+            headroom_issues += 1
+
+    edge_mid_ratio = round(sum(em_ratios) / len(em_ratios), 3)
+    active_ratio = active_count / n_shots
+    min_em = 1.05 if emotional else 1.12
+    ideal_em = 1.12 if emotional else 1.25
+    high_em = 1.60 if emotional else 1.75
+
+    if edge_mid_ratio < 1.0:
+        dyn_pts = 1.0
+    elif edge_mid_ratio < min_em:
+        base = 2.5 if emotional else 1.5
+        span = max(0.01, min_em - 1.0)
+        dyn_pts = base + (5.0 - base) * ((edge_mid_ratio - 1.0) / span)
+    elif edge_mid_ratio < ideal_em:
+        dyn_pts = 5.0 + 5.0 * ((edge_mid_ratio - min_em) / max(0.01, ideal_em - min_em))
+    elif edge_mid_ratio <= high_em:
+        dyn_pts = 10.0
+    else:
+        dyn_pts = max(6.0, 10.0 - 4.0 * ((edge_mid_ratio - high_em) / 0.6))
+
+    cov_pts = 4.0 * _clamp(active_ratio / 0.60, 0.0, 1.0)
+    dur_min = min(durs) if durs else 0.0
+    dur_max = max(durs) if durs else 0.0
+    dur_contrast = (dur_max / dur_min) if dur_min > 0.05 else 1.0
+    if len(active_presets) >= 2 or (len(active_presets) >= 1 and dur_contrast >= 1.8):
+        var_pts = 2.0
+    elif len(active_presets) == 1:
+        var_pts = 1.0
+    else:
+        var_pts = 0.0
+
+    if dur_contrast >= 1.6:
+        contrast_pts = 2.0
+    elif dur_contrast >= 1.25:
+        contrast_pts = 1.2
+    else:
+        contrast_pts = 0.5
+    safe_pts = _clamp(2.0 - 1.0 * headroom_issues, 0.0, 2.0)
+
+    if active_ratio < 0.35 or edge_mid_ratio < min_em:
+        sev = max(0.35 - active_ratio, (min_em - edge_mid_ratio) * 2.0, 0.30)
+        defects.append({
+            "kind": "flat_velocity",
+            "shot_index": worst_flat_idx,
+            "at": round(_shot_start(plan[worst_flat_idx]), 3),
+            "severity": round(_clamp(sev, 0.0, 1.0), 3),
+            "detail": (
+                f"Flat velocity: {active_ratio * 100:.0f}% curved shots and "
+                f"edge/mid ratio {edge_mid_ratio:.2f} (target >= {min_em:.2f})."
+            ),
+        })
+
+    velocity_craft = int(_clamp(round(dyn_pts + cov_pts + var_pts + contrast_pts + safe_pts), 0, 20))
+
+    # ------------------------------------------------------------------
+    # 4. Creative Craft & Transition Choreography (0..20)
+    # ------------------------------------------------------------------
+    set_pieces_executed, executed_kinds = _detect_set_pieces(plan, phrases, climax, apex_error_ms)
+    if set_pieces_executed >= 3:
+        sp_pts = 10.0
+    elif set_pieces_executed == 2:
+        sp_pts = 8.5
+    elif set_pieces_executed == 1:
+        sp_pts = 5.5
+    else:
+        sp_pts = 0.0
+
+    if isinstance(treatment, dict):
+        for sp in (treatment.get("set_pieces") or ()):
+            if not isinstance(sp, dict):
+                continue
+            sp_kind = str(sp.get("kind") or "")
+            if not sp_kind:
+                continue
+            matched = sp_kind in executed_kinds
+            if not matched and sp_kind == "double_exposure_bridge":
+                matched = "double_exposure" in executed_kinds
+            if not matched:
+                sp_at = float(sp.get("at_time") or 0.0)
+                near_idx = 0
+                if sp.get("at_time") is not None:
+                    best_d = float("inf")
+                    for idx, shot in enumerate(plan):
+                        d = abs(_shot_start(shot) - sp_at)
+                        if d < best_d:
+                            best_d = d
+                            near_idx = idx
+                defects.append({
+                    "kind": "missing_set_piece",
+                    "shot_index": near_idx,
+                    "at": round(sp_at, 3),
+                    "severity": 0.65,
+                    "detail": f"Planned set-piece '{sp_kind}' was not executed.",
+                })
+
+    non_cut_trs = []
+    repeat_defects = 0
+    aligned_joins = 0
+    recent_tr = []
+    for i in range(1, n_shots):
+        shot = plan[i]
+        tr = str(shot.get("transition") or "cut")
+        has_comp = isinstance(shot.get("composite"), dict) and bool(shot["composite"].get("kind"))
+        if tr not in {"", "cut"}:
+            non_cut_trs.append(tr)
+        is_repeat = False
+        if tr not in _CUT_TRANSITIONS and tr not in _DISSOLVE_TRANSITIONS:
+            gap_hit = 0
+            if len(recent_tr) >= 1 and recent_tr[-1] == tr:
+                gap_hit = 1
+            elif len(recent_tr) >= 2 and recent_tr[-2] == tr:
+                gap_hit = 2
+            if gap_hit:
+                is_repeat = True
+                repeat_defects += 1
+                defects.append({
+                    "kind": "repeated_transition",
+                    "shot_index": i,
+                    "at": round(_shot_start(shot), 3),
+                    "severity": 0.55 if gap_hit == 1 else 0.38,
+                    "detail": f"Transition '{tr}' repeated within {gap_hit} join(s).",
+                })
+        recent_tr.append(tr)
+
+        mcs = shot.get("match_cut_score")
+        flow_v = shot.get("flow")
+        is_good_match = (tr == "match") or (mcs is not None and float(mcs) >= 0.65) or (flow_v is not None and float(flow_v) <= 4.0)
+        if has_comp or (tr in _PHYSICS_TRANSITIONS and not is_repeat) or (tr in _CUT_TRANSITIONS and is_good_match) or (tr in _DISSOLVE_TRANSITIONS and shot.get("scale_gap") is not None and float(shot["scale_gap"]) >= 0.18):
+            aligned_joins += 1
+
+    if non_cut_trs:
+        transition_variety = round(len(set(non_cut_trs)) / len(non_cut_trs), 3)
+        tr_var_pts = 6.0 * _clamp(transition_variety / 0.70, 0.0, 1.0)
+    else:
+        match_only = sum(1 for i in range(1, n_shots) if str(plan[i].get("transition") or "cut") == "match")
+        transition_variety = round((match_only / n_joins) if n_joins else 0.0, 3)
+        tr_var_pts = 3.5 if match_only else 1.5
+    tr_var_pts = _clamp(tr_var_pts - 1.5 * repeat_defects, 0.0, 6.0)
+    phys_pts = 4.0 * ((aligned_joins / n_joins) if n_joins else 0.0)
+    creative_craft = int(_clamp(round(sp_pts + tr_var_pts + phys_pts), 0, 20))
+
+    # ------------------------------------------------------------------
+    # 5. Narrative Unity & Visual Cohesion (0..20)
+    # ------------------------------------------------------------------
+    unique_clips = {
+        (shot.get("excerpt") or {}).get("clip", shot.get("clip"))
+        for shot in plan
+    }
+    clip_count = len(tracks) if tracks else len(unique_clips)
+    # inspect_plan requires excerpt/start/end/transition keys; normalize minimally if missing.
+    norm_plan = []
+    for shot in plan:
+        excerpt = shot.get("excerpt") if isinstance(shot.get("excerpt"), dict) else {}
+        norm_plan.append({
+            "start": _shot_start(shot),
+            "end": _shot_end(shot),
+            "transition": str(shot.get("transition") or "cut"),
+            "excerpt": {
+                "clip": excerpt.get("clip", shot.get("clip")),
+                "start": float(excerpt.get("start") or 0.0),
+                "dur": float(excerpt.get("dur") or _shot_dur(shot)),
+            },
+        })
+    issues = inspect_plan(norm_plan, clip_count, brief=brief)
+    inspect_issues = len(issues)
+
+    avoid_hits = sum(1 for shot in plan if _shot_is_avoid(shot, tracks_by_clip, brief))
+    avoid_ratio = round(avoid_hits / n_shots, 3)
+
+    luma_jumps = []
+    unmasked_luma_jumps = 0
+    for i in range(1, n_shots):
+        left, right = plan[i - 1], plan[i]
+        ly = _frame_luma(left, "tail", tracks_by_clip)
+        ry = _frame_luma(right, "head", tracks_by_clip)
+        if ly is None or ry is None:
+            continue
+        jump = abs(ly - ry)
+        luma_jumps.append(jump)
+        tr = str(right.get("transition") or "cut")
+        has_comp = isinstance(right.get("composite"), dict) and bool(right["composite"].get("kind"))
+        if jump >= 70.0 and tr not in _LUMA_MASK_TRANSITIONS and not has_comp:
+            unmasked_luma_jumps += 1
+            defects.append({
+                "kind": "luma_jump",
+                "shot_index": i,
+                "at": round(_shot_start(right), 3),
+                "severity": round(min(1.0, (jump - 70.0) / 140.0), 3),
+                "detail": f"Luma jump of {jump:.0f} ({ly:.0f} -> {ry:.0f}) across unmasked cut.",
+            })
+
+    insp_pts = _clamp(7.0 - 2.5 * inspect_issues, 0.0, 7.0)
+    avoid_pts = 6.0 * _clamp(1.0 - avoid_ratio / 0.30, 0.0, 1.0)
+    if brief:
+        fits = []
+        for shot in plan:
+            if shot.get("semantic_fit") is not None:
+                try:
+                    fits.append(float(shot["semantic_fit"]))
+                except (TypeError, ValueError):
+                    pass
+        must_inc = list(brief.get("must_include") or [])
+        for act in brief.get("acts") or ():
+            if isinstance(act, dict):
+                must_inc.extend(act.get("must_include") or [])
+        anchor_ok = (not must_inc) or any(shot.get("anchor") for shot in plan)
+        mean_fit = (sum(fits) / len(fits)) if fits else 0.0
+        brief_pts = (2.0 if anchor_ok else 0.5) + 2.0 * _clamp((mean_fit + 0.2) / 0.8, 0.0, 1.0)
+    else:
+        brief_pts = 3.5
+    if luma_jumps:
+        mean_lj = sum(luma_jumps) / len(luma_jumps)
+        luma_pts = _clamp(3.0 * _clamp((95.0 - mean_lj) / 70.0, 0.0, 1.0) - 0.8 * unmasked_luma_jumps, 0.0, 3.0)
+    else:
+        luma_pts = 2.5
+
+    narrative_unity = int(_clamp(round(insp_pts + avoid_pts + brief_pts + luma_pts), 0, 20))
+
+    subscores = {
+        "rhythm_apex": rhythm_apex,
+        "foreground_flow": foreground_flow,
+        "velocity_craft": velocity_craft,
+        "creative_craft": creative_craft,
+        "narrative_unity": narrative_unity,
+    }
+    total = int(sum(subscores.values()))
+    defects.sort(key=lambda d: (-float(d["severity"]), float(d["at"]), int(d["shot_index"])))
+
+    return {
+        "total": total,
+        "subscores": subscores,
+        "metrics": {
+            "cuts_within_60ms_pct": cuts_within_60ms_pct,
+            "cuts_within_85ms_pct": cuts_within_85ms_pct,
+            "apex_error_ms": apex_error_ms,
+            "mean_flow_cost": mean_flow_cost,
+            "match_cut_ratio": match_cut_ratio,
+            "edge_mid_ratio": edge_mid_ratio,
+            "set_pieces_executed": set_pieces_executed,
+            "transition_variety": transition_variety,
+            "avoid_ratio": avoid_ratio,
+            "inspect_issues": inspect_issues,
+        },
+        "defects": defects,
+    }
+
+
+def review(ffmpeg, video, plan, clips, tracks, duration, work, brief=None,
+           marks=None, phrases=None, treatment=None, climax=None):
     issues = inspect_plan(plan, len(clips), brief=brief)
+    aesthetic = score_aesthetics(
+        plan, tracks=tracks, marks=marks, phrases=phrases,
+        brief=brief, treatment=treatment, climax=climax,
+    )
     verdict = {"ok": not issues, "issues": issues, "repair": bool(issues),
-               "source": "local", "raw": ""}
+               "source": "local", "raw": "",
+               "aesthetic": {
+                   "total": aesthetic["total"],
+                   "subscores": aesthetic["subscores"],
+                   "defect_count": len(aesthetic["defects"]),
+               }}
     if ffmpeg and Path(video).is_file() and api_key():
         try:
             images = contact_sheet(ffmpeg, video, sample_times(plan, duration), Path(work) / "judge")

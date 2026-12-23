@@ -1,0 +1,18 @@
+{
+	Tools = ordered() {
+		AEP_BeatBreathe = GroupOperator {
+			Inputs = ordered() {
+				MainInput1 = InstanceInput { SourceOp = "Breathe", Source = "Input", },
+			},
+			Outputs = { MainOutput1 = InstanceOutput { SourceOp = "Breathe", Source = "Output", } },
+			ViewInfo = GroupInfo { Pos = { 0, 0 } },
+			Tools = ordered() {
+				Breathe = Transform { Inputs = {
+					Size = Input { Value = 1, Expression = "1 + 0.035 * (0.5 - 0.5 * math.cos(time * 0.5236))", },
+					Edges = Input { Value = 3, },
+				}, ViewInfo = OperatorInfo { Pos = { 0, 0 } }, },
+			},
+		}
+	},
+	ActiveTool = "AEP_BeatBreathe"
+}

@@ -60,10 +60,17 @@ def reference(node, known, path, frames, fps):
 
 def punch_in(node, shot):
     effect_name = getattr(shot, "effect", "punch_in") or "punch_in"
+    full_span = False
     if effect_name == "zoom_settle":
         start_val, end_val = 122, 100
     elif effect_name == "zoom_punch":
         start_val, end_val = 100, 114
+    elif effect_name == "slow_push":
+        start_val, end_val = 100, 107
+        full_span = True
+    elif effect_name == "slow_pull":
+        start_val, end_val = 107, 100
+        full_span = True
     elif effect_name == "punch_out":
         start_val, end_val = 112, 100
     else:
@@ -81,18 +88,32 @@ def punch_in(node, shot):
     tag(param, "valuemax", 1000)
     tag(param, "value", start_val)
     # FCP keyframe times are in the source clip's coordinate system.
-    for when, value in ((shot.source_in, start_val),
-                        (min(shot.source_out - 1, shot.source_in + round(shot.clip.fps / 4)), end_val)):
+    end_when = max(shot.source_in, shot.source_out - 1) if full_span else \
+        min(shot.source_out - 1, shot.source_in + round(shot.clip.fps / 4))
+    keyframes = _dedupe_keyframes(((shot.source_in, start_val), (end_when, end_val)))
+    for when, value in keyframes:
         key = tag(param, "keyframe")
         tag(key, "when", when)
         tag(key, "value", value)
 
 
+def _dedupe_keyframes(pairs):
+    """Return keyframes sorted with strictly increasing integer `when` timestamps."""
+    by_when = {}
+    for when, value in pairs:
+        by_when[int(when)] = value
+    return [(w, by_when[w]) for w in sorted(by_when)]
+
+
 def time_remap(node, shot):
     """Emit FCP7 XML Time Remap filter for constant speed scaling or variable speed ramps."""
     speed = float(getattr(shot, "speed", 1.0) or 1.0)
-    keyframes = tuple(getattr(shot, "speed_keyframes", ()) or ())
-    is_ramp = len(keyframes) > 2
+    raw_keyframes = tuple(getattr(shot, "speed_keyframes", ()) or ())
+    deduped = _dedupe_keyframes(
+        (shot.source_in + int(round(tl_offset)), round(float(src_frame), 3))
+        for tl_offset, src_frame in raw_keyframes
+    )
+    is_ramp = len(deduped) > 2
     if not is_ramp and abs(speed - 1.0) < 0.02:
         return
     effect = tag(tag(node, "filter"), "effect")
@@ -130,10 +151,10 @@ def time_remap(node, shot):
         graph = tag(effect, "parameter")
         tag(graph, "parameterid", "graphdict")
         tag(graph, "name", "graphdict")
-        for tl_offset, src_frame in keyframes:
+        for when, src_frame in deduped:
             key = tag(graph, "keyframe")
-            tag(key, "when", shot.source_in + int(tl_offset))
-            tag(key, "value", round(float(src_frame), 3))
+            tag(key, "when", when)
+            tag(key, "value", src_frame)
 
 
 CATEGORY = {"Cross Dissolve": "Dissolve", "Additive Dissolve": "Dissolve",
@@ -169,7 +190,143 @@ def transition(track, left, right):
         tag(effect, "reverse", "TRUE" if reverse else "FALSE")
 
 
-def export(path, shots, music, name):
+COMPOSITE_PRESETS = {
+    "luma_portal_dark": "AEP Luma Portal Dark",
+    "luma_portal_bright": "AEP Luma Portal Bright",
+    "double_exposure": "AEP Double Exposure",
+    "silhouette_wipe": "AEP Silhouette Wipe",
+    "echo_burst": "AEP Echo Burst",
+}
+
+LOOK_PRESETS = {
+    "cyberpunk_neon": "AEP Cyberpunk Neon",
+    "cinema_halation": "AEP Cinema Halation",
+    "dark_trance": "AEP Dark Trance",
+    "dream_romance": "AEP Dream Romance",
+    "ember": "AEP Ember",
+    "ink": "AEP Ink",
+    "heat": "AEP Heat",
+    "night": "AEP Night",
+    "bloom": "AEP Bloom",
+}
+
+
+def _xml_composite_mode(kind, comp):
+    if kind == "double_exposure":
+        mode = str(comp.get("blend_mode") or "screen").lower()
+        return "add" if mode in ("addition", "add") else "screen"
+    mode = str(comp.get("blend_mode") or "normal").lower()
+    if mode == "screen":
+        return "screen"
+    if mode in ("addition", "add"):
+        return "add"
+    return "normal"
+
+
+def _add_portal_motion(node, src_in, src_out, comp):
+    anchor = comp.get("anchor_xy") or (0.5, 0.5)
+    try:
+        ax, ay = float(anchor[0]), float(anchor[1])
+    except (TypeError, ValueError, IndexError):
+        ax, ay = 0.5, 0.5
+    horiz = round(ax - 0.5, 4)
+    vert = round(ay - 0.5, 4)
+    z_end = max(1.0, float(comp.get("zoom_out_end") or 2.45))
+    end_when = max(src_in, src_out - 1)
+
+    effect = tag(tag(node, "filter"), "effect")
+    tag(effect, "name", "Basic Motion")
+    tag(effect, "effectid", "basic")
+    tag(effect, "effectcategory", "motion")
+    tag(effect, "effecttype", "motion")
+    tag(effect, "mediatype", "video")
+
+    scale_param = tag(effect, "parameter")
+    tag(scale_param, "parameterid", "scale")
+    tag(scale_param, "name", "Scale")
+    tag(scale_param, "valuemin", 0)
+    tag(scale_param, "valuemax", 1000)
+    tag(scale_param, "value", 100)
+    for when, value in _dedupe_keyframes(((src_in, 100), (end_when, round(z_end * 100.0, 1)))):
+        key = tag(scale_param, "keyframe")
+        tag(key, "when", when)
+        tag(key, "value", value)
+
+    center_param = tag(effect, "parameter")
+    tag(center_param, "parameterid", "center")
+    tag(center_param, "name", "Center")
+    val = tag(center_param, "value")
+    tag(val, "horiz", 0)
+    tag(val, "vert", 0)
+    for when, (hx, vy) in _dedupe_keyframes(((src_in, (0, 0)), (end_when, (horiz, vert)))):
+        key = tag(center_param, "keyframe")
+        tag(key, "when", when)
+        kval = tag(key, "value")
+        tag(kval, "horiz", hx)
+        tag(kval, "vert", vy)
+
+
+def _add_opacity_ramp(node, src_in, src_out, comp):
+    peak = round(min(1.0, max(0.1, float(comp.get("opacity", 1.0)))) * 100.0, 1)
+    mid = src_in + max(1, (src_out - src_in) // 2)
+    end_when = max(src_in, src_out - 1)
+    kfs = _dedupe_keyframes(((src_in, 0), (min(mid, end_when), peak), (end_when, 100)))
+
+    effect = tag(tag(node, "filter"), "effect")
+    tag(effect, "name", "Opacity")
+    tag(effect, "effectid", "opacity")
+    tag(effect, "effectcategory", "motion")
+    tag(effect, "effecttype", "motion")
+    tag(effect, "mediatype", "video")
+
+    param = tag(effect, "parameter")
+    tag(param, "parameterid", "opacity")
+    tag(param, "name", "opacity")
+    tag(param, "valuemin", 0)
+    tag(param, "valuemax", 100)
+    tag(param, "value", kfs[0][1])
+    for when, value in kfs:
+        key = tag(param, "keyframe")
+        tag(key, "when", when)
+        tag(key, "value", value)
+
+
+def _add_marker(sequence, name, frame_in, frame_out=-1, comment=""):
+    node = tag(sequence, "marker")
+    tag(node, "comment", comment)
+    tag(node, "name", name)
+    tag(node, "in", max(0, int(frame_in)))
+    tag(node, "out", int(frame_out))
+
+
+def _collect_v2_entries(shots, total):
+    entries = []
+    for i, shot in enumerate(shots):
+        comp = getattr(shot, "composite", None)
+        if not isinstance(comp, dict) or not comp.get("kind"):
+            continue
+        kind = str(comp["kind"])
+        if comp.get("overlap_frames") is not None:
+            overlap_frames = max(2, int(comp["overlap_frames"]))
+        elif comp.get("overlap_s") is not None:
+            overlap_frames = max(2, round(float(comp["overlap_s"]) * FPS))
+        else:
+            overlap_frames = round(0.9 * FPS)
+        if comp.get("take_r") is not None and comp.get("take_l") is not None:
+            half_pre = max(0, int(comp["take_r"]))
+            half_post = max(1, int(comp["take_l"]))
+        else:
+            half_pre = overlap_frames // 2
+            half_post = overlap_frames - half_pre
+        v2_start = max(0, shot.start - half_pre)
+        v2_end = min(total, shot.start + half_post)
+        if v2_end <= v2_start:
+            continue
+        entries.append((i, shot, comp, kind, v2_start, v2_end, half_pre, half_post))
+    return entries
+
+
+def export(path, shots, music, name, look=None, framing="full", phrases=None, markers=None):
     total = shots[-1].end
     root = ET.Element("xmeml", version="5")
     sequence = tag(root, "sequence", id="sequence-1")
@@ -181,6 +338,61 @@ def export(path, shots, music, name):
     tag(tc, "string", "00:00:00:00")
     tag(tc, "frame", 0)
     tag(tc, "displayformat", "NDF")
+
+    # Sequence-level Phase 6 adjustment clip look / framing metadata & markers.
+    look_key = str(look or "").strip().lower()
+    has_look = bool(look_key and look_key not in ("native", "auto", "none"))
+    framing_key = str(framing or "full").strip().lower()
+    has_framing = framing_key in ("cinema_235", "dynamic")
+    if has_look or has_framing:
+        adj_parts = []
+        if has_look:
+            adj_parts.append(LOOK_PRESETS.get(look_key, f"AEP {look_key}"))
+        if has_framing:
+            adj_parts.append(f"framing: {framing_key}")
+        adj_label = " | ".join(adj_parts)
+        tag(sequence, "comments", adj_label)
+        _add_marker(
+            sequence,
+            LOOK_PRESETS.get(look_key, "AEP Adjustment") if has_look else f"Framing: {framing_key}",
+            0,
+            total,
+            adj_label,
+        )
+
+    if phrases:
+        for idx, ph in enumerate(phrases):
+            if not isinstance(ph, dict):
+                continue
+            start_s = ph.get("start")
+            if start_s is None:
+                continue
+            frame_in = min(max(0, total - 1), max(0, round(float(start_s) * FPS)))
+            role = str(ph.get("role") or ph.get("label") or ph.get("kind") or f"Phrase {idx + 1}")
+            details = []
+            if ph.get("has_riser"):
+                details.append("riser")
+            if has_framing:
+                details.append(f"framing={framing_key}")
+            if ph.get("energy") is not None:
+                details.append(f"energy={float(ph['energy']):.2f}")
+            _add_marker(sequence, role, frame_in, -1, " | ".join(details))
+
+    if markers:
+        for mk in markers:
+            if not isinstance(mk, dict):
+                continue
+            if mk.get("frame") is not None:
+                frame_in = int(mk["frame"])
+            else:
+                t_val = mk.get("t", mk.get("time"))
+                if t_val is None:
+                    continue
+                frame_in = round(float(t_val) * FPS)
+            frame_in = min(max(0, total - 1), max(0, frame_in))
+            frame_out = int(mk.get("out", -1))
+            _add_marker(sequence, str(mk.get("name") or "Marker"), frame_in, frame_out, str(mk.get("comment") or ""))
+
     media = tag(sequence, "media")
     video = tag(media, "video")
     video_format(tag(video, "format"), 1920, 1080, FPS)
@@ -203,9 +415,49 @@ def export(path, shots, music, name):
         source = reference(node, known, c.path, c.frames, c.fps)
         if source is not None:
             video_format(tag(source, "video"), c.width, c.height, c.fps)
-        if shot.punch:
+        if shot.punch or effect_name in ("slow_push", "slow_pull"):
             punch_in(node, shot)
         time_remap(node, shot)
+
+    # Multi-track V2 composite overlay track (only emitted when real composites exist).
+    v2_entries = _collect_v2_entries(shots, total)
+    if v2_entries:
+        v2_track = tag(video, "track")
+        for idx, (i, shot, comp, kind, v2_start, v2_end, half_pre, half_post) in enumerate(v2_entries):
+            outgoing_on_top = kind in ("luma_portal_dark", "luma_portal_bright", "silhouette_wipe") and i > 0
+            owner = shots[i - 1] if outgoing_on_top else shot
+            c = owner.clip
+            src_len = max(1, round((v2_end - v2_start) * c.fps / FPS))
+            if outgoing_on_top:
+                src_out = min(c.frames, max(src_len, owner.source_out + round(half_post * c.fps / FPS)))
+                src_in = max(0, src_out - src_len)
+            else:
+                src_in = max(0, owner.source_in - round(half_pre * c.fps / FPS))
+                src_out = min(c.frames, src_in + src_len)
+                if src_out <= src_in:
+                    src_in = max(0, min(c.frames - 1, owner.source_in))
+                    src_out = min(c.frames, src_in + max(1, src_len))
+
+            v2_node = item(v2_track, f"v2_{idx}", c.path, c.frames, c.fps,
+                           v2_start, v2_end, src_in, src_out)
+            preset_label = COMPOSITE_PRESETS.get(kind, f"AEP {kind.replace('_', ' ').title()}")
+            anchor = comp.get("anchor_xy") or (0.5, 0.5)
+            try:
+                ax, ay = float(anchor[0]), float(anchor[1])
+            except (TypeError, ValueError, IndexError):
+                ax, ay = 0.5, 0.5
+            comment_parts = [preset_label, f"anchor=({ax:.2f},{ay:.2f})"]
+            if comp.get("reason"):
+                comment_parts.append(str(comp["reason"]))
+            tag(v2_node, "comment", " | ".join(comment_parts))
+            tag(v2_node, "compositeMode", _xml_composite_mode(kind, comp))
+            source = reference(v2_node, known, c.path, c.frames, c.fps)
+            if source is not None:
+                video_format(tag(source, "video"), c.width, c.height, c.fps)
+            if kind in ("luma_portal_dark", "luma_portal_bright"):
+                _add_portal_motion(v2_node, src_in, src_out, comp)
+            elif kind == "double_exposure":
+                _add_opacity_ramp(v2_node, src_in, src_out, comp)
 
     audio = tag(media, "audio")
     tag(audio, "numOutputChannels", 2)

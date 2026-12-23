@@ -21,14 +21,16 @@ Lower is better. The terms are:
 
 - direction of travel
 - speed match
-- foreground position
-- camera agreement
+- foreground position and 4×3 `fg_grid_cost`
+- edge-orientation histogram match (`eoh_cost`)
+- camera agreement, plus zoom/roll agreement (`z_roll_cost`)
 - scale gap from blob or fill
+- motif match bonus (`motif_bonus`)
 - a penalty when moving action lands on a held frame
 - a bonus when an impact or follow-through continues into more action
-- optional CLIP and tag terms
+- optional CLIP (`fg_vector` when present) and tag terms
 
-`scale_gap` of 0.18 or more is treated as a close-up against a distant figure. That join stays expensive even if a kick is nearby.
+`_pair_metrics` memoizes these terms per `(left, right)` pair, and `match_cut_score` exposes the normalized 0–1 visual match-cut quality for choreography and scoring. `scale_gap` of 0.18 or more is treated as a close-up against a distant figure. That join stays expensive even if a kick is nearby.
 
 ## Search
 
@@ -48,11 +50,11 @@ Beam states are ranked by **time-normalized cost per second** (`rank_cost / max(
 
 For multi-phrase windows (`>= 8s`), `search` reads `audio.segment_phrases` and guides shot lengths to match each phrase's pacing mode:
 
-- `flurry` phrases reward quick `0.75–1.95s` connector cuts and relax consecutive short-shot damping.
+- `flurry` phrases reward quick `0.75–1.95s` connector cuts, relax consecutive short-shot damping, and enable rapid motif-montage cuts on dense sections.
 - `ride` phrases reward sustained `3.6–6.85s` high-salience hero ride-outs (with a flow-first fallback when no hero clips exist) and reward aligning a hero shot's internal impact peak onto an internal kick.
 - `build` phrases favor `2.0–4.5s` lead-ins ending on the drop boundary.
 
-`_elastic_snap` pulls a segment's natural out-point onto a nearby phrase boundary or hard kick via gentle speed scaling (`0.85x–1.38x`), preserving the full source excerpt `[in, out]` without chopping follow-through. `_fit` locks beat-snapped cuts directly to cumulative 24-fps target frames to prevent cumulative rounding drift. Finished sequences are ranked and the top 3 (each carrying its `phrases` list) are returned.
+`_build_snap_targets` merges phrase boundaries, kicks, `snares`, `risers`, and `sub_beats` as micro-rhythm snap targets. `_elastic_snap` pulls a segment's natural out-point onto a nearby target via gentle speed scaling (`0.85x–1.38x`), preserving the full source excerpt `[in, out]` without chopping follow-through. For anchored climax moments, `planned_apex` unlocks kiss-on-the-beat timing so the emotional apex lands directly on the target beat. `_fit` locks beat-snapped cuts directly to cumulative 24-fps target frames to prevent cumulative rounding drift. Finished sequences are ranked and the top 3 (each carrying its `phrases` list) are returned.
 
 Previously this search took 9.3 seconds on the warm yutapon preview; after indexing and memoization, the synthetic 690-segment benchmark completes in ~167 ms (uncapped CPU). See [bottlenecks.md](bottlenecks.md).
 
@@ -62,4 +64,4 @@ Previously this search took 9.3 seconds on the warm yutapon preview; after index
 
 ## CLIP switch
 
-`USE_CLIP` defaults to false. `preview_flow.py` sets it from the chosen mode.
+`USE_CLIP` defaults to `"auto"` (loads cached CLIP vectors when available). `preview_flow.py` can override it from the chosen mode.

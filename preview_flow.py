@@ -85,10 +85,15 @@ def main():
         tool, clips, heard["beats"], SECONDS, start_at, work,
         heard.get("kicks"), heard.get("downbeats"), heard.get("bpm"),
         style="flow", note="", use_model=False, drops=heard.get("drops"),
+        snares=heard.get("snares"), risers=heard.get("risers"),
+        sub_beats=heard.get("sub_beats"),
     )
-    look = STYLE_LOOK["flow"]
+    look = report.get("adjustment_look") or STYLE_LOOK["flow"]
     _timeline, video, _shots = render(
         work, clips, plan, music, SECONDS, f"{name} • {SECONDS}s", look,
+        framing=report.get("framing") or "full", phrases=report.get("phrases"),
+        drops=heard.get("drops"), climax=report.get("climax"),
+        tracks=report.get("tracks"), start=start_at,
     )
     final = next_cut(paths.EDITS, name)
     shutil.copy2(video, final)

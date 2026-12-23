@@ -1,0 +1,45 @@
+{
+	Tools = ordered() {
+		AEP_OpticalFlash = GroupOperator {
+			Inputs = ordered() {
+				MainInput1 = InstanceInput { SourceOp = "Outgoing", Source = "Input", },
+				MainInput2 = InstanceInput { SourceOp = "Incoming", Source = "Input", },
+			},
+			Outputs = { MainOutput1 = InstanceOutput { SourceOp = "FlashGain", Source = "Output", } },
+			ViewInfo = GroupInfo { Pos = { 0, 0 } },
+			Tools = ordered() {
+				Progress = LUTLookup { Inputs = { Source = Input { Value = FuID { "Duration" }, }, Curve = Input { Value = FuID { "Easing" }, }, EaseIn = Input { Value = FuID { "Expo" }, }, EaseOut = Input { Value = FuID { "Cubic" }, }, Scale = Input { Value = 1, }, Offset = Input { Value = 0, }, }, },
+				Outgoing = Transform { Inputs = { Center = Input { SourceOp = "OutgoingPath", Source = "Value", }, Size = Input { Value = 1.04, }, Edges = Input { Value = 3, }, }, ViewInfo = OperatorInfo { Pos = { 0, 0 } }, },
+				OutgoingPath = XYPath { ShowKeyPoints = false, DrawMode = "ModifyOnly", Inputs = {
+					X = Input { Value = 0.5, },
+					Y = Input { Value = 0.5, },
+				}, },
+				Incoming = Transform { Inputs = { Center = Input { SourceOp = "IncomingPath", Source = "Value", }, Size = Input { Value = 1.04, }, Edges = Input { Value = 3, }, }, ViewInfo = OperatorInfo { Pos = { 0, 0 } }, },
+				IncomingPath = XYPath { ShowKeyPoints = false, DrawMode = "ModifyOnly", Inputs = {
+					X = Input { Value = 0.5, },
+					Y = Input { Value = 0.5, },
+				}, },
+				Mix = Dissolve { Inputs = {
+					Background = Input { SourceOp = "Outgoing", Source = "Output", },
+					Foreground = Input { SourceOp = "Incoming", Source = "Output", },
+					Mix = Input { SourceOp = "Progress", Source = "Value", },
+				}, ViewInfo = OperatorInfo { Pos = { 220, 20 } }, },
+				HaloGlow = SoftGlow { Inputs = {
+					Input = Input { SourceOp = "Mix", Source = "Output", },
+					Threshold = Input { Value = 0.45, },
+					Gain = Input { Value = 0, Expression = "2.2*sin(pi*Progress.Value)", },
+					XGlowSize = Input { Value = 26.0, },
+					RedScale = Input { Value = 1.08, },
+					GreenScale = Input { Value = 1.0, },
+					BlueScale = Input { Value = 0.92, },
+				}, ViewInfo = OperatorInfo { Pos = { 330, 20 } }, },
+				FlashGain = BrightnessContrast { Inputs = {
+					Input = Input { SourceOp = "HaloGlow", Source = "Output", },
+					Gain = Input { Value = 1, Expression = "1+0.65*sin(pi*Progress.Value)", },
+					Gamma = Input { Value = 1, Expression = "1+0.25*sin(pi*Progress.Value)", },
+				}, ViewInfo = OperatorInfo { Pos = { 430, 20 } }, },
+			},
+		}
+	},
+	ActiveTool = "AEP_OpticalFlash"
+}

@@ -1,0 +1,56 @@
+{
+	Tools = ordered() {
+		AEP_NeonLeak = GroupOperator {
+			Inputs = ordered() {
+				MainInput1 = InstanceInput { SourceOp = "Outgoing", Source = "Input", },
+				MainInput2 = InstanceInput { SourceOp = "Incoming", Source = "Input", },
+			},
+			Outputs = { MainOutput1 = InstanceOutput { SourceOp = "LeakMerge", Source = "Output", } },
+			ViewInfo = GroupInfo { Pos = { 0, 0 } },
+			Tools = ordered() {
+				Progress = LUTLookup { Inputs = { Source = Input { Value = FuID { "Duration" }, }, Curve = Input { Value = FuID { "Easing" }, }, EaseIn = Input { Value = FuID { "Sine" }, }, EaseOut = Input { Value = FuID { "Sine" }, }, Scale = Input { Value = 1, }, Offset = Input { Value = 0, }, }, },
+				Outgoing = Transform { Inputs = { Center = Input { SourceOp = "OutgoingPath", Source = "Value", }, Size = Input { Value = 1.04, }, Edges = Input { Value = 3, }, }, ViewInfo = OperatorInfo { Pos = { 0, 0 } }, },
+				OutgoingPath = XYPath { ShowKeyPoints = false, DrawMode = "ModifyOnly", Inputs = {
+					X = Input { SourceOp = "OutgoingPathX", Source = "Value", },
+					Y = Input { Value = 0.5, },
+				}, },
+				OutgoingPathX = LUTLookup { Inputs = { Source = Input { Value = FuID { "Duration" }, }, Curve = Input { Value = FuID { "Easing" }, }, EaseIn = Input { Value = FuID { "Sine" }, }, EaseOut = Input { Value = FuID { "Sine" }, }, Scale = Input { Value = 0.02, }, Offset = Input { Value = 0.5, }, }, },
+				Incoming = Transform { Inputs = { Center = Input { SourceOp = "IncomingPath", Source = "Value", }, Size = Input { Value = 1.04, }, Edges = Input { Value = 3, }, }, ViewInfo = OperatorInfo { Pos = { 0, 0 } }, },
+				IncomingPath = XYPath { ShowKeyPoints = false, DrawMode = "ModifyOnly", Inputs = {
+					X = Input { SourceOp = "IncomingPathX", Source = "Value", },
+					Y = Input { Value = 0.5, },
+				}, },
+				IncomingPathX = LUTLookup { Inputs = { Source = Input { Value = FuID { "Duration" }, }, Curve = Input { Value = FuID { "Easing" }, }, EaseIn = Input { Value = FuID { "Sine" }, }, EaseOut = Input { Value = FuID { "Sine" }, }, Scale = Input { Value = 0.02, }, Offset = Input { Value = 0.48, }, }, },
+				Mix = Dissolve { Inputs = {
+					Background = Input { SourceOp = "Outgoing", Source = "Output", },
+					Foreground = Input { SourceOp = "Incoming", Source = "Output", },
+					Mix = Input { SourceOp = "Progress", Source = "Value", },
+				}, ViewInfo = OperatorInfo { Pos = { 220, 20 } }, },
+				LeakGlow = SoftGlow { Inputs = {
+					Input = Input { SourceOp = "Mix", Source = "Output", },
+					Threshold = Input { Value = 0.5, },
+					Gain = Input { Value = 0, Expression = "1.35*sin(pi*Progress.Value)", },
+					XGlowSize = Input { Value = 28.0, },
+					RedScale = Input { Value = 1.17, },
+					GreenScale = Input { Value = 0.6, },
+					BlueScale = Input { Value = 1.2, },
+				}, ViewInfo = OperatorInfo { Pos = { 310, 20 } }, },
+				LeakMatte = Background { Inputs = {
+					UseFrameFormatSettings = Input { Value = 1, },
+					TopLeftRed = Input { Value = 0.92, },
+					TopLeftGreen = Input { Value = 0.18, },
+					TopLeftBlue = Input { Value = 0.95, },
+					TopLeftAlpha = Input { Value = 1, },
+				}, ViewInfo = OperatorInfo { Pos = { 220, 80 } }, },
+				LeakMerge = Merge { Inputs = {
+					Background = Input { SourceOp = "LeakGlow", Source = "Output", },
+					Foreground = Input { SourceOp = "LeakMatte", Source = "Output", },
+					ApplyMode = Input { Value = FuID { "Screen" }, },
+					Blend = Input { Value = 0, Expression = "0.86*sin(pi*Progress.Value)", },
+					PerformDepthMerge = Input { Value = 0, },
+				}, ViewInfo = OperatorInfo { Pos = { 330, 20 } }, },
+			},
+		}
+	},
+	ActiveTool = "AEP_NeonLeak"
+}

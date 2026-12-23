@@ -1,6 +1,7 @@
 """Cursor chat brain. The model returns a short creative brief; local tools cut the edit."""
 import base64
 import json
+import math
 import re
 import time
 from pathlib import Path
@@ -8,6 +9,35 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 from .looks import STYLE_NOTES
+from .watch import CAMERA_AXES, MOTIF_VOCAB, PORTAL_HINTS
+
+TREATMENT_LOOKS = {
+    "cyberpunk_neon",
+    "cinema_halation",
+    "dark_trance",
+    "dream_romance",
+    "ember",
+    "ink",
+    "heat",
+    "night",
+    "bloom",
+}
+TREATMENT_FRAMINGS = {"auto", "full", "cinema_235", "dynamic"}
+TREATMENT_VELOCITY_STYLES = {"expressive_u_curve", "dramatic_slowmo", "kinetic_burst", "balanced"}
+TREATMENT_CAMERA_RIGS = {"handheld_drift", "beat_breathe", "locked"}
+SET_PIECE_KINDS = {
+    "luma_portal_dark",
+    "luma_portal_bright",
+    "double_exposure_bridge",
+    "double_exposure",
+    "silhouette_wipe",
+    "motif_montage",
+    "apex_beat_lock",
+    "breath_before_drop",
+    "metaphor_insert",
+}
+_CAMERA_AXIS_SET = set(CAMERA_AXES)
+_PORTAL_HINT_SET = set(PORTAL_HINTS)
 
 ROOT = Path(__file__).resolve().parents[2]
 API = "https://api.cursor.com/v1"
@@ -102,12 +132,125 @@ def _clamp(value, low, high):
     return max(low, min(high, value))
 
 
+def _norm_motifs(items, limit=6):
+    return _norm_tags(items)[:limit]
+
+
+def _norm_camera_axis(value, default="static"):
+    clean = _norm_tag(value)
+    return clean if clean in _CAMERA_AXIS_SET else default
+
+
+def _norm_portal_hint(value, default="none"):
+    clean = _norm_tag(value)
+    return clean if clean in _PORTAL_HINT_SET else default
+
+
+def _norm_apex_t(raw_apex, t, end):
+    lo = float(t)
+    hi = max(lo, float(end))
+    if raw_apex is not None:
+        try:
+            val = float(raw_apex)
+            if math.isfinite(val):
+                return round(_clamp(val, lo, hi), 2)
+        except (TypeError, ValueError):
+            pass
+    return round((lo + hi) * 0.5, 2)
+
+
+def validate_treatment(data):
+    """Validate optional director treatment JSON; return cleaned dict or None."""
+    if not isinstance(data, dict) or not data:
+        return None
+    out = {}
+    look = _norm_tag(data.get("look"))
+    if look in TREATMENT_LOOKS:
+        out["look"] = look
+    framing = _norm_tag(data.get("framing"))
+    if framing in TREATMENT_FRAMINGS:
+        out["framing"] = framing
+    velocity = _norm_tag(data.get("velocity_style"))
+    if velocity in TREATMENT_VELOCITY_STYLES:
+        out["velocity_style"] = velocity
+    rig = _norm_tag(data.get("camera_rig"))
+    if rig in TREATMENT_CAMERA_RIGS:
+        out["camera_rig"] = rig
+
+    raw_pieces = data.get("set_pieces")
+    if isinstance(raw_pieces, (list, tuple)):
+        pieces = []
+        for item in raw_pieces:
+            if not isinstance(item, dict):
+                continue
+            kind = _norm_tag(item.get("kind"))
+            if kind not in SET_PIECE_KINDS:
+                continue
+            piece = {"kind": kind}
+            for key in ("moment_key", "from_moment", "to_moment"):
+                val = str(item.get(key) or "").strip()[:48]
+                if val:
+                    piece[key] = val
+            for key in ("at_time", "target_beat"):
+                raw_num = item.get(key)
+                if raw_num is not None and not isinstance(raw_num, bool):
+                    try:
+                        num = float(raw_num)
+                        if math.isfinite(num) and num >= 0.0:
+                            piece[key] = round(num, 2)
+                    except (TypeError, ValueError):
+                        pass
+            why = str(item.get("why") or "").strip()[:200]
+            if why:
+                piece["why"] = why
+            pieces.append(piece)
+            if len(pieces) >= 16:
+                break
+        if pieces:
+            out["set_pieces"] = pieces
+
+    raw_choreo = data.get("act_choreography")
+    if isinstance(raw_choreo, (list, tuple)):
+        choreo = []
+        for item in raw_choreo:
+            if not isinstance(item, dict):
+                continue
+            raw_act = item.get("act")
+            if isinstance(raw_act, bool) or raw_act is None:
+                continue
+            try:
+                act_idx = int(raw_act)
+            except (TypeError, ValueError):
+                continue
+            if act_idx < 0:
+                continue
+            entry = {"act": act_idx}
+            transitions = _norm_tags(item.get("transitions"))[:6]
+            if transitions:
+                entry["transitions"] = transitions
+            speed_feel = _norm_tag(item.get("speed_feel"))[:32]
+            if speed_feel:
+                entry["speed_feel"] = speed_feel
+            choreo.append(entry)
+            if len(choreo) >= 16:
+                break
+        if choreo:
+            out["act_choreography"] = choreo
+
+    return out or None
+
+
 def watch_prompt(labels):
+    motif_list = ", ".join(MOTIF_VOCAB)
+    axis_list = "|".join(CAMERA_AXES)
+    portal_list = "|".join(PORTAL_HINTS)
     return {
         "task": (
             "Return ONLY JSON: {clips:[{clip:number, part?:number, about:string, cast:string, "
-            "moments:[{from_idx:int, to_idx:int, t:seconds, end:seconds, action:string, "
-            "mood:string, tags:[string], role:'establishing'|'setup'|'build'|'climax'|'payoff'|'breather', "
+            "moments:[{from_idx:int, to_idx:int, t:seconds, end:seconds, apex_t:seconds, action:string, "
+            "mood:string, tags:[string], motifs:[string], "
+            f"camera_axis:'{axis_list}', portal_hint:'{portal_list}', "
+            "role:'establishing'|'setup'|'build'|'climax'|'payoff'|'breather', "
             "importance:0-1, intensity:0-1}]}]}"
         ),
         "rules": [
@@ -116,7 +259,9 @@ def watch_prompt(labels):
             "Match each tile using its idx, tile (R#C#), t, shot_start, and shot_end in clips[].frames. Echo part when present.",
             "This is a genre-agnostic AMV logger. Log EVERY distinct beat: romance/intimacy, emotion, character/establishing, scenery, AND action/violence.",
             "Use exact lowercase snake_case tags when visible — romance/intimacy: kiss, hug, embrace, hand_holding, eye_contact, blush, leaning_in, couple; emotion: smiling, crying, comforting, longing; character/establishing: portrait, close_up, walking, talking, establishing, scenery; action/violence: gun, shooting, violence, blood, fighting, sword, explosion, chase, impact.",
-            "Always set from_idx and to_idx to the first and last tile idx covered by each moment, along with t and end seconds.",
+            "Always set from_idx and to_idx to the first and last tile idx covered by each moment, along with t, end, and apex_t (exact peak seconds inside [t, end], e.g. lips touching or fist connecting).",
+            f"motifs is up to 6 lowercase snake_case visual motifs from: {motif_list}.",
+            f"camera_axis is one of: {axis_list}. portal_hint is one of: {portal_list} (dark_cavity for open mouth/dark void/eyehole zoom-in, bright_blast for white flash/beam/explosion, foreground_wipe for silhouette pass-by, double_exposure_friendly for clean portrait/scenery blend).",
             "about is one concise sentence summarizing the whole clip (or part). cast names who is on screen if visible.",
             "CRITICAL: importance measures emotional/narrative/iconic significance (0 to 1). A kiss, embrace, or tearful smile is 0.90-1.0 even with ZERO motion! A generic establishing walk is 0.30-0.50.",
             "intensity measures kinetic/physical action energy (0 to 1). Gunfire or an explosion is 0.85-1.0; a kiss or quiet stare is 0.15-0.30.",
@@ -143,24 +288,34 @@ def _summarize_tracks(tracks):
         moments = []
         for m_i, m in enumerate(track.get("moments") or [], 1):
             mid = str(m.get("id") or f"m{m_i}")
+            mt = round(float(m.get("t") or 0), 2)
+            mend = round(float(m.get("end") or 0), 2)
             moments.append({
                 "key": f"c{cnum}:{mid}",
-                "t": round(float(m.get("t") or 0), 2),
-                "end": round(float(m.get("end") or 0), 2),
+                "t": mt,
+                "end": mend,
+                "apex_t": _norm_apex_t(m.get("apex_t"), mt, mend),
                 "action": str(m.get("action") or "")[:160],
                 "mood": str(m.get("mood") or "neutral"),
                 "tags": list(m.get("tags") or []),
+                "motifs": _norm_motifs(m.get("motifs")),
+                "camera_axis": _norm_camera_axis(m.get("camera_axis"), "static"),
+                "portal_hint": _norm_portal_hint(m.get("portal_hint"), "none"),
                 "role": str(m.get("role") or "build"),
                 "importance": round(float(m.get("importance") or 0.5), 2),
                 "intensity": round(float(m.get("intensity") or 0.5), 2),
             })
-        summary.append({
+        item = {
             "clip": cnum,
             "seconds": round(float(track.get("seconds") or 0), 2),
             "about": str(track.get("about") or "")[:240],
             "cast": str(track.get("cast") or "")[:120],
             "moments": moments,
-        })
+        }
+        portals = (track.get("card") or {}).get("portals")
+        if isinstance(portals, (list, tuple)) and portals:
+            item["portals"] = list(portals)[:20]
+        summary.append(item)
     return summary
 
 
@@ -190,7 +345,14 @@ def brief_prompt(note, tracks, phrases, climax, style="flow"):
             "acts:[{start:sec, end:sec, goal:string, want_moods:[string], want_tags:[string], "
             "allow_avoid:boolean, prefer_moments:[string], must_include:[string], anchor_at:sec|null}], "
             "moment_scores:{'cX:mY':{fit:-1..1, role:string, why:string}}, "
-            "missing_anchor:{query:string, suspect_clips:[int]}|null}"
+            "missing_anchor:{query:string, suspect_clips:[int]}|null, "
+            "treatment?:{look:'cyberpunk_neon'|'cinema_halation'|'dark_trance'|'dream_romance'|'ember'|'ink'|'heat'|'night'|'bloom', "
+            "framing:'auto'|'full'|'cinema_235'|'dynamic', "
+            "velocity_style:'expressive_u_curve'|'dramatic_slowmo'|'kinetic_burst'|'balanced', "
+            "camera_rig:'handheld_drift'|'beat_breathe'|'locked', "
+            "set_pieces:[{kind:'luma_portal_dark'|'luma_portal_bright'|'double_exposure_bridge'|'motif_montage'|'apex_beat_lock'|'breath_before_drop'|'metaphor_insert', "
+            "moment_key?:string, from_moment?:string, to_moment?:string, at_time?:sec, target_beat?:sec, why?:string}], "
+            "act_choreography:[{act:int, transitions:[string], speed_feel:string}]}}"
         ),
         "rules": [
             "Do not edit files, run commands, or use tools. Reply with JSON only.",
@@ -200,6 +362,7 @@ def brief_prompt(note, tracks, phrases, climax, style="flow"):
             "Set pacing to 'emotional' for romantic/tender/sad edits, 'kinetic' for action/hype edits, or 'balanced' otherwise.",
             "Reserve the best climax moment key(s) in the climax act's must_include list with anchor_at equal to climax.peak_at so the climax shot is NOT wasted early.",
             "Score every relevant moment in moment_scores with fit from -1.0 (off-theme/violent in romantic edit) to +1.0 (iconic on-theme).",
+            "Optionally include a treatment object specifying look, framing, velocity_style, camera_rig, set_pieces (using portal_hint, motifs, apex_t, and clip portals), and act_choreography.",
             "CRITICAL: If the director explicitly requests a specific anchor moment (e.g., 'kiss') that does NOT appear in ANY logged moment yet, populate missing_anchor with {query: 'kiss', suspect_clips: [top 1-2 clip numbers most likely to contain it]}. Otherwise set missing_anchor to null.",
         ],
     }
@@ -298,6 +461,7 @@ def _validate_brief(data, climax, model_name="grok"):
         "acts": acts,
         "moment_scores": moment_scores,
         "missing_anchor": missing,
+        "treatment": validate_treatment(data.get("treatment")),
         "source": model_name,
     }
 
@@ -315,18 +479,25 @@ def plan_brief(note, tracks, phrases, climax, style="flow"):
 
 
 def find_moment_prompt(query, labels):
+    motif_list = ", ".join(MOTIF_VOCAB)
+    axis_list = "|".join(CAMERA_AXES)
+    portal_list = "|".join(PORTAL_HINTS)
     return {
         "query": str(query or "").strip()[:120],
         "task": (
             "Return ONLY JSON: {hits:[{clip:number, from_idx:int, to_idx:int, t:seconds, end:seconds, "
-            "action:string, mood:string, tags:[string], role:'climax'|'payoff'|'build'|'setup', "
-            "importance:0-1, intensity:0-1}]}"
+            "apex_t:seconds, action:string, mood:string, tags:[string], motifs:[string], "
+            f"camera_axis:'{axis_list}', portal_hint:'{portal_list}', "
+            "role:'climax'|'payoff'|'build'|'setup', importance:0-1, intensity:0-1}]}"
         ),
         "rules": [
             "Do not edit files, run commands, or use tools. Reply with JSON only.",
             "Each attached image is a fine-grained contact sheet for one suspect clip. Tiles have thin white borders, read left to right, top to bottom.",
             "Find the exact moment matching query (for example a kiss, hug, or specific action). Do not guess if it is genuinely absent — return hits:[] instead.",
             "Set from_idx and to_idx to the exact first and last tile idx where the moment occurs, using clips[].frames for timestamps.",
+            "Set apex_t to the exact peak seconds inside [t, end] (e.g. exact frame lips touch or fist connects).",
+            f"Include up to 6 lowercase snake_case motifs from: {motif_list}.",
+            f"camera_axis is one of: {axis_list}. portal_hint is one of: {portal_list}.",
             "For an iconic requested moment (like a kiss), set importance to 0.95-1.0 and intensity according to actual motion (e.g., 0.25 for a kiss).",
             "Include lowercase snake_case tags describing what is visible (e.g. kiss, embrace, close_up, couple).",
         ],
@@ -352,13 +523,20 @@ def find_moment(images, query, labels):
             end = round(float(item.get("end", t + 0.5) or (t + 0.5)), 2)
         except (TypeError, ValueError):
             continue
+        if end < t:
+            end = t
+        apex_t = _norm_apex_t(item.get("apex_t"), t, end)
         hit = {
             "clip": cnum,
             "t": t,
             "end": end,
+            "apex_t": apex_t,
             "action": str(item.get("action") or query)[:200],
             "mood": _norm_tag(item.get("mood")) or "intimate",
             "tags": _norm_tags(item.get("tags")),
+            "motifs": _norm_motifs(item.get("motifs")),
+            "camera_axis": _norm_camera_axis(item.get("camera_axis"), "static"),
+            "portal_hint": _norm_portal_hint(item.get("portal_hint"), "none"),
             "role": _norm_tag(item.get("role")) or "climax",
             "importance": round(_clamp(float(item.get("importance", 0.95) or 0.95), 0.0, 1.0), 2),
             "intensity": round(_clamp(float(item.get("intensity", 0.3) or 0.3), 0.0, 1.0), 2),
@@ -487,7 +665,8 @@ def judge_prompt(plan, issues):
         "rules": [
             "Do not edit files, run commands, or use tools. Reply with JSON only.",
             "You are watching the finished AMV. The attached image is a contact sheet of frames sampled across the cut.",
-            "Flag a join that stays inside the same source clip, a transition with no new shot, repeated footage, black frames, or a cut that makes no story sense.",
+            "Flag a join that stays inside the same source clip, a transition with no new shot, repeated footage, a fully black picture, or a cut that makes no story sense.",
+            "Cinema letterbox bars at the top and bottom are intentional. Do not treat those bars as black frames.",
             "repair is true when any of those problems are visible.",
         ],
         "plan": plan,

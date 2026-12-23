@@ -1,0 +1,20 @@
+{
+	Tools = ordered() {
+		AEP_HandheldDrift = GroupOperator {
+			Inputs = ordered() {
+				MainInput1 = InstanceInput { SourceOp = "Drift", Source = "Input", },
+			},
+			Outputs = { MainOutput1 = InstanceOutput { SourceOp = "Drift", Source = "Output", } },
+			ViewInfo = GroupInfo { Pos = { 0, 0 } },
+			Tools = ordered() {
+				Drift = Transform { Inputs = {
+					Size = Input { Value = 1.03, },
+					Center = Input { Value = { 0.5, 0.5 }, Expression = "Point(0.5 + 0.006*math.sin(time*0.17) + 0.0025*math.sin(time*0.41), 0.5 + 0.005*math.cos(time*0.23) + 0.002*math.sin(time*0.37))", },
+					Angle = Input { Value = 0, Expression = "0.35*math.sin(time*0.19)", },
+					Edges = Input { Value = 3, },
+				}, ViewInfo = OperatorInfo { Pos = { 0, 0 } }, },
+			},
+		}
+	},
+	ActiveTool = "AEP_HandheldDrift"
+}

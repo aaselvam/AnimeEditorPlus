@@ -8,14 +8,16 @@ The companion never imports an audio package. The UI decodes the song in the bro
 
 `RATE` is 12000. `HOP` is 10 ms.
 
-`features` runs two one-pole filters and writes energy, flux, and bass level on that 10 ms grid. `analyze` then:
+`features` runs two one-pole filters and writes energy, flux, and bass level on that 10 ms grid. `band_features` computes the same legacy curves plus four cascaded one-pole RMS bands (`sub_bass`, `low_mid`, `snare_mid`, `high_air`). `analyze` then:
 
 1. Picks multi-band flux peaks above a local floor, and smooths `bass_level` across 40 ms (`smooth_box`) before kick onset detection so sustained 25–50 Hz sub-bass notes in bass-boosted tracks don't alias into false ripple kicks
 2. Detects macro crescendo/drop impact fronts directly from multi-scale RMS energy contrast (`detect_drops`)
-3. Refines the beat period to sub-hop precision (via 8-beat / 4-beat harmonics) and runs a global Ellis-style dynamic-programming beat tracker so quiet breakdowns and pre-drop silences never cause half-beat phase drift
-4. Snaps beats onto nearby kicks (`±30 ms`), measures flux in a `±30 ms` window, lifts genuine transients in brickwalled choruses, and boosts accent on detected drops
-5. Aligns downbeats every four beats using both accents and detected drops
-6. Returns beats as `(seconds, energy, accent)`, plus `kicks`, `downbeats`, `drops`, and `bpm`
+3. Detects snare/clap hits (`detect_snares`), high-air riser sweeps and breath windows (`detect_risers_and_breaths`), and half/quarter-beat micro-rhythm targets (`build_sub_beats`)
+4. Refines the beat period to sub-hop precision (via 8-beat / 4-beat harmonics) and runs a global Ellis-style dynamic-programming beat tracker so quiet breakdowns and pre-drop silences never cause half-beat phase drift
+5. Snaps beats onto nearby kicks (`±30 ms`), measures flux in a `±30 ms` window, lifts genuine transients in brickwalled choruses, and boosts accent on detected drops
+6. Aligns downbeats every four beats using both accents and detected drops
+7. Computes a 24 fps beat-reactive `pulse_envelope`
+8. Returns beats as `(seconds, energy, accent)`, plus `kicks`, `downbeats`, `drops`, `snares`, `risers`, `sub_beats`, `pulse_envelope`, and `bpm`
 
 A song shorter than 15 seconds, or a song without enough distinct beats, is rejected.
 
@@ -30,7 +32,7 @@ A song shorter than 15 seconds, or a song without enough distinct beats, is reje
 - `ride`: sustained high-energy chorus favoring continuous hero sakuga ride-outs (`3.6–7.0s`)
 - `breather`: local energy dip favoring steady holds (`2.0–3.8s`)
 
-An anti-monotony contrast pass guarantees both `flurry` and `ride` phrases (and breaks 3-in-a-row identical runs) even on flat wall-of-sound tracks. `phrase_at(phrases, when)` looks up the active phrase for any timeline timestamp.
+An anti-monotony contrast pass guarantees both `flurry` and `ride` phrases (and breaks 3-in-a-row identical runs) even on flat wall-of-sound tracks. When `risers` are provided, phrases also carry `has_riser` and `breath_window` flags to cue riser accelerations, pre-drop breaths, and micro-bridges. `phrase_at(phrases, when)` looks up the active phrase for any timeline timestamp.
 
 ## Waveform markers
 

@@ -40,7 +40,7 @@
           <div class="row transport">
             <div class="inline"><button id="listen" disabled aria-label="Play selected section"><svg><use href="#play"/></svg></button>
               <output id="interval">0:00 – 0:30</output>
-              <span class="wave-legend" id="waveLegend" hidden><i class="sw-beat"></i>Strong beat<i class="sw-drop"></i>Beat drop</span></div>
+              <span class="wave-legend" id="waveLegend" hidden><i class="sw-beat"></i>Strong beat<i class="sw-drop"></i>Beat drop<i class="sw-riser"></i>Riser/breath</span></div>
             <button class="ghost" id="suggest" disabled><svg><use href="#spark"/></svg>Find highlight</button>
           </div>
         </section>
@@ -59,7 +59,7 @@
             <small id="folderPath"></small>
           </div>
           <div id="empty"><svg><use href="#film"/></svg><strong>Add footage to your edit</strong>
-            <p>Load ready clips to use footage that already has a description and embeddings.<br>
+            <p>Load ready clips to use described clips with a playable file.<br>
               Choose a folder only for new footage, or download a Sakugabooru batch.<br>
               <span id="resNote">720p minimum · 1080p preferred</span></p></div>
           <div id="clips"></div>
@@ -82,6 +82,36 @@
             <option value="zoom">Zoom through</option>
             <option value="whip">Whip blur</option>
             <option value="mix">All techniques</option>
+          </select>
+        </div>
+        <div class="field"><label for="look">Look / Filter</label>
+          <select id="look">
+            <option value="auto" selected>Auto from mood/style</option>
+            <option value="cyberpunk_neon">Cyberpunk Neon</option>
+            <option value="cinema_halation">Cinema Halation</option>
+            <option value="dark_trance">Dark Trance</option>
+            <option value="dream_romance">Dream Romance</option>
+            <option value="ember">Ember</option>
+            <option value="ink">Ink</option>
+            <option value="heat">Heat</option>
+            <option value="night">Night</option>
+            <option value="bloom">Bloom</option>
+            <option value="native">Native / None</option>
+          </select>
+        </div>
+        <div class="field"><label for="framing">Framing</label>
+          <select id="framing">
+            <option value="auto" selected>Auto</option>
+            <option value="full">Full 16:9</option>
+            <option value="cinema_235">Cinema 2.35:1</option>
+            <option value="dynamic">Dynamic Bars</option>
+          </select>
+        </div>
+        <div class="field"><label for="fxIntensity">FX intensity</label>
+          <select id="fxIntensity">
+            <option value="subtle">Subtle</option>
+            <option value="balanced" selected>Balanced</option>
+            <option value="bold">Bold</option>
           </select>
         </div>
         <div class="field"><label for="direction">Director note <small>this is the cut</small></label>

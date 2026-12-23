@@ -1,0 +1,35 @@
+{
+	Tools = ordered() {
+		AEP_DoubleExposure = GroupOperator {
+			Inputs = ordered() {
+				MainInput1 = InstanceInput { SourceOp = "LayerA", Source = "Input", },
+				MainInput2 = InstanceInput { SourceOp = "LayerB", Source = "Input", },
+			},
+			Outputs = { MainOutput1 = InstanceOutput { SourceOp = "DoubleBlend", Source = "Output", } },
+			ViewInfo = GroupInfo { Pos = { 0, 0 } },
+			Tools = ordered() {
+				Progress = LUTLookup { Inputs = { Source = Input { Value = FuID { "Duration" }, }, Curve = Input { Value = FuID { "Easing" }, }, EaseIn = Input { Value = FuID { "Sine" }, }, EaseOut = Input { Value = FuID { "Sine" }, }, Scale = Input { Value = 1, }, Offset = Input { Value = 0, }, }, },
+				LayerA = Transform { Inputs = { Center = Input { SourceOp = "LayerAPath", Source = "Value", }, Size = Input { Value = 1.03, }, Edges = Input { Value = 3, }, }, ViewInfo = OperatorInfo { Pos = { 0, 0 } }, },
+				LayerAPath = XYPath { ShowKeyPoints = false, DrawMode = "ModifyOnly", Inputs = {
+					X = Input { SourceOp = "LayerAPathX", Source = "Value", },
+					Y = Input { Value = 0.5, },
+				}, },
+				LayerAPathX = LUTLookup { Inputs = { Source = Input { Value = FuID { "Duration" }, }, Curve = Input { Value = FuID { "Easing" }, }, EaseIn = Input { Value = FuID { "Sine" }, }, EaseOut = Input { Value = FuID { "Sine" }, }, Scale = Input { Value = 0.015, }, Offset = Input { Value = 0.5, }, }, },
+				LayerB = Transform { Inputs = { Center = Input { SourceOp = "LayerBPath", Source = "Value", }, Size = Input { Value = 1.03, }, Edges = Input { Value = 3, }, }, ViewInfo = OperatorInfo { Pos = { 0, 0 } }, },
+				LayerBPath = XYPath { ShowKeyPoints = false, DrawMode = "ModifyOnly", Inputs = {
+					X = Input { SourceOp = "LayerBPathX", Source = "Value", },
+					Y = Input { Value = 0.5, },
+				}, },
+				LayerBPathX = LUTLookup { Inputs = { Source = Input { Value = FuID { "Duration" }, }, Curve = Input { Value = FuID { "Easing" }, }, EaseIn = Input { Value = FuID { "Sine" }, }, EaseOut = Input { Value = FuID { "Sine" }, }, Scale = Input { Value = 0.015, }, Offset = Input { Value = 0.485, }, }, },
+				DoubleBlend = Merge { Inputs = {
+					Background = Input { SourceOp = "LayerA", Source = "Output", },
+					Foreground = Input { SourceOp = "LayerB", Source = "Output", },
+					ApplyMode = Input { Value = FuID { "Screen" }, },
+					Blend = Input { Value = 0, Expression = "0.85*sin(pi*Progress.Value)", },
+					PerformDepthMerge = Input { Value = 0, },
+				}, ViewInfo = OperatorInfo { Pos = { 160, 20 } }, },
+			},
+		}
+	},
+	ActiveTool = "AEP_DoubleExposure"
+}

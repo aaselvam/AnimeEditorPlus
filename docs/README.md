@@ -14,6 +14,7 @@ The root [README.md](../README.md) is the user guide: install, make an edit, imp
 | [resource-limits.md](resource-limits.md) | You start the app, FFmpeg, or CLIP |
 | [agent-guide.md](agent-guide.md) | You are an agent working in this repo |
 | [data-layout.md](data-layout.md) | You touch songs, footage, library caches, or scratch |
+| [creative-xfactor-plan.md](creative-xfactor-plan.md) | You are implementing the phased Creative "X-Factor" roadmap |
 
 ## Parts of the application
 

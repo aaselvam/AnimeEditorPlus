@@ -31,7 +31,7 @@ Documents/animeeditorplus_projects/
   work/                   scratch. Safe to delete
 ```
 
-A clip is **ready** when `library/index.json` has its description and `library/<id>/embed.json` has handle vectors. Ready clips are reused. They are not imported or described again.
+A clip is **ready** when it has a description and a playable file. Embeddings remain optional and improve join matching after `encode_embeddings.py`. Ready clips are reused. They are not imported or described again.
 
 ## Start
 
@@ -47,7 +47,7 @@ The process is capped at 2 GB of RAM, 25% of the CPU, two worker threads, and no
 
 1. **Choose song** or drop a file onto the soundtrack panel. Use MP3 or WAV for best compatibility (15 seconds to 20 minutes, up to 250 MB). Analysis runs on your computer. Cuts and transitions lock to detected beats and kicks.
 2. Pick a duration, starting at 30 seconds by default. **Find highlight** selects a high-energy section. Drag the highlighted region or enter the start time in seconds to override it.
-3. Click **Load ready clips** to add every clip that already has a description and embeddings. This does not scan source files or write new descriptions. The yutapon cubes set is the ready set, and it is under 720p; loading it does not require the low-res toggle.
+3. Click **Load ready clips** to add every clip that already has a description and a playable file. This does not scan source files or write new descriptions. The yutapon cubes set is the ready set, and it is under 720p; loading it does not require the low-res toggle.
 4. **Choose folder** only for footage that is not ready yet. Turn on **Allow low-res clips** for sources under 720p. A clip is described once, then reused until the source file size changes. **Add files** and dropping videos still work.
 5. Pick a **Flow style** and check the clips you want to use.
 6. Write a **director note** when you know the cut. That note is the edit: logo, then the computer guy, then the fight. The director follows that order and uses a hard cut when the picture continues. When two shots do not match, a directional blur sells the speed, including a left-to-right smear into a body moving the other way. The note is a short assignment. The model can look up handles and how two frames join, instead of receiving every clip in one dump.

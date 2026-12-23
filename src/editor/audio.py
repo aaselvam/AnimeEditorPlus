@@ -1,9 +1,13 @@
 """Music analysis on 12 kHz mono PCM. Feature and beat times use a 10 ms grid."""
-from math import log1p, sqrt
+from math import exp, log, log1p, pi, sqrt
 from statistics import median
 
 RATE = 12000
 HOP = RATE // 100
+
+_ALPHA_SUB = 1.0 - exp(-2.0 * pi * 120.0 / RATE)
+_ALPHA_LMID = 1.0 - exp(-2.0 * pi * 600.0 / RATE)
+_ALPHA_SMID = 1.0 - exp(-2.0 * pi * 2800.0 / RATE)
 
 
 def features(samples):
@@ -25,6 +29,78 @@ def features(samples):
         bass_level.append(sqrt(b / HOP))
         previous = levels
     return energy, flux, bass_level
+
+
+def band_features(samples):
+    """Compute legacy (energy, flux, bass_level) plus 4-band cascaded one-pole RMS curves.
+
+    Bands on 12 kHz mono audio (10 ms hop):
+      - sub_bass  (< ~120 Hz):     kick & 808 body (2-pole LP)
+      - low_mid   (~120-600 Hz):   vocal body / warm pad (1-pole HP -> 1-pole LP)
+      - snare_mid (~600-2800 Hz):  snare snap, clap crack, brass stabs (2-pole HP -> 1-pole LP)
+      - high_air  (> ~2800 Hz):    hi-hats, cymbals, riser sweeps (2-pole HP)
+    """
+    bass = low = 0.0
+    previous = [0.0] * 3
+    sub1 = sub2 = lm1 = 0.0
+    sh_lp1 = sh_lp2 = sm_lp = 0.0
+    ha_lp1 = ha_lp2 = 0.0
+    a_sub, a_lmid, a_smid = _ALPHA_SUB, _ALPHA_LMID, _ALPHA_SMID
+
+    energy, flux, bass_level = [], [], []
+    sub_bass, low_mid, snare_mid, high_air = [], [], [], []
+
+    for pos in range(0, len(samples) - HOP + 1, HOP):
+        b = m = h = 0.0
+        sb = lm = sm = ha = 0.0
+        for sample in samples[pos:pos + HOP]:
+            bass += .075 * (sample - bass)
+            low += .6 * (sample - low)
+            b += bass * bass
+            md = low - bass
+            m += md * md
+            hd = sample - low
+            h += hd * hd
+
+            sub1 += a_sub * (sample - sub1)
+            sub2 += a_sub * (sub1 - sub2)
+            sb += sub2 * sub2
+
+            lm_in = sample - sub1
+            lm1 += a_lmid * (lm_in - lm1)
+            lm += lm1 * lm1
+
+            sh_lp1 += a_lmid * (sample - sh_lp1)
+            sh_hp1 = sample - sh_lp1
+            sh_lp2 += a_lmid * (sh_hp1 - sh_lp2)
+            sh_hp2 = sh_hp1 - sh_lp2
+            sm_lp += a_smid * (sh_hp2 - sm_lp)
+            sm += sm_lp * sm_lp
+
+            ha_lp1 += a_smid * (sample - ha_lp1)
+            ha_hp1 = sample - ha_lp1
+            ha_lp2 += a_smid * (ha_hp1 - ha_lp2)
+            ha_hp2 = ha_hp1 - ha_lp2
+            ha += ha_hp2 * ha_hp2
+
+        levels = [log1p(200 * sqrt(x / HOP)) for x in (b, m, h)]
+        energy.append(sqrt((b + m + h) / HOP))
+        flux.append(sum(max(0, a - p) for a, p in zip(levels, previous)))
+        bass_level.append(sqrt(b / HOP))
+        previous = levels
+
+        sub_bass.append(sqrt(sb / HOP))
+        low_mid.append(sqrt(lm / HOP))
+        snare_mid.append(sqrt(sm / HOP))
+        high_air.append(sqrt(ha / HOP))
+
+    bands = {
+        "sub_bass": sub_bass,
+        "low_mid": low_mid,
+        "snare_mid": snare_mid,
+        "high_air": high_air,
+    }
+    return energy, flux, bass_level, bands
 
 
 def smooth_box(values, width=4):
@@ -149,8 +225,420 @@ def detect_drops(energy):
     ]
 
 
+def _prefix_sum(values):
+    pref = [0.0] * (len(values) + 1)
+    acc = 0.0
+    for i, val in enumerate(values):
+        acc += val
+        pref[i + 1] = acc
+    return pref
+
+
+def _pref_avg(pref, a, b):
+    n = len(pref) - 1
+    if n <= 0:
+        return 0.0
+    a = max(0, a)
+    b = min(n, b)
+    if b <= a:
+        return 0.0
+    return (pref[b] - pref[a]) / (b - a)
+
+
+def detect_snares(bands, kicks, kick_peaks, kick_scale, beats=None, downbeats=None):
+    """Detect snare/clap backbeats from snare_mid + 0.5 * high_air spectral flux."""
+    snare_mid = (bands or {}).get("snare_mid") or []
+    high_air = (bands or {}).get("high_air") or []
+    sub_bass = (bands or {}).get("sub_bass") or []
+    n = min(len(snare_mid), len(high_air))
+    if n < 20:
+        return []
+
+    raw_snare = [snare_mid[i] + 0.5 * high_air[i] for i in range(n)]
+    snare_env = [log1p(100.0 * v) for v in raw_snare]
+    snare_flux = onset_curve(snare_env)
+    snare_peaks = peak_strengths(snare_flux, 1.5, 0.08)
+    cand_hops = spaced_peaks(snare_peaks, 10)
+    if not cand_hops:
+        return []
+
+    sorted_raw = sorted(raw_snare)
+    raw_p90 = sorted_raw[int(len(sorted_raw) * 0.90)]
+    raw_floor = max(0.004, 0.08 * raw_p90)
+
+    filtered = [
+        i for i in cand_hops
+        if max(raw_snare[i:min(n, i + 3)]) >= raw_floor
+    ]
+    if not filtered:
+        return []
+
+    strong_kicks = [
+        k for k in (kicks or [])
+        if 0 <= k < len(kick_peaks) and kick_peaks[k] >= 0.45 * max(1e-6, kick_scale)
+    ]
+
+    # Estimate peak scale primarily from non-kick-dominated snare transients.
+    clean_vals = []
+    for i in filtered:
+        snare_loc = max(raw_snare[max(0, i - 1):min(n, i + 3)])
+        if sub_bass:
+            sub_loc = max(sub_bass[max(0, i - 1):min(len(sub_bass), i + 4)])
+        else:
+            sub_loc = 0.0
+        if snare_loc >= 0.25 * sub_loc:
+            clean_vals.append(snare_peaks[i])
+    scale_src = clean_vals if clean_vals else [snare_peaks[i] for i in filtered]
+    scale_src.sort(reverse=True)
+    min_scale = 0.25 if clean_vals else 1.0
+    snare_scale = max(min_scale, scale_src[max(0, len(scale_src) // 10)])
+
+    # Identify backbeat hops (beats 2 and 4 relative to downbeats).
+    backbeat_hops = []
+    if beats and downbeats:
+        down_hops = [round(float(d) * 100) for d in downbeats]
+        beat_hops = [round(float(b[0]) * 100) for b in beats]
+        down_indices = [
+            idx for idx, bh in enumerate(beat_hops)
+            if any(abs(bh - dh) <= 6 for dh in down_hops)
+        ]
+        if down_indices:
+            phase = down_indices[0] % 4
+            backbeat_hops = [
+                bh for idx, bh in enumerate(beat_hops)
+                if (idx - phase) % 4 in (1, 3)
+            ]
+    elif downbeats and len(downbeats) >= 2:
+        for d1, d2 in zip(downbeats, downbeats[1:]):
+            bar = float(d2) - float(d1)
+            if 0.8 <= bar <= 5.0:
+                backbeat_hops.append(round((float(d1) + 0.25 * bar) * 100))
+                backbeat_hops.append(round((float(d1) + 0.75 * bar) * 100))
+
+    snares = []
+    for i in filtered:
+        is_kick_echo = False
+        for k in strong_kicks:
+            if abs(i - k) <= 3:
+                sub_loc = max(sub_bass[max(0, k - 1):min(len(sub_bass), k + 4)]) if sub_bass else 0.0
+                snare_loc = max(raw_snare[max(0, i - 1):min(n, i + 3)])
+                if snare_loc < 0.25 * sub_loc and not (
+                    snare_loc >= 0.15 * sub_loc
+                    and snare_peaks[i] >= 1.5
+                    and snare_peaks[i] >= 0.70 * snare_scale
+                ):
+                    is_kick_echo = True
+                    break
+        if is_kick_echo:
+            continue
+
+        strength = min(1.0, snare_peaks[i] / snare_scale)
+        if backbeat_hops and any(abs(i - bh) <= 6 for bh in backbeat_hops):
+            strength = min(1.0, strength * 1.18)
+        if strength >= 0.20:
+            snares.append((round(i / 100.0, 2), round(strength, 3)))
+
+    snares.sort()
+    return snares
+
+
+def detect_risers_and_breaths(energy, high_air, low_mid, drops, hop_s=0.01):
+    """Detect pre-drop risers and silence/breath pockets preceding each macro drop."""
+    if not energy or not drops:
+        return []
+    hop_s = max(1e-4, float(hop_s))
+    n = len(energy)
+    e_pref = _prefix_sum(energy)
+    ha_list = list(high_air) if high_air is not None else [0.0] * n
+    lm_list = list(low_mid) if low_mid is not None else [0.0] * n
+    if len(ha_list) < n:
+        ha_list.extend([0.0] * (n - len(ha_list)))
+    if len(lm_list) < n:
+        lm_list.extend([0.0] * (n - len(lm_list)))
+    ha_pref = _prefix_sum(ha_list)
+    lm_pref = _prefix_sum(lm_list)
+
+    # Light 3-hop smoothing suppresses single-hop zero-crossings during breath detection.
+    e_sm = smooth_box(energy, 3)
+
+    min_breath_hops = max(1, int(round(0.12 / hop_s)))
+    max_breath_hops = max(min_breath_hops, int(round(0.65 / hop_s)))
+    max_gap_to_drop = int(round(0.18 / hop_s))
+    post_hops = max(1, int(round(0.80 / hop_s)))
+    win_hops = max(1, int(round(4.00 / hop_s)))
+    step_hops = max(1, int(round(0.10 / hop_s)))
+    avg_half = max(1, int(round(0.15 / hop_s)))
+
+    def _find_riser(ch_pref, win_start, riser_end):
+        span_total = riser_end - win_start
+        min_span = max(step_hops * 4, int(round(0.45 / hop_s)))
+        if span_total < min_span:
+            return None
+        pts_i = list(range(win_start, riser_end + 1, step_hops))
+        if pts_i[-1] != riser_end:
+            pts_i.append(riser_end)
+        if len(pts_i) < 5:
+            return None
+        vals = [_pref_avg(ch_pref, idx - avg_half, idx + avg_half) for idx in pts_i]
+        ch_max = max(vals)
+        if ch_max <= 1e-6:
+            return None
+
+        best = None
+        m = len(pts_i)
+        for s_k in range(m - 4):
+            xs = [pts_i[k] * hop_s for k in range(s_k, m)]
+            ys = vals[s_k:]
+            k_len = len(ys)
+            y_head = sum(ys[:min(2, k_len)]) / min(2, k_len)
+            y_tail = sum(ys[-min(2, k_len):]) / min(2, k_len)
+            lift = (y_tail - y_head) / ch_max
+            if lift < 0.22:
+                continue
+            mean_x = sum(xs) / k_len
+            mean_y = sum(ys) / k_len
+            num = sum((x - mean_x) * (y - mean_y) for x, y in zip(xs, ys))
+            den_x = sum((x - mean_x) ** 2 for x in xs)
+            den_y = sum((y - mean_y) ** 2 for y in ys)
+            if den_x <= 1e-12 or den_y <= 1e-12:
+                continue
+            r = num / sqrt(den_x * den_y)
+            if r < 0.55:
+                continue
+            score = lift * (r * r)
+            if best is None or score > best[0]:
+                best = (score, pts_i[s_k] * hop_s)
+        return best
+
+    risers = []
+    for item in drops:
+        try:
+            d_t = float(item[0])
+            d_str = float(item[1]) if len(item) > 1 else 1.0
+        except (TypeError, ValueError, IndexError):
+            continue
+        d_idx = int(round(d_t / hop_s))
+        if d_idx <= 0 or d_idx >= n:
+            continue
+
+        post_drop_rms = _pref_avg(e_pref, d_idx, min(n, d_idx + post_hops))
+        if post_drop_rms <= 1e-6:
+            continue
+
+        # Detect pre-drop silence/breath pocket ending within 0.18s of d_t.
+        thresh = 0.38 * post_drop_rms
+        breath_start = None
+        breath_end = None
+        breath_depth = 0.0
+        b_start_idx = None
+
+        scan_lo = max(0, d_idx - max_breath_hops - max_gap_to_drop - 10)
+        idx = d_idx - 1
+        while idx >= scan_lo and d_idx - (idx + 1) <= max_gap_to_drop:
+            if e_sm[idx] < thresh:
+                run_end = idx + 1
+                while idx >= 0 and e_sm[idx] < thresh:
+                    idx -= 1
+                run_start = idx + 1
+                # Use raw energy edges inside the smoothed dip for crisp timing.
+                while run_end < d_idx and energy[run_end] < thresh:
+                    run_end += 1
+                while run_start > 0 and energy[run_start - 1] < thresh:
+                    run_start -= 1
+                run_len = run_end - run_start
+                if (
+                    min_breath_hops <= run_len <= max_breath_hops
+                    and 0 <= d_idx - run_end <= max_gap_to_drop
+                ):
+                    b_rms = _pref_avg(e_pref, run_start, run_end)
+                    breath_start = round(run_start * hop_s, 3)
+                    breath_end = round(run_end * hop_s, 3)
+                    breath_depth = round(max(0.0, min(1.0, 1.0 - b_rms / post_drop_rms)), 3)
+                    b_start_idx = run_start
+                    break
+                if run_len > max_breath_hops:
+                    break
+            else:
+                idx -= 1
+
+        # Detect rising slope into the drop (stopping before any breath silence).
+        win_start = max(0, d_idx - win_hops)
+        riser_end = b_start_idx if b_start_idx is not None else d_idx
+        best_riser = None
+        for ch_pref in (ha_pref, lm_pref, e_pref):
+            cand = _find_riser(ch_pref, win_start, riser_end)
+            if cand is not None and (best_riser is None or cand[0] > best_riser[0]):
+                best_riser = cand
+
+        has_slope = best_riser is not None and best_riser[0] >= 0.14
+        if has_slope or breath_start is not None:
+            if has_slope:
+                r_start = round(best_riser[1], 3)
+                slope_norm = min(1.0, best_riser[0] / 0.65)
+                strength = min(1.0, 0.55 * slope_norm + 0.30 * min(1.0, d_str) + 0.15 * breath_depth)
+            else:
+                r_start = breath_start
+                strength = min(1.0, 0.60 * breath_depth + 0.25 * min(1.0, d_str))
+            risers.append({
+                "start": r_start,
+                "drop": round(d_t, 2),
+                "breath_start": breath_start,
+                "breath_end": breath_end,
+                "breath_depth": breath_depth,
+                "strength": round(max(0.0, strength), 3),
+            })
+
+    risers.sort(key=lambda r: r["drop"])
+    return risers
+
+
+def build_sub_beats(beats, kicks=None, snares=None):
+    """Build sorted, deduplicated rhythmic grid combining beats, snares, kicks, and 8ths."""
+    events = []
+    beat_list = sorted(beats or [], key=lambda b: float(b[0]))
+    kick_list = [(float(t), float(s)) for t, s in (kicks or [])]
+    snare_list = [(float(t), float(s)) for t, s in (snares or [])]
+
+    strong_snaps = [(t, s) for t, s in snare_list if s >= 0.45]
+    strong_snaps.extend((t, s) for t, s in kick_list if s >= 0.45)
+
+    for b in beat_list:
+        bt = float(b[0])
+        acc = float(b[2]) if len(b) > 2 else 0.6
+        events.append({"t": round(bt, 2), "kind": "beat", "strength": round(max(0.0, min(1.0, acc)), 3)})
+
+    for st, ss in snare_list:
+        events.append({"t": round(st, 2), "kind": "snare", "strength": round(max(0.0, min(1.0, ss)), 3)})
+
+    for kt, ks in kick_list:
+        events.append({"t": round(kt, 2), "kind": "kick", "strength": round(max(0.0, min(1.0, ks)), 3)})
+
+    for left, right in zip(beat_list, beat_list[1:]):
+        t0, t1 = float(left[0]), float(right[0])
+        gap = t1 - t0
+        if not (0.20 <= gap <= 1.50):
+            continue
+        mid = 0.5 * (t0 + t1)
+        nearby = [(t, s) for t, s in strong_snaps if abs(t - mid) <= 0.025]
+        if nearby:
+            snap_t, _ = max(nearby, key=lambda x: x[1])
+            mid = snap_t
+        a0 = float(left[2]) if len(left) > 2 else 0.5
+        a1 = float(right[2]) if len(right) > 2 else 0.5
+        est = max(0.15, min(0.60, 0.45 * 0.5 * (a0 + a1)))
+        events.append({"t": round(mid, 2), "kind": "eighth", "strength": round(est, 3)})
+
+    prio = {"beat": 3, "snare": 2, "kick": 1, "eighth": 0}
+    events.sort(key=lambda e: (e["t"], -prio[e["kind"]], -e["strength"]))
+
+    deduped = []
+    for ev in events:
+        if not deduped or ev["t"] - deduped[-1]["t"] > 0.030:
+            deduped.append(ev)
+        else:
+            prev = deduped[-1]
+            if (prio[ev["kind"]], ev["strength"]) > (prio[prev["kind"]], prev["strength"]):
+                deduped[-1] = ev
+    return deduped
+
+
+def pulse_envelope(analyzed, start, duration, fps=24):
+    """Build per-frame [0.0, 1.0] bass_pulse, snare_pulse, and energy_curve envelopes."""
+    fps = max(1, int(fps))
+    duration = max(0.0, float(duration or 0.0))
+    start = float(start or 0.0)
+    n_frames = max(1, int(round(duration * fps)))
+    end = start + n_frames / fps
+
+    data = analyzed or {}
+    beats = data.get("beats") or []
+    kicks = data.get("kicks") or []
+    snares = data.get("snares") or []
+    drops = data.get("drops") or []
+
+    bass_decay = exp(-log(2.0) / (0.14 * fps))
+    snare_decay = exp(-log(2.0) / (0.09 * fps))
+
+    # Track impulses starting slightly before the window so tails decay smoothly across frame 0.
+    pre_s = 1.0
+    pre_frames = int(round(pre_s * fps))
+    total_len = pre_frames + n_frames
+    bass_imp = [0.0] * total_len
+    snare_imp = [0.0] * total_len
+
+    def _add_imp(buf, t, amp):
+        idx = int(round((float(t) - start) * fps)) + pre_frames
+        if 0 <= idx < total_len:
+            val = max(0.0, min(1.0, float(amp)))
+            if val > buf[idx]:
+                buf[idx] = val
+
+    for b in beats:
+        bt = float(b[0])
+        if start - pre_s <= bt <= end:
+            acc = float(b[2]) if len(b) > 2 else 0.7
+            _add_imp(bass_imp, bt, 0.75 * acc)
+
+    for kt, ks in kicks:
+        kt = float(kt)
+        if start - pre_s <= kt <= end:
+            _add_imp(bass_imp, kt, float(ks))
+
+    for dt, ds in drops:
+        dt = float(dt)
+        if start - pre_s <= dt <= end:
+            _add_imp(bass_imp, dt, max(0.90, float(ds)))
+
+    for st, ss in snares:
+        st = float(st)
+        if start - pre_s <= st <= end:
+            _add_imp(snare_imp, st, float(ss))
+
+    bass_pulse = []
+    snare_pulse = []
+    bc = sc = 0.0
+    for i in range(total_len):
+        bc = max(bc * bass_decay, bass_imp[i])
+        sc = max(sc * snare_decay, snare_imp[i])
+        if i >= pre_frames:
+            bass_pulse.append(round(max(0.0, min(1.0, bc)), 4))
+            snare_pulse.append(round(max(0.0, min(1.0, sc)), 4))
+
+    # Build normalized energy curve via linear interpolation over beat energies.
+    e_pts = sorted((float(b[0]), max(0.0, float(b[1]))) for b in beats if len(b) >= 2)
+    e_max = max((e for _, e in e_pts), default=0.0)
+    energy_curve = []
+    if e_pts and e_max > 1e-9:
+        p_idx = 0
+        m = len(e_pts)
+        for f in range(n_frames):
+            t = start + f / fps
+            while p_idx + 1 < m and e_pts[p_idx + 1][0] < t:
+                p_idx += 1
+            if t <= e_pts[0][0]:
+                raw_e = e_pts[0][1]
+            elif t >= e_pts[-1][0]:
+                raw_e = e_pts[-1][1]
+            else:
+                t0, e0 = e_pts[p_idx]
+                t1, e1 = e_pts[p_idx + 1]
+                frac = (t - t0) / max(1e-9, t1 - t0)
+                raw_e = e0 + frac * (e1 - e0)
+            energy_curve.append(round(max(0.0, min(1.0, raw_e / e_max)), 4))
+    else:
+        energy_curve = [0.0] * n_frames
+
+    return {
+        "fps": fps,
+        "frames": n_frames,
+        "bass_pulse": bass_pulse,
+        "snare_pulse": snare_pulse,
+        "energy_curve": energy_curve,
+    }
+
+
 def analyze(samples):
-    energy, flux, bass_level = features(samples)
+    energy, flux, bass_level, bands = band_features(samples)
     n = len(flux)
     if n < 1500:
         raise ValueError("Choose a song at least 15 seconds long.")
@@ -326,8 +814,22 @@ def analyze(samples):
             extra_kicks.append((i / 100, round(min(1.0, kick_peaks[i] / kick_scale), 3)))
     kick_hits.extend(extra_kicks)
     kick_hits.sort()
+    snares = detect_snares(bands, kicks, kick_peaks, kick_scale, beats=beats, downbeats=downbeats)
+    risers = detect_risers_and_breaths(energy, bands["high_air"], bands["low_mid"], drops, hop_s=0.01)
+    sub_beats = build_sub_beats(beats, kicks=kick_hits, snares=snares)
     bpm = round(6000.0 / period)
-    return {"beats": beats, "bpm": bpm, "kicks": kick_hits, "downbeats": downbeats, "drops": drops}
+    analyzed = {
+        "beats": beats,
+        "bpm": bpm,
+        "kicks": kick_hits,
+        "downbeats": downbeats,
+        "drops": drops,
+        "snares": snares,
+        "risers": risers,
+        "sub_beats": sub_beats,
+    }
+    analyzed["pulse_envelope"] = pulse_envelope(analyzed, 0.0, len(samples) / RATE, fps=24)
+    return analyzed
 
 
 def suggest(beats, length, duration):
@@ -386,7 +888,7 @@ def _subdivide_span(a, b, bar_edges, target_phrase):
     return pts
 
 
-def segment_phrases(beats, start, duration, kicks=None, downbeats=None, drops=None):
+def segment_phrases(beats, start, duration, kicks=None, downbeats=None, drops=None, risers=None, snares=None):
     """Segment the selected audio window into contrasting musical phrases.
 
     Anchors phrase boundaries directly on detected macro drops first, then subdivides
@@ -429,6 +931,8 @@ def segment_phrases(beats, start, duration, kicks=None, downbeats=None, drops=No
             "start": 0.0, "end": round(duration, 3), "mode": "action",
             "energy": round(avg_e, 5), "slope": 0.0, "density": 0.0, "drop": 0.0,
             "is_drop": False,
+            "has_riser": False,
+            "breath_window": None,
             "target_min": lo, "target_max": hi,
             "strongest_hit": round(local_beats[0][0], 3) if local_beats else 0.0,
         }]
@@ -589,9 +1093,35 @@ def segment_phrases(beats, start, duration, kicks=None, downbeats=None, drops=No
                 best_i = max(cands, key=lambda idx: (phrases[idx]["density"], phrases[idx]["drop"]))
                 phrases[best_i]["mode"] = "flurry"
 
-    for ph in phrases:
+    local_risers = []
+    for r in (risers or []):
+        if not isinstance(r, dict):
+            continue
+        try:
+            d_t = float(r.get("drop", 0.0)) - start
+            r_s = float(r.get("start", d_t)) - start
+        except (TypeError, ValueError):
+            continue
+        bs = r.get("breath_start")
+        be = r.get("breath_end")
+        if bs is not None and be is not None:
+            b_win = [round(float(bs) - start, 3), round(float(be) - start, 3)]
+        else:
+            b_win = None
+        local_risers.append({"start": r_s, "drop": d_t, "breath_window": b_win})
+
+    for i, ph in enumerate(phrases):
         ph.pop("e1", None)
         ph.pop("e2", None)
+        ph["has_riser"] = False
+        ph["breath_window"] = None
+        next_ph = phrases[i + 1] if i + 1 < len(phrases) else None
+        if next_ph and next_ph.get("is_drop") and local_risers:
+            drop_t = float(next_ph["start"])
+            matched = [r for r in local_risers if abs(r["drop"] - drop_t) <= 0.25]
+            if matched:
+                ph["has_riser"] = True
+                ph["breath_window"] = matched[0]["breath_window"]
         lo, hi = PHRASE_TARGETS.get(ph["mode"], PHRASE_TARGETS["action"])
         ph["target_min"] = lo
         ph["target_max"] = hi

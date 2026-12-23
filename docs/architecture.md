@@ -39,5 +39,5 @@ flowchart TD
 
 - `python -B -S` is the companion runtime. Do not import torch from `run.py`.
 - `encode_embeddings.py` is the only CLIP writer.
-- `flow.USE_CLIP` defaults to false. Preview modes can turn it on.
+- `flow.USE_CLIP` defaults to `"auto"` and loads cached CLIP vectors when they exist. Preview modes can force it on or off.
 - Resource caps live in `src/editor/limits.py` and wrap every FFmpeg child.

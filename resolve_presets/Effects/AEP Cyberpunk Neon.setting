@@ -1,0 +1,39 @@
+{
+	Tools = ordered() {
+		AEP_CyberpunkNeon = GroupOperator {
+			Inputs = ordered() {
+				MainInput1 = InstanceInput { SourceOp = "Grade", Source = "Input", },
+			},
+			Outputs = { MainOutput1 = InstanceOutput { SourceOp = "Halation", Source = "Output", } },
+			ViewInfo = GroupInfo { Pos = { 0, 0 } },
+			Tools = ordered() {
+				Grade = BrightnessContrast { Inputs = {
+					Contrast = Input { Value = 0.16, },
+					Saturation = Input { Value = 1.28, },
+					Gain = Input { Value = 1.02, },
+					Gamma = Input { Value = 0.94, },
+					Lift = Input { Value = -0.02, },
+				}, ViewInfo = OperatorInfo { Pos = { 0, 0 } }, },
+				Tone = ColorGain { Inputs = {
+					Input = Input { SourceOp = "Grade", Source = "Output", },
+					GainRed = Input { Value = 1.14, },
+					GainGreen = Input { Value = 0.96, },
+					GainBlue = Input { Value = 1.16, },
+					LiftRed = Input { Value = -0.03, },
+					LiftGreen = Input { Value = -0.01, },
+					LiftBlue = Input { Value = 0.04, },
+				}, ViewInfo = OperatorInfo { Pos = { 120, 0 } }, },
+				Halation = SoftGlow { Inputs = {
+					Input = Input { SourceOp = "Tone", Source = "Output", },
+					Threshold = Input { Value = 0.56, },
+					Gain = Input { Value = 1.45, },
+					XGlowSize = Input { Value = 22.0, },
+					RedScale = Input { Value = 1.28, },
+					GreenScale = Input { Value = 0.88, },
+					BlueScale = Input { Value = 1.26, },
+				}, ViewInfo = OperatorInfo { Pos = { 240, 0 } }, },
+			},
+		}
+	},
+	ActiveTool = "AEP_CyberpunkNeon"
+}

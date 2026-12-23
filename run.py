@@ -15,7 +15,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
-from src.editor import audio, library, limits, media, paths
+from src.editor import audio, finishing, library, limits, media, paths
 from src.editor.director import direct
 from src.editor.judge import review
 from src.editor.looks import STYLE_LOOK, STYLES
@@ -75,6 +75,7 @@ class Project:
     def analyze(self, raw):
         samples = array("f", raw)
         info = audio.analyze(samples)
+        info.pop("pulse_envelope", None)
         length = len(samples) / audio.RATE
         self.analysis = dict(info, length=length, id=uid())
         return {**self.analysis, "starts": {
@@ -223,8 +224,13 @@ class Project:
                 raise ValueError("Reselect your footage.")
             clips.append(replace(self.clips[code], motion=motion))
         style = options.get("style") if options.get("style") in STYLES else "flow"
+        raw_look = str(options.get("look") or "auto").strip().lower()
+        look = raw_look if raw_look == "auto" or raw_look in finishing.ADJUSTMENT_LOOKS else "auto"
+        raw_framing = str(options.get("framing") or "auto").strip().lower()
+        framing = raw_framing if raw_framing in finishing.FRAMINGS else "auto"
+        raw_fx = str(options.get("fx_intensity") or "balanced").strip().lower()
+        fx_intensity = raw_fx if raw_fx in finishing.FX_INTENSITIES else "balanced"
         note = " ".join(str(options.get("direction") or "").split())[:800]
-        look = STYLE_LOOK[style]
         if not media.can_render():
             raise ValueError("FFmpeg with libx264 is required to build a timeline.")
         dest = self.directory / f"edit-{uid()[:8]}"
@@ -235,18 +241,53 @@ class Project:
             output.writeframes(pcm)
         plan, report = direct(media.ffmpeg(), clips, track["beats"], seconds, start, dest,
                               track.get("kicks"), track.get("downbeats"), track.get("bpm"),
-                              style=style, note=note, drops=track.get("drops"))
+                              style=style, note=note, drops=track.get("drops"),
+                              snares=track.get("snares"), risers=track.get("risers"),
+                              sub_beats=track.get("sub_beats"), look=look,
+                              framing=framing, fx_intensity=fx_intensity)
+        resolved_look = report.get("adjustment_look") or finishing.resolve_look(
+            look, style=style, brief=report.get("brief"), treatment=report.get("treatment"))
+        resolved_framing = report.get("framing") or framing
         timeline, video, shots = render(dest, clips, plan, music, seconds,
-                                        f"AnimeEditor+ • {seconds}s • {dest.name}", look)
+                                        f"AnimeEditor+ • {seconds}s • {dest.name}", resolved_look,
+                                        framing=resolved_framing, phrases=report.get("phrases"),
+                                        drops=track.get("drops"), climax=report.get("climax"),
+                                        fx_intensity=fx_intensity, tracks=report.get("tracks"),
+                                        start=start)
         verdict = review(media.ffmpeg(), video, plan, clips, report.get("tracks") or [],
-                         seconds, dest, brief=report.get("brief"))
+                         seconds, dest, brief=report.get("brief"),
+                         phrases=report.get("phrases"), treatment=report.get("treatment"),
+                         climax=report.get("climax"))
         finished = next_cut(self.master / "edits")
         shutil.copy2(video, finished)
+        scorecard = report.get("aesthetic_scorecard")
+        set_pieces = report.get("set_pieces") or []
+        aesthetic = None
+        if isinstance(scorecard, (int, float)):
+            aesthetic = scorecard
+        elif isinstance(scorecard, dict):
+            after = scorecard.get("after") if isinstance(scorecard.get("after"), dict) else scorecard
+            before = scorecard.get("before") if isinstance(scorecard.get("before"), dict) else {}
+            for blob in (after, before, scorecard):
+                if not isinstance(blob, dict):
+                    continue
+                for key in ("overall", "score", "total"):
+                    val = blob.get(key)
+                    if isinstance(val, (int, float)):
+                        aesthetic = val
+                        break
+                if aesthetic is not None:
+                    break
         (dest / "director.json").write_text(json.dumps({
             "source": report["source"], "error": report["error"],
-            "style": style, "look": look, "direction": note,
+            "style": style, "look": resolved_look, "adjustment_look": resolved_look,
+            "framing": resolved_framing, "fx_intensity": fx_intensity,
+            "direction": note,
             "climax": report.get("climax"),
             "brief": report.get("brief"),
+            "treatment": report.get("treatment"),
+            "set_pieces": set_pieces,
+            "aesthetic_scorecard": scorecard,
             "effects": sorted({item["effect"] for item in plan}),
             "transitions": sorted({item["transition"] for item in plan}),
             "joins": report.get("joins", [])[:12],
@@ -261,7 +302,9 @@ class Project:
         return {"path": str(finished), "video": str(finished), "shots": len(shots),
                 "punches": sum(item["effect"] != "none" for item in plan),
                 "director": report["source"],
-                "transitions": sorted({item["transition"] for item in plan})}
+                "transitions": sorted({item["transition"] for item in plan}),
+                "look": resolved_look, "set_pieces": set_pieces,
+                "aesthetic": aesthetic}
 
 
 class Handler(BaseHTTPRequestHandler):

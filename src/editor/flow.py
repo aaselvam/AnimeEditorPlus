@@ -3,9 +3,10 @@ from bisect import bisect_left
 
 from . import handles as _handles
 from .audio import phrase_at, segment_phrases
-from .embed import cosine as vector_cosine, nearest_vector, tag_jaccard
-from .eye import cosine
+from .embed import cosine as vector_cosine, nearest_fg_vector, tag_jaccard
+from .eye import cosine, eoh_cost, fg_grid_cost
 from .handles import highlight_segments, in_dead, live_end
+from .velocity import apex_lock_ramp, eval_src
 
 FPS = 24
 _EMPTY_SAMPLE = {
@@ -71,6 +72,20 @@ def _normalize_segment(seg, default_source="highlight"):
         tags_list = [str(t).strip().lower() for t in tags if str(t).strip()]
     else:
         tags_list = []
+    raw_apex = seg.get("apex_t")
+    apex_t = None
+    if raw_apex is not None and raw_apex != "":
+        try:
+            apex_t = round(float(raw_apex), 3)
+        except (TypeError, ValueError):
+            apex_t = None
+    raw_motifs = seg.get("motifs")
+    if isinstance(raw_motifs, (list, tuple, set, frozenset)):
+        motifs_list = [str(m).strip().lower() for m in raw_motifs if str(m).strip()]
+    else:
+        motifs_list = []
+    raw_portal = seg.get("portal_hint")
+    portal_hint = raw_portal if isinstance(raw_portal, (dict, str)) else ""
     out = dict(seg)
     out.setdefault("quality", round(quality, 3))
     out["kinetic_quality"] = round(kinetic, 3)
@@ -82,6 +97,10 @@ def _normalize_segment(seg, default_source="highlight"):
     out["action"] = str(seg.get("action") or "")
     out["moment_role"] = str(seg.get("moment_role") or "")
     out["source"] = str(seg.get("source") or default_source)
+    out["apex_t"] = apex_t
+    out["motifs"] = motifs_list
+    out["camera_axis"] = str(seg.get("camera_axis") or "")
+    out["portal_hint"] = portal_hint
     return out
 
 
@@ -403,7 +422,133 @@ def segments_for(track, brief=None, expand=False):
     }, default_source="fallback") for end in ends]
 
 
-USE_CLIP = False
+USE_CLIP = "auto"
+
+_OUT_ROLES = frozenset({"peak", "exit", "impact"})
+_IN_ROLES = frozenset({"enter", "peak", "impact"})
+HIGH_SPECIFICITY_MOTIFS = frozenset({
+    "eyes_closeup",
+    "chains_ribbons",
+    "blade_arc",
+    "flame_fire",
+    "grin_smile",
+    "hands_gesture",
+    "mouth_open",
+    "silhouette_moon",
+    "energy_beam",
+})
+
+
+def _clip_enabled(tracks=None):
+    """Return True when CLIP embeddings should contribute to join scoring."""
+    if isinstance(USE_CLIP, bool):
+        return USE_CLIP
+    if USE_CLIP == "auto":
+        if not tracks:
+            return False
+        return any(bool((tr or {}).get("vectors")) for tr in tracks)
+    return bool(USE_CLIP)
+
+
+def _clip_enabled_pair(left_track, right_track):
+    """Return True when CLIP embeddings should be scored for a specific pair."""
+    if isinstance(USE_CLIP, bool):
+        return USE_CLIP
+    if USE_CLIP == "auto":
+        return bool((left_track or {}).get("vectors")) and bool((right_track or {}).get("vectors"))
+    return bool(USE_CLIP)
+
+
+def _norm_motifs(seg):
+    raw = (seg or {}).get("motifs")
+    if isinstance(raw, (list, tuple, set, frozenset)):
+        return frozenset(str(m).strip().lower() for m in raw if str(m).strip())
+    return frozenset()
+
+
+def _has_nonzero_eoh(eoh):
+    return bool(eoh) and any(float(v) != 0.0 for v in eoh)
+
+
+def _motif_bonus_and_shared(left_motifs, right_motifs, gap):
+    if not left_motifs or not right_motifs:
+        return 0.0, ()
+    shared = tuple(sorted(left_motifs & right_motifs))
+    if not shared or gap >= 0.22:
+        return 0.0, shared
+    hi_count = sum(1 for m in shared if m in HIGH_SPECIFICITY_MOTIFS)
+    if hi_count >= 2:
+        bonus = -18.0
+    elif len(shared) >= 2 and hi_count == 1:
+        bonus = -15.0
+    else:
+        bonus = -12.0
+    return bonus, shared
+
+
+def _match_cut_score_from_feats(out_feat, in_feat, gap, shared_motifs, use_clip):
+    out_mv, out_mag, _out_sc, out_cx, out_cy, out_cam, _out_hold, out_v, out_grid, out_eoh = out_feat
+    in_mv, in_mag, _in_sc, in_cx, in_cy, in_cam, _in_hold, in_v, in_grid, in_eoh = in_feat
+
+    scale_sim = max(0.0, min(1.0, 1.0 - gap / 0.35))
+    frame_dist = abs(out_cx - in_cx) + abs(out_cy - in_cy)
+    pos_sim = max(0.0, min(1.0, 1.0 - frame_dist / 0.60))
+    geom_sim = 0.55 * scale_sim + 0.45 * pos_sim
+
+    if out_mag < 3.0 and in_mag < 3.0:
+        dir_sim = 0.55
+    else:
+        dir_sim = max(0.0, min(1.0, 0.5 * (cosine(out_mv, in_mv) + 1.0)))
+
+    total_w = 0.25 + 0.15
+    acc = 0.25 * geom_sim + 0.15 * dir_sim
+
+    has_grid = bool(out_grid and in_grid)
+    if has_grid:
+        g_sim = max(0.0, min(1.0, 1.0 - fg_grid_cost(out_grid, in_grid)))
+        total_w += 0.30
+        acc += 0.30 * g_sim
+
+    has_eoh = bool(out_eoh and in_eoh)
+    if has_eoh:
+        e_sim = max(0.0, min(1.0, 1.0 - eoh_cost(out_eoh, in_eoh)))
+        total_w += 0.15
+        acc += 0.15 * e_sim
+
+    has_clip = bool(use_clip and out_v and in_v)
+    if has_clip:
+        raw_sim = vector_cosine(out_v, in_v)
+        c_sim = max(0.0, min(1.0, (raw_sim - 0.20) / 0.70))
+        total_w += 0.25
+        acc += 0.25 * c_sim
+
+    score = acc / total_w if total_w > 0.0 else 0.0
+
+    # Camera zoom / roll alignment nudge.
+    oz, iz = out_cam.get("zoom"), in_cam.get("zoom")
+    if oz is not None and iz is not None and abs(float(oz)) >= 0.8 and abs(float(iz)) >= 0.8:
+        score += 0.05 if float(oz) * float(iz) > 0 else -0.05
+    or_, ir = out_cam.get("roll"), in_cam.get("roll")
+    if or_ is not None and ir is not None and abs(float(or_)) >= 0.8 and abs(float(ir)) >= 0.8:
+        score += 0.05 if float(or_) * float(ir) > 0 else -0.05
+
+    has_motif = bool(shared_motifs and gap < 0.22)
+    if has_motif:
+        hi_count = sum(1 for m in shared_motifs if m in HIGH_SPECIFICITY_MOTIFS)
+        if hi_count >= 2:
+            score += 0.26
+        elif hi_count >= 1:
+            score += 0.20
+        else:
+            score += 0.14
+    elif not (has_grid or has_eoh or has_clip):
+        # Unverified metadata-free joins stay below the rapid motif-montage gate unless moving tightly.
+        score *= 0.82
+
+    if gap >= 0.28:
+        score *= 0.55
+
+    return round(max(0.0, min(1.0, score)), 3)
 
 
 def scale_of(sample):
@@ -425,49 +570,38 @@ def scale_gap(left_track, out_t, right_track, in_t):
     return abs(scale_of(frame_at(left_track, out_t)) - scale_of(frame_at(right_track, in_t)))
 
 
-def pair_cost(left_track, out_t, right_track, in_t, out_phase="", in_phase=""):
+def pair_cost(left_track, out_t, right_track, in_t, out_phase="", in_phase="", left_seg=None, right_seg=None):
     """Lower is better. Scored on the frames that actually touch."""
     out_s, in_s = frame_at(left_track, out_t), frame_at(right_track, in_t)
-    outgoing, incoming = travel(out_s), travel(in_s)
-    out_mag, in_mag = float(outgoing.get("mag") or 0), float(incoming.get("mag") or 0)
-    # Two still frames have no direction to disagree about. A moving frame into a still one does.
-    if out_mag < 3 and in_mag < 3:
-        direction = 0.0
-    else:
-        direction = 22 * (1 - cosine(outgoing, incoming))
-    speed = abs(out_mag - in_mag) * 0.4
-    left, right = out_s.get("look") or {}, in_s.get("look") or {}
-    # Foreground action position. The sky and the floor are allowed to change.
-    framing = 40 * (
-        abs(left.get("act_cx", left.get("fg_cx", left.get("cx", 0.5))) - right.get("act_cx", right.get("fg_cx", right.get("cx", 0.5))))
-        + abs(left.get("act_cy", left.get("fg_cy", left.get("cy", 0.5))) - right.get("act_cy", right.get("fg_cy", right.get("cy", 0.5))))
-    )
-    cam = 4 * (1 - cosine(out_s.get("camera") or {"dx": 0, "dy": 0}, in_s.get("camera") or {"dx": 0, "dy": 0}))
-    gap = abs(scale_of(out_s) - scale_of(in_s))
-    scale_cost = 48 * gap + (20 if gap >= 0.18 else 0)
-    cost = direction + speed + framing + cam + scale_cost
-    # A moving action that lands on a held frame stops dead. That is the flying shot into a close-up.
-    if out_mag >= 12 and (in_s.get("hold") or in_mag < 4):
-        cost += 22
-    if gap < 0.18 and out_phase in {"impact", "follow", "clash"} and in_phase in {"impact", "follow", "clash", "effects"}:
-        # The hit, then the debris. The background may change. The action finishes.
-        cost -= 8
-    if USE_CLIP:
-        out_v = nearest_vector(left_track, out_t, {"peak", "exit", "impact"})
-        in_v = nearest_vector(right_track, in_t, {"enter", "peak", "impact"})
-        if out_v and in_v:
-            sim = vector_cosine(out_v, in_v)
-            cost += 2 * (1 - sim)
+    use_clip = _clip_enabled_pair(left_track, right_track)
+    out_feat = _sample_feat(out_s, left_track, out_t, _OUT_ROLES, use_clip)
+    in_feat = _sample_feat(in_s, right_track, in_t, _IN_ROLES, use_clip)
     overlap = tag_jaccard(left_track, right_track)
-    if overlap is not None:
-        cost += 1 * (1 - overlap)
-    # A clean join is a bonus, so the search will take it. A broken join stays expensive,
-    # which is what keeps a long action from being chopped up to manufacture cuts.
-    return cost - 16
+    tag_cost = (1.0 - overlap) if overlap is not None else 0.0
+    out_motifs = _norm_motifs(left_seg)
+    in_motifs = _norm_motifs(right_seg)
+    cost, _gap, _stopped, _match_score, _shared = _pair_metrics(
+        out_feat, in_feat, out_phase, in_phase, tag_cost, use_clip,
+        out_motifs=out_motifs, in_motifs=in_motifs,
+    )
+    return cost
 
 
-def _pair_metrics(out_feat, in_feat, out_phase, in_phase, tag_cost, use_clip):
-    """Compute (flow_cost, gap, stopped) once from precomputed frame features."""
+def match_cut_score(left_track, out_t, right_track, in_t, left_seg=None, right_seg=None):
+    """Return 0.0..1.0 summarizing how strongly this join reads as a match cut."""
+    out_s, in_s = frame_at(left_track, out_t), frame_at(right_track, in_t)
+    use_clip = _clip_enabled_pair(left_track, right_track)
+    out_feat = _sample_feat(out_s, left_track, out_t, _OUT_ROLES, use_clip)
+    in_feat = _sample_feat(in_s, right_track, in_t, _IN_ROLES, use_clip)
+    gap = abs(out_feat[2] - in_feat[2])
+    out_motifs = _norm_motifs(left_seg)
+    in_motifs = _norm_motifs(right_seg)
+    shared = tuple(sorted(out_motifs & in_motifs)) if (out_motifs and in_motifs) else ()
+    return _match_cut_score_from_feats(out_feat, in_feat, gap, shared, use_clip)
+
+
+def _pair_metrics(out_feat, in_feat, out_phase, in_phase, tag_cost, use_clip, out_motifs=(), in_motifs=()):
+    """Compute (flow_cost, gap, stopped, match_score, shared_motifs) from precomputed frame features."""
     out_mag, in_mag = out_feat[1], in_feat[1]
     if out_mag < 3 and in_mag < 3:
         direction = 0.0
@@ -475,34 +609,76 @@ def _pair_metrics(out_feat, in_feat, out_phase, in_phase, tag_cost, use_clip):
         direction = 22 * (1 - cosine(out_feat[0], in_feat[0]))
     speed = abs(out_mag - in_mag) * 0.4
     framing = 40 * (abs(out_feat[3] - in_feat[3]) + abs(out_feat[4] - in_feat[4]))
-    cam = 4 * (1 - cosine(out_feat[5], in_feat[5]))
+    out_cam, in_cam = out_feat[5], in_feat[5]
+    cam = 4 * (1 - cosine(out_cam, in_cam))
     gap = abs(out_feat[2] - in_feat[2])
     scale_cost = 48 * gap + (20 if gap >= 0.18 else 0)
     cost = direction + speed + framing + cam + scale_cost
+    # A moving action that lands on a held frame stops dead. That is the flying shot into a close-up.
     stopped = out_mag >= 12 and (in_feat[6] or in_mag < 4)
     if stopped:
         cost += 22
     if gap < 0.18 and out_phase in {"impact", "follow", "clash"} and in_phase in {"impact", "follow", "clash", "effects"}:
+        # The hit, then the debris. The background may change. The action finishes.
         cost -= 8
+    if out_feat[8] and in_feat[8]:
+        g_cost = fg_grid_cost(out_feat[8], in_feat[8])
+        cost += 14.0 * g_cost
+        if g_cost <= 0.22:
+            cost -= 6.0
+    if out_feat[9] and in_feat[9]:
+        e_cost = eoh_cost(out_feat[9], in_feat[9])
+        cost += 8.0 * e_cost
+        if e_cost <= 0.20:
+            cost -= 4.0
+    oz, iz = out_cam.get("zoom"), in_cam.get("zoom")
+    if oz is not None and iz is not None:
+        oz_f, iz_f = float(oz), float(iz)
+        if abs(oz_f) >= 0.8 and abs(iz_f) >= 0.8:
+            cost += -5.0 if oz_f * iz_f > 0 else 6.0
+    or_, ir = out_cam.get("roll"), in_cam.get("roll")
+    if or_ is not None and ir is not None:
+        or_f, ir_f = float(or_), float(ir)
+        if abs(or_f) >= 0.8 and abs(ir_f) >= 0.8:
+            cost += -5.0 if or_f * ir_f > 0 else 4.0
+    m_bonus, shared_motifs = _motif_bonus_and_shared(out_motifs, in_motifs, gap)
+    cost += m_bonus
     if use_clip and out_feat[7] and in_feat[7]:
-        cost += 2 * (1 - vector_cosine(out_feat[7], in_feat[7]))
+        sim = vector_cosine(out_feat[7], in_feat[7])
+        cost += 10.0 * (1.0 - sim)
+        if sim >= 0.80:
+            cost -= 8.0
     cost += tag_cost
-    return cost - 16, gap, stopped
+    m_score = _match_cut_score_from_feats(out_feat, in_feat, gap, shared_motifs, use_clip)
+    # A clean join is a bonus, so the search will take it. A broken join stays expensive,
+    # which is what keeps a long action from being chopped up to manufacture cuts.
+    return cost - 16, gap, stopped, m_score, shared_motifs
 
 
 def _sample_feat(sample, track, when, roles, use_clip):
-    look = sample.get("look") or {}
+    look = (sample or {}).get("look") or {}
     mv = travel(sample)
-    vec = nearest_vector(track, when, roles) if use_clip else None
+    vec = nearest_fg_vector(track, when, roles) if use_clip else None
+    raw_cam = (sample or {}).get("camera") or {}
+    cam_feat = {"dx": raw_cam.get("dx", 0), "dy": raw_cam.get("dy", 0)}
+    if "zoom" in raw_cam and raw_cam["zoom"] is not None:
+        cam_feat["zoom"] = float(raw_cam["zoom"])
+    if "roll" in raw_cam and raw_cam["roll"] is not None:
+        cam_feat["roll"] = float(raw_cam["roll"])
+    grid = look.get("fg_grid") or None
+    raw_eoh = look.get("eoh")
+    eoh = raw_eoh if _has_nonzero_eoh(raw_eoh) else None
     return (
         mv,
         float(mv.get("mag") or 0),
         scale_of(sample),
         look.get("act_cx", look.get("fg_cx", look.get("cx", 0.5))),
         look.get("act_cy", look.get("fg_cy", look.get("cy", 0.5))),
-        sample.get("camera") or {"dx": 0, "dy": 0},
-        bool(sample.get("hold")),
+        cam_feat,
+        bool((sample or {}).get("hold")),
         vec,
+        grid,
+        eoh,
     )
 
 
@@ -539,13 +715,17 @@ def beat_bonus(when, marks, phase, mark_times=None):
     return weight * (1 - dist / 0.12)
 
 
-def _duration_cost(play, quality, phase, short_streak, phrase_mode=None, is_anchor=False, pacing=None):
+def _duration_cost(play, quality, phase, short_streak, phrase_mode=None, is_anchor=False,
+                   pacing=None, match_score=0.0, snare_near=False):
     """Regularize clip durations: discourage choppy micro-cut runs and unearned long holds."""
     cost = 0.0
     if is_anchor:
         if play < 1.2:
             cost += 10.0 * (1.2 - play)
         return cost
+    if 0.38 <= play <= 0.75 and match_score >= 0.72 and (phrase_mode == "flurry" or snare_near):
+        # Rapid motif-montage mode: allow eye -> eye -> eye match cuts without micro-chop penalty.
+        return -4.0
     if play < 0.75:
         if quality >= 0.68 and phase == "impact":
             cost += 2.5 if phrase_mode == "flurry" else 4.0
@@ -561,7 +741,8 @@ def _duration_cost(play, quality, phase, short_streak, phrase_mode=None, is_anch
     return cost
 
 
-def _phrase_pacing_cost(state_t, play, quality, phrase, has_heroes, snapped_boundary, drop_times=()):
+def _phrase_pacing_cost(state_t, play, quality, phrase, has_heroes, snapped_boundary,
+                        drop_times=(), match_score=0.0):
     """Guide per-second duration balance from musical phrase mode with flow-first escape hatches."""
     if not phrase or phrase.get("mode") in (None, "action"):
         return 0.0
@@ -573,6 +754,8 @@ def _phrase_pacing_cost(state_t, play, quality, phrase, has_heroes, snapped_boun
     if mode == "flurry":
         if 0.72 <= play <= 1.95:
             cost -= 4.5 * play
+        elif 0.38 <= play < 0.72 and match_score >= 0.72:
+            cost -= 3.5 * play
         elif 0.55 <= play < 0.72 and quality >= 0.65:
             cost -= 2.5 * play
         elif play > 2.5:
@@ -612,15 +795,53 @@ def _phrase_pacing_cost(state_t, play, quality, phrase, has_heroes, snapped_boun
     return cost
 
 
-def _build_snap_targets(marks, phrases, duration):
-    """Collect high-priority musical cut targets (drops, phrase boundaries, strong kicks, downbeats)."""
+def _snare_near(when, snare_times, tol=0.14):
+    if not snare_times:
+        return False
+    idx = bisect_left(snare_times, when)
+    if idx < len(snare_times) and abs(snare_times[idx] - when) <= tol:
+        return True
+    if idx > 0 and abs(snare_times[idx - 1] - when) <= tol:
+        return True
+    return False
+
+
+def _build_snap_targets(marks, phrases, duration, snares=None, risers=None, sub_beats=None):
+    """Collect musical cut targets (drops, phrase boundaries, breaths, snares, kicks, downbeats, 8ths)."""
     targets = []
     drop_starts = {round(float(ph["start"]), 3) for ph in (phrases or []) if ph.get("is_drop")}
     for ph in phrases or []:
         end_t = float(ph["end"])
         if 0.5 < end_t <= duration + 0.02:
             is_next_drop = any(abs(end_t - ds) <= 0.08 for ds in drop_starts)
-            targets.append((end_t, 14.5 if is_next_drop else 11.0, True))
+            targets.append((end_t, 14.5 if is_next_drop else 11.0, True, "drop" if is_next_drop else "phrase"))
+    for r in risers or []:
+        if not isinstance(r, dict):
+            continue
+        bs = r.get("breath_start")
+        if bs is None:
+            continue
+        try:
+            t = float(bs)
+        except (TypeError, ValueError):
+            continue
+        if 0.4 < t <= duration + 0.02 and not any(abs(t - b[0]) <= 0.05 for b in targets):
+            targets.append((t, 12.0, True, "breath"))
+    for item in snares or []:
+        try:
+            if isinstance(item, dict):
+                t = float(item.get("t", 0.0))
+                strength = float(item.get("strength", 0.0))
+            else:
+                t = float(item[0])
+                strength = float(item[1])
+        except (TypeError, ValueError, IndexError):
+            continue
+        if strength < 0.50 or not (0.4 < t <= duration + 0.02):
+            continue
+        if any(abs(t - b[0]) <= 0.05 for b in targets):
+            continue
+        targets.append((t, 8.5 + 2.0 * min(1.0, strength), False, "snare"))
     for mark in marks or []:
         t = float(mark["t"])
         if t <= 0.4 or t > duration + 0.02:
@@ -630,11 +851,23 @@ def _build_snap_targets(marks, phrases, duration):
         accent = float(mark.get("accent") or 0)
         drop_s = float(mark.get("drop") or 0)
         if drop_s >= 0.45:
-            targets.append((t, 13.0 + drop_s * 1.5, True))
+            targets.append((t, 13.0 + drop_s * 1.5, True, "drop"))
         elif mark.get("kick") and accent >= 0.72:
-            targets.append((t, 6.5 + accent * 2.0, False))
+            targets.append((t, 6.5 + accent * 2.0, False, "kick"))
         elif mark.get("bar") and accent >= 0.55:
-            targets.append((t, 5.0 + accent, False))
+            targets.append((t, 5.0 + accent, False, "bar"))
+    for sb in sub_beats or []:
+        if not isinstance(sb, dict) or sb.get("kind") != "eighth":
+            continue
+        try:
+            t = float(sb.get("t", 0.0))
+        except (TypeError, ValueError):
+            continue
+        if not (0.4 < t <= duration + 0.02):
+            continue
+        if any(abs(t - b[0]) <= 0.05 for b in targets):
+            continue
+        targets.append((t, 2.8, False, "eighth"))
     targets.sort(key=lambda item: item[0])
     return targets
 
@@ -645,8 +878,9 @@ def _elastic_snap(state_t, dur, remain, duration, targets, target_times, allow_e
     Returns (play, source_dur, planned_speed, snapped_boundary).
     source_dur is ALWAYS <= dur so the clip never overruns its natural visual handles.
     """
+    min_play = 0.38 if phrase_mode == "flurry" else 0.40
     if dur > remain + 0.05:
-        if remain < 0.4:
+        if remain < min_play:
             return None
         # If the natural segment fits the remaining timeline at <= 1.38x speed, compress cleanly
         # instead of chopping the follow-through!
@@ -655,7 +889,8 @@ def _elastic_snap(state_t, dur, remain, duration, targets, target_times, allow_e
             return remain, dur, rate, True
         return remain, remain, 1.0, abs((state_t + remain) - duration) <= 0.12
 
-    if not allow_elastic or not targets or dur < 0.65:
+    min_snap_dur = 0.38 if phrase_mode == "flurry" else 0.65
+    if not allow_elastic or not targets or dur < min_snap_dur:
         return dur, dur, 1.0, False
 
     natural_end = state_t + dur
@@ -663,11 +898,15 @@ def _elastic_snap(state_t, dur, remain, duration, targets, target_times, allow_e
     # Already within ~1.5 frames (0.06s) of a strong target -> keep crisp pure 1.0x!
     for check in (idx - 1, idx):
         if 0 <= check < len(targets) and abs(targets[check][0] - natural_end) <= 0.06:
+            tkind = targets[check][3] if len(targets[check]) >= 4 else ""
+            if tkind == "eighth" and phrase_mode != "flurry":
+                continue
             return dur, dur, 1.0, targets[check][2]
 
     # In 'ride' phrases, avoid over-compressing hero shots onto intermediate kicks.
     max_speed = 1.25 if (phrase_mode == "ride" and dur >= 3.6) else 1.38
-    lo_t = state_t + max(0.55, dur / max_speed)
+    floor_play = 0.38 if phrase_mode == "flurry" else 0.55
+    lo_t = state_t + max(floor_play, dur / max_speed)
     hi_t = min(duration, state_t + dur / 0.85)
     if hi_t < lo_t:
         return dur, dur, 1.0, False
@@ -675,11 +914,15 @@ def _elastic_snap(state_t, dur, remain, duration, targets, target_times, allow_e
     i0 = bisect_left(target_times, lo_t)
     best = None
     for j in range(i0, len(targets)):
-        t_cand, weight, is_bound = targets[j]
+        entry_t = targets[j]
+        t_cand, weight, is_bound = entry_t[0], entry_t[1], entry_t[2]
+        tkind = entry_t[3] if len(entry_t) >= 4 else ""
         if t_cand > hi_t + 1e-6:
             break
+        if tkind == "eighth" and phrase_mode != "flurry":
+            continue
         play_cand = t_cand - state_t
-        if play_cand < 0.55:
+        if play_cand < floor_play:
             continue
         speed_cand = dur / play_cand
         if not (0.85 <= speed_cand <= max_speed):
@@ -690,9 +933,13 @@ def _elastic_snap(state_t, dur, remain, duration, targets, target_times, allow_e
             continue
         score = weight - dev * 16.0
         if best is None or score > best[0]:
-            best = (score, play_cand, round(speed_cand, 4), is_bound)
+            best = (score, play_cand, round(speed_cand, 4), is_bound, tkind)
 
-    if best is not None and (best[3] or best[0] >= 3.2):
+    if best is not None and (
+        best[3]
+        or best[0] >= 3.2
+        or (phrase_mode == "flurry" and best[4] == "eighth" and best[0] >= 1.2)
+    ):
         return round(best[1], 4), dur, best[2], best[3]
     return dur, dur, 1.0, False
 
@@ -756,6 +1003,15 @@ def _fit(plan, duration):
         nxt["planned_speed"] = planned_speed
         nxt["start"] = round(cursor / FPS, 3)
         nxt["end"] = round((cursor + timeline) / FPS, 3)
+        if nxt.get("planned_apex"):
+            pa = dict(nxt["planned_apex"])
+            target_beat = pa.get("target_beat")
+            if target_beat is not None:
+                slot_len = nxt["end"] - nxt["start"]
+                local_tl = float(target_beat) - nxt["start"]
+                if 0.04 < local_tl < slot_len - 0.04:
+                    pa["tl_apex"] = round(local_tl, 3)
+            nxt["planned_apex"] = pa
         kept.append(nxt)
         cursor += timeline
         if cursor >= target:
@@ -770,14 +1026,54 @@ def _fit(plan, duration):
     return kept
 
 
-def search(tracks, beats, duration, start, kicks=None, downbeats=None, note="", width=8, drops=None, brief=None):
+def search(tracks, beats, duration, start, kicks=None, downbeats=None, note="", width=8, drops=None,
+           brief=None, snares=None, risers=None, sub_beats=None):
     """Beam search. A step keeps its action length, including across more than one beat."""
     from . import audio as audio_mod
     from .director import direction_bias, local_brief, phrase_marks
 
     marks = sorted(phrase_marks(beats, start, duration, kicks, downbeats, drops), key=lambda item: item["t"])
     mark_times = [item["t"] for item in marks]
-    phrases = segment_phrases(beats, start, duration, kicks, downbeats, drops)
+    phrases = segment_phrases(
+        beats, start, duration, kicks, downbeats, drops, risers=risers, snares=snares,
+    )
+    local_snares = []
+    for item in snares or []:
+        try:
+            if isinstance(item, dict):
+                st, ss = float(item.get("t", 0.0)) - float(start), float(item.get("strength", 0.0))
+            else:
+                st, ss = float(item[0]) - float(start), float(item[1])
+        except (TypeError, ValueError, IndexError):
+            continue
+        if -0.05 <= st <= duration + 0.05:
+            local_snares.append((st, ss))
+    strong_snare_times = sorted(st for st, ss in local_snares if ss >= 0.50)
+
+    local_risers = []
+    for r in risers or []:
+        if not isinstance(r, dict):
+            continue
+        nr = dict(r)
+        for key in ("start", "drop", "breath_start", "breath_end"):
+            if nr.get(key) is not None:
+                try:
+                    nr[key] = float(nr[key]) - float(start)
+                except (TypeError, ValueError):
+                    nr[key] = None
+        local_risers.append(nr)
+
+    local_sub_beats = []
+    for sb in sub_beats or []:
+        if not isinstance(sb, dict):
+            continue
+        try:
+            sbt = float(sb.get("t", 0.0)) - float(start)
+        except (TypeError, ValueError):
+            continue
+        if -0.05 <= sbt <= duration + 0.05:
+            local_sub_beats.append(dict(sb, t=sbt))
+
     detect_climax_fn = getattr(audio_mod, "detect_climax", None)
     if detect_climax_fn is not None:
         climax = detect_climax_fn(phrases, beats, start, duration, drops=drops)
@@ -791,11 +1087,14 @@ def search(tracks, beats, duration, start, kicks=None, downbeats=None, note="", 
     acts = list((brief or {}).get("acts") or [])
     pacing = (brief or {}).get("pacing") if brief else None
     all_anchor_map = {}
+    all_anchor_targets = {}
     for act in acts:
         act_start = float(act.get("start", 0.0))
+        act_anchor_at = act.get("anchor_at")
         for ak in act.get("must_include") or []:
             if ak and ak not in all_anchor_map:
                 all_anchor_map[ak] = act_start
+                all_anchor_targets[ak] = float(act_anchor_at) if act_anchor_at is not None else None
     all_anchor_keys = frozenset(all_anchor_map.keys())
     if brief and all_anchor_keys:
         width = max(width, 10)
@@ -803,9 +1102,15 @@ def search(tracks, beats, duration, start, kicks=None, downbeats=None, note="", 
 
     allow_elastic = len(phrases) >= 2
     drop_boundaries = tuple(float(ph["start"]) for ph in phrases if ph.get("is_drop"))
-    snap_targets = _build_snap_targets(marks, phrases, duration) if allow_elastic else []
+    snap_targets = (
+        _build_snap_targets(
+            marks, phrases, duration,
+            snares=local_snares, risers=local_risers, sub_beats=local_sub_beats,
+        )
+        if allow_elastic else []
+    )
     snap_target_times = [item[0] for item in snap_targets]
-    use_clip = bool(USE_CLIP)
+    use_clip = _clip_enabled(tracks)
 
     # Index sample timestamps once for O(log N) lookups without mutating caller tracks.
     track_times = {}
@@ -843,8 +1148,8 @@ def search(tracks, beats, duration, start, kicks=None, downbeats=None, note="", 
     if not brief and sum(_non_overlapping_span(s) for s in segs_by_clip.values()) < duration * 1.15:
         segs_by_clip = {track["clip"]: segments_for(track, brief=brief, expand=True) for track in tracks}
 
-    out_roles = {"peak", "exit", "impact"}
-    in_roles = {"enter", "peak", "impact"}
+    out_roles = _OUT_ROLES
+    in_roles = _IN_ROLES
     catalog = []
     for track in tracks:
         clip_id = track["clip"]
@@ -942,6 +1247,7 @@ def search(tracks, beats, duration, start, kicks=None, downbeats=None, note="", 
             last_out = last["out"] if last else None
             last_phase = last["phase"] if last else ""
             last_feat = last["out_feat"] if last else None
+            last_motifs = last["motifs"] if last else ()
             state_t = state["t"]
             state_cost = state["cost"]
             state_rank = state["rank"]
@@ -979,21 +1285,78 @@ def search(tracks, beats, duration, start, kicks=None, downbeats=None, note="", 
                     continue
                 if last_clip is not None and clip_id == last_clip:
                     continue
-                # Quick pre-check whether this segment could be an active climax anchor.
+                # Quick pre-check whether this segment could be an active climax anchor
+                # (including shots that start just before the climax act so their interior apex lands on anchor_at).
                 seg_mid = seg.get("moment_id") or ""
                 seg_key = f"c{clip_id}:{seg_mid}" if seg_mid else ""
-                is_potential_anchor = bool(cur_must and seg_key in cur_must and seg_key not in used_anchors)
+                in_cur_must = bool(cur_must and seg_key in cur_must and seg_key not in used_anchors)
+                raw_anchor_at = (
+                    all_anchor_targets.get(seg_key)
+                    if (seg_key and seg_key in all_anchor_targets and seg_key not in used_anchors)
+                    else ((cur_act or {}).get("anchor_at") if in_cur_must else None)
+                )
+                anchor_target_t = float(raw_anchor_at) if raw_anchor_at is not None else None
+                apex_in_reach = bool(
+                    anchor_target_t is not None
+                    and seg_key
+                    and seg_key in all_anchor_targets
+                    and seg_key not in used_anchors
+                    and (state_t + 0.35 <= anchor_target_t <= state_t + dur + 0.85)
+                )
+                is_potential_anchor = in_cur_must or apex_in_reach
                 snapped = _elastic_snap(
                     state_t, dur, remain, duration, snap_targets, snap_target_times,
-                    allow_elastic and not (is_potential_anchor and pacing == "emotional"),
+                    allow_elastic and not (is_potential_anchor and pacing == "emotional" and not apex_in_reach),
                     phrase_mode=phrase_mode,
                 )
                 if snapped is None:
                     continue
                 play, src_dur, planned_speed, snapped_boundary = snapped
-                if is_potential_anchor and planned_speed > 1.05:
-                    # Do not speed-compress an anchored climax moment (e.g. a kiss).
-                    if dur <= remain + 0.05:
+                planned_apex = None
+                apex_bonus = 0.0
+                if is_potential_anchor:
+                    max_anchor_speed = 1.05 if pacing == "emotional" else 1.35
+                    if apex_in_reach:
+                        raw_seg_apex = seg.get("apex_t")
+                        if raw_seg_apex is not None and float(seg_in) < float(raw_seg_apex) < float(seg_out):
+                            src_apex = float(raw_seg_apex) - float(seg_in)
+                        else:
+                            src_apex = dur * 0.45
+                        tl_apex = anchor_target_t - state_t
+                        # Prefer keeping the natural segment length (or gently stretching into slow-mo
+                        # down to 0.65x if the beat sits just past dur) so the kiss is NEVER rushed.
+                        min_need_play = min(remain, max(dur, tl_apex + 0.40))
+                        if dur <= remain + 0.05 and (
+                            planned_speed > max_anchor_speed
+                            or tl_apex >= play - 0.25
+                            or (pacing == "emotional" and planned_speed > 1.0)
+                        ):
+                            cand_play = min(min_need_play, dur / 0.65)
+                            if cand_play >= 0.38:
+                                play = round(cand_play, 4)
+                                src_dur = dur
+                                planned_speed = round(max(0.65, min(max_anchor_speed, dur / play)), 4)
+                                snapped_boundary = abs((state_t + play) - duration) <= 0.12
+                        src_apex = max(0.05, min(max(0.06, src_dur - 0.05), src_apex))
+                        if 0.30 <= tl_apex <= play - 0.20 and 0.65 <= planned_speed <= 1.35:
+                            curve = apex_lock_ramp(
+                                slot_dur=play,
+                                src_dur=src_dur,
+                                src_apex=src_apex,
+                                tl_apex=tl_apex,
+                                hold_speed=0.58,
+                            )
+                            apex_err = abs(eval_src(curve, tl_apex) - src_apex)
+                            if apex_err <= 0.05:
+                                planned_apex = {
+                                    "src_apex": round(src_apex, 3),
+                                    "tl_apex": round(tl_apex, 3),
+                                    "target_beat": round(anchor_target_t, 3),
+                                }
+                                warp_pen = min(1.0, abs(tl_apex - src_apex) / max(0.8, play))
+                                apex_bonus = 18.0 + 10.0 * (1.0 - warp_pen)
+                    elif planned_speed > max_anchor_speed and dur <= remain + 0.05:
+                        # Do not speed-compress an anchored climax moment (e.g. a kiss).
                         play = dur
                         src_dur = dur
                         planned_speed = 1.0
@@ -1013,27 +1376,45 @@ def search(tracks, beats, duration, start, kicks=None, downbeats=None, note="", 
                     continue
                 overlap_pen = 220.0 if overlaps else 0.0
 
+                seg_motifs = _norm_motifs(seg)
                 if last_feat is not None:
-                    pkey = (last_clip, last_out, last_phase, clip_id, seg_in, phase)
+                    pkey = (last_clip, last_out, last_phase, last_motifs, clip_id, seg_in, phase, seg_motifs)
                     cached = pair_cache.get(pkey)
                     if cached is None:
                         cached = _pair_metrics(
                             last_feat, in_feat, last_phase, phase,
                             _tag_cost(last_clip, clip_id), use_clip,
+                            out_motifs=last_motifs, in_motifs=seg_motifs,
                         )
                         pair_cache[pkey] = cached
-                    flow, gap, stopped = cached
+                    flow, gap, stopped, match_score, shared_motifs = cached
                     bonus = 0.0 if gap >= 0.18 or stopped else beat_bonus(state_t + play, marks, phase, mark_times)
                 else:
                     flow = 0.0
                     gap = 0.0
                     stopped = False
+                    match_score = 0.0
+                    shared_motifs = ()
                     bonus = beat_bonus(state_t + play, marks, phase, mark_times)
 
+                step_reserved = (
+                    {k: v for k, v in reserved_anchors.items() if k != seg_key}
+                    if apex_in_reach
+                    else reserved_anchors
+                )
                 sem_cost, sem_fit, is_avoid, is_anchor, anchor_key = _semantic_eval(
                     seg, clip_id, brief, cur_act, state_t, play, avoid_time, duration,
-                    used_anchors, reserved_anchors, track=track,
+                    used_anchors, step_reserved, track=track,
                 )
+                if apex_in_reach and not is_anchor and seg_key:
+                    is_anchor = True
+                    anchor_key = seg_key
+                    sem_cost -= 90.0
+                    if state_t <= anchor_target_t <= state_t + play:
+                        prox = max(0.0, 1.0 - abs(state_t - anchor_target_t) / 2.0)
+                        sem_cost -= 18.0 + 10.0 * prox
+                if is_anchor and apex_bonus > 0.0:
+                    sem_cost -= apex_bonus
                 # Discourage slicing the exact same labeled moment into multiple repeated beats.
                 if seg_key and seg_key in used_moments:
                     sem_cost += 95.0
@@ -1050,6 +1431,13 @@ def search(tracks, beats, duration, start, kicks=None, downbeats=None, note="", 
                     )
                     if in_late_act and sem_fit < 0.0:
                         sem_cost += 42.0
+                    elif (
+                        sem_fit < 0.0
+                        and not bool(cur_act.get("allow_avoid", False))
+                        and float(brief.get("max_avoid_ratio", 0.15)) <= 0.05
+                    ):
+                        # Keep negative-fit / tense combat shots out of pure romantic/calm builds.
+                        sem_cost += 38.0
                     if state_t + play >= duration - 0.35 and cur_act is acts[-1]:
                         if sem_fit >= 0.70:
                             sem_cost -= 24.0
@@ -1085,13 +1473,15 @@ def search(tracks, beats, duration, start, kicks=None, downbeats=None, note="", 
                 cut_cost = (flow + 18.0) if last_feat is not None else 0.0
                 if is_anchor and last_feat is not None and gap >= 0.18:
                     cut_cost -= 20.0
+                snare_hit_near = _snare_near(state_t + play, strong_snare_times) or _snare_near(state_t, strong_snare_times)
                 dur_cost = _duration_cost(
                     play, quality, phase, short_streak,
                     phrase_mode=phrase_mode, is_anchor=is_anchor, pacing=pacing,
+                    match_score=match_score, snare_near=snare_hit_near,
                 )
                 phrase_cost = 0.0 if (is_anchor or pacing == "emotional") else _phrase_pacing_cost(
                     state_t, play, quality, cur_phrase, has_heroes, snapped_boundary,
-                    drop_times=drop_boundaries,
+                    drop_times=drop_boundaries, match_score=match_score,
                 )
                 # Preserve rare hero clips during early flurries/builds when short connector clips remain unused.
                 hero_save_cost = 18.0 if (save_heroes and clip_id in hero_clips and play < 2.8) else 0.0
@@ -1114,6 +1504,8 @@ def search(tracks, beats, duration, start, kicks=None, downbeats=None, note="", 
                     "out_feat": out_feat, "track": track, "seg": seg, "state": state,
                     "sem_fit": sem_fit, "is_avoid": is_avoid,
                     "is_anchor": is_anchor, "anchor_key": anchor_key,
+                    "match_score": match_score, "shared_motifs": shared_motifs,
+                    "seg_motifs": seg_motifs, "planned_apex": planned_apex,
                 })
             step.sort(key=lambda item: (item["rate"], 0 if item["seg"]["phase"] == "follow" else 1, -item["play"]))
             top_five = step[:5]
@@ -1138,8 +1530,12 @@ def search(tracks, beats, duration, start, kicks=None, downbeats=None, note="", 
                     reason += ", internal peak on beat"
                 if item["is_anchor"]:
                     reason += ", climax anchor"
+                    if item["planned_apex"]:
+                        reason += f" (apex locked @ {item['planned_apex']['target_beat']:.2f}s)"
                 elif brief and abs(item["sem_fit"]) >= 0.15:
                     reason += f", fit {item['sem_fit']:+.2f}"
+                if item["shared_motifs"]:
+                    reason += f", motif {'/'.join(item['shared_motifs'][:2])}"
                 if item["bonus"] < 0.4 and item["play"] >= 0.8:
                     reason += "; held the action past a weak beat"
                 candidates = []
@@ -1183,6 +1579,13 @@ def search(tracks, beats, duration, start, kicks=None, downbeats=None, note="", 
                     "mood": seg_item.get("mood") or "",
                     "semantic_fit": round(float(item["sem_fit"]), 3),
                     "anchor": bool(item["is_anchor"]),
+                    "apex_t": seg_item.get("apex_t"),
+                    "motifs": list(seg_item.get("motifs") or ()),
+                    "camera_axis": str(seg_item.get("camera_axis") or ""),
+                    "portal_hint": seg_item.get("portal_hint") if seg_item.get("portal_hint") is not None else "",
+                    "match_cut_score": round(float(item["match_score"]), 3),
+                    "shared_motifs": list(item["shared_motifs"]),
+                    "planned_apex": item["planned_apex"],
                     "reason": reason,
                     "candidates": candidates,
                 }
@@ -1209,6 +1612,7 @@ def search(tracks, beats, duration, start, kicks=None, downbeats=None, note="", 
                         "clip": clip_id, "track": item["track"],
                         "out": item["out"], "out_feat": next_out_feat,
                         "shot": shot, "phase": seg_item["phase"],
+                        "motifs": item["seg_motifs"],
                     },
                     "used": parent["used"] | {clip_id},
                     "used_spans": next_spans,
@@ -1301,5 +1705,9 @@ def search(tracks, beats, duration, start, kicks=None, downbeats=None, note="", 
     return sequences
 
 
-def beam_plan(tracks, beats, duration, start, kicks=None, downbeats=None, note="", drops=None, brief=None):
-    return search(tracks, beats, duration, start, kicks, downbeats, note, drops=drops, brief=brief)[0]["plan"]
+def beam_plan(tracks, beats, duration, start, kicks=None, downbeats=None, note="", drops=None,
+              brief=None, snares=None, risers=None, sub_beats=None):
+    return search(
+        tracks, beats, duration, start, kicks, downbeats, note,
+        drops=drops, brief=brief, snares=snares, risers=risers, sub_beats=sub_beats,
+    )[0]["plan"]

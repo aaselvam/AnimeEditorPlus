@@ -29,3 +29,7 @@ class Shot:
     speed_preset: str = "normal"
     speed_keyframes: tuple = ()
     effect: str = "none"
+    composite: object = None
+    layer: int = 1
+    look: str = "native"
+    framing: str = "full"

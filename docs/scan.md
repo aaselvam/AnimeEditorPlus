@@ -16,13 +16,13 @@ This is the expensive local vision path. It never keeps the decoded frames after
 
 `describe` measures luma, color, contrast, and center of mass on 32×18 (skipping 32×18 foreground when 64×36 is available).
 
-`foreground` and `_largest_blob` run on 64×36 (sharing the computed foreground mask) and estimate subject position and how much of the frame the largest shape fills. That blob size is the scale cue used later by the beam.
+`foreground` and `_largest_blob` run on 64×36 (sharing the computed foreground mask) and estimate subject position and how much of the frame the largest shape fills. That blob size is the scale cue used later by the beam. `fg_grid` writes a 4×3 spatial foreground grid, and `edge_orientation_hist` writes an 8-bin edge orientation histogram for shape/composition matching.
 
 `held` / `held_luma` treats two frames as the same cel when mean luma change is below 2. Held frames reuse the previous unique frame's look and do not count as stopped motion.
 
 ## Motion
 
-`split_motion` divides the frame into nine blocks. On 64×36 frames with `search >= 4`, it runs a 2-level coarse-to-fine SAD search (32×18 ±3 coarse pass, 64×36 ±1 refinement) using C-level `sum(map(abs, map(sub, ...)))` and exact row-level early exit. Edge blocks estimate camera. The center block minus camera is subject motion.
+`split_motion` divides the frame into nine blocks. On 64×36 frames with `search >= 4`, it runs a 2-level coarse-to-fine SAD search (32×18 ±3 coarse pass, 64×36 ±1 refinement) using C-level `sum(map(abs, map(sub, ...)))` and exact row-level early exit. Edge blocks estimate camera translation plus `camera.zoom` and `camera.roll`. The center block minus camera is subject motion.
 
 `action_motion` then searches ±3 pixels around foreground pixels that disagree with the camera, reusing precomputed integer luma bytes.
 
@@ -40,7 +40,7 @@ This is the expensive local vision path. It never keeps the decoded frames after
 
 ## Highlight extraction ("trim the fat")
 
-`frame_salience(samples)` scores each 10 fps sample `[0..1]` directly from cached schema-9 motion features (zero rescan required):
+`frame_salience(samples)` scores each 10 fps sample `[0..1]` directly from cached schema-10 (or legacy schema-9) motion features (zero rescan required):
 
 - **Impact-frame signature**: frame-to-frame luma swings, contrast surges, and sharp motion spikes.
 - **Foreground kinetic energy**: `move.mag`, independent `subject.mag`, and active foreground coverage `act_fill`.
@@ -56,7 +56,9 @@ This is the expensive local vision path. It never keeps the decoded frames after
 
 `story_segments(samples, seconds, card=None, moments=None, max_segments=None, include_expressive=True)` merges vision-anchored moments, expressive visual-shot sub-clips (subdividing uninterrupted shots `> 5.5s` at salience valleys), and kinetic `highlight_segments` into a deduplicated sub-clip pool carrying both `kinetic_quality` and `expressive_quality` plus moment metadata.
 
-`card_for` returns a cached card when `handles.json` schema is 3 and `motion.json` schema is 9 with `blob` present. Otherwise it rescans and writes both files.
+`scan_card` returns a cached card when `handles.json` schema is 4 and `motion.json` schema is 10 with `blob` and `fg_grid` present. If a fresh scan cannot run, it falls back read-only to schema 3/9 caches and does not overwrite them. Otherwise it rescans and writes both files.
+
+`detect_portal_cues` scans sample metrics to emit deduplicated visual-transition cues (`dark_portal`, `bright_portal`, `silhouette_wipe`, and `negative_space`) for the V2 compositor and transition choreographer.
 
 ## How the planner uses a card
 

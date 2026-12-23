@@ -96,6 +96,15 @@ function draw() {
     ctx.fillStyle = "#bbb0ff";
     ctx.fillRect(left, 0, 2, h);
     ctx.fillRect(right - 2, 0, 2, h);
+    for (const riser of track.risers || []) {
+      const rStart = riser?.breath_start ?? riser?.start;
+      const rEnd = riser?.breath_end ?? riser?.drop;
+      if (rStart == null || rEnd == null || rEnd <= start || rStart >= start + duration) continue;
+      const rx1 = w * Math.max(start, rStart) / track.length;
+      const rx2 = w * Math.min(start + duration, rEnd) / track.length;
+      ctx.fillStyle = "#b388ff88";
+      ctx.fillRect(rx1, 0, Math.max(2, rx2 - rx1), 4);
+    }
     for (const [drop] of track.drops || []) {
       const dx = w * drop / track.length;
       if (drop >= start && drop < start + duration) {
@@ -307,7 +316,9 @@ function preview(name, src) {
   $("player").showModal();
 }
 $("video").onerror = () => {
-  $("videoMessage").textContent = "This preview is unavailable. Try a different clip.";
+  $("videoMessage").textContent = $("videoTitle").textContent === "Finished edit"
+    ? "This edit could not be played. Open the file from the output folder."
+    : "This preview is unavailable. Try a different clip.";
 };
 $("player").onclose = () => {
   $("video").removeAttribute("src");
@@ -378,7 +389,7 @@ async function importClips(items) {
 
 async function loadReady() {
   let added = 0, skipped = 0;
-  await task("Loading clips that already have descriptions and embeddings…", async () => {
+  await task("Loading clips that already have descriptions…", async () => {
     const result = await api("/ready", {});
     result.issues.forEach(issue);
     skipped = result.skipped || 0;
@@ -470,12 +481,22 @@ $("generate").onclick = () => {
     const selected = [...clips.values()].filter(c => c.selected);
     const options = {duration, start,
                      style: ($("style") && $("style").value) || "flow",
+                     look: ($("look") && $("look").value) || "auto",
+                     framing: ($("framing") && $("framing").value) || "auto",
+                     fx_intensity: ($("fxIntensity") && $("fxIntensity").value) || "balanced",
                      direction: ($("direction") && $("direction").value || "").trim(), track: track.id,
                      clips: Object.fromEntries(selected.map(c => [c.id, c.motion]))};
     const result = await api("/export", pcmSection(), {"X-Edit": JSON.stringify(options)});
     $("done").hidden = false;
     const joins = result.transitions?.length ? ` · ${result.transitions.join(", ")}` : "";
-    $("stats").textContent = `${duration}s · ${result.shots} shots · ${result.punches} accents${joins}`;
+    const lookName = result.look ? ` · ${result.look}` : "";
+    const score = typeof result.aesthetic === "number" ? result.aesthetic
+      : result.aesthetic?.overall ?? result.aesthetic?.score ?? result.aesthetic?.total;
+    const aesthetic = typeof score === "number" && Number.isFinite(score) ? ` · Aesthetic ${Math.round(score)}/100` : "";
+    const pieces = Array.isArray(result.set_pieces) && result.set_pieces.length
+      ? ` · ${result.set_pieces.map(p => typeof p === "string" ? p : (p?.name || p?.kind || "")).filter(Boolean).join(", ")}`
+      : "";
+    $("stats").textContent = `${duration}s · ${result.shots} shots · ${result.punches} accents${joins}${lookName}${aesthetic}${pieces}`;
     $("filePath").textContent = result.video ? `${result.path}\n${result.video}` : result.path;
     $("playEdit").hidden = !result.video;
     $("done").scrollIntoView({block: "nearest"});

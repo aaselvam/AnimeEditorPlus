@@ -471,6 +471,307 @@ def exposure_pop_effect():
     return macro("AEP_ExposurePop", "Pop", "Pop", tools)
 
 
+# --- Phase 4: Physics-based transitions & organic camera rig ---
+
+def camera_shake(name, ax=0.027, ay=0.030, angle=3.2, zoom=0.08, lam=0.45, blur=0.14):
+    """Damped multi-frequency spring camera-shake transition with mirrored edges."""
+    tools = "\n".join([
+        progress("Expo", "Expo"),
+        mover("Outgoing", (0.5, 0.5), (0.5, 0.5), 1.06, ease_in="Expo", ease_out="Expo"),
+        mover("Incoming", (0.5, 0.5), (0.5, 0.5), 1.06, ease_in="Expo", ease_out="Expo"),
+        dissolve("Mix", "Outgoing", "Incoming"),
+        f"""\t\t\t\tShakeMove = Transform {{ Inputs = {{
+\t\t\t\t\tInput = Input {{ SourceOp = "Mix", Source = "Output", }},
+\t\t\t\t\tCenter = Input {{ Value = {{ 0.5, 0.5 }}, Expression = "Point(0.5 + {ax}*exp(-{lam}*Progress.Value*10)*(sin(2.4*Progress.Value*10)+0.45*sin(5.1*Progress.Value*10+0.7)), 0.5 + {ay}*exp(-{lam}*Progress.Value*10)*(cos(2.9*Progress.Value*10)+0.4*sin(6.3*Progress.Value*10)))", }},
+\t\t\t\t\tAngle = Input {{ Value = 0, Expression = "{angle}*exp(-{lam}*Progress.Value*10)*sin(3.1*Progress.Value*10)", }},
+\t\t\t\t\tSize = Input {{ Value = 1, Expression = "1 + {zoom}*exp(-{round(lam * 1.4, 3)}*Progress.Value*10)", }},
+\t\t\t\t\tEdges = Input {{ Value = 3, }},
+\t\t\t\t}}, ViewInfo = OperatorInfo {{ Pos = {{ 320, 20 }} }}, }},""",
+        dir_blur("ShakeBlur", "ShakeMove", 0, blur),
+    ])
+    return macro(name, "ShakeBlur", "Outgoing", tools, "Incoming")
+
+
+def optical_flash(name="AEP_OpticalFlash", gain=2.2, glow_size=26.0, red=1.08, green=1.0, blue=0.92):
+    """Peak highlight halation/SoftGlow optical flash transition."""
+    tools = "\n".join([
+        progress("Expo", "Cubic"),
+        mover("Outgoing", (0.5, 0.5), (0.5, 0.5), 1.04, ease_in="Expo", ease_out="Cubic"),
+        mover("Incoming", (0.5, 0.5), (0.5, 0.5), 1.04, ease_in="Expo", ease_out="Cubic"),
+        dissolve("Mix", "Outgoing", "Incoming"),
+        f"""\t\t\t\tHaloGlow = SoftGlow {{ Inputs = {{
+\t\t\t\t\tInput = Input {{ SourceOp = "Mix", Source = "Output", }},
+\t\t\t\t\tThreshold = Input {{ Value = 0.45, }},
+\t\t\t\t\tGain = Input {{ Value = 0, Expression = "{gain}*sin(pi*Progress.Value)", }},
+\t\t\t\t\tXGlowSize = Input {{ Value = {glow_size}, }},
+\t\t\t\t\tRedScale = Input {{ Value = {red}, }},
+\t\t\t\t\tGreenScale = Input {{ Value = {green}, }},
+\t\t\t\t\tBlueScale = Input {{ Value = {blue}, }},
+\t\t\t\t}}, ViewInfo = OperatorInfo {{ Pos = {{ 330, 20 }} }}, }},""",
+        f"""\t\t\t\tFlashGain = BrightnessContrast {{ Inputs = {{
+\t\t\t\t\tInput = Input {{ SourceOp = "HaloGlow", Source = "Output", }},
+\t\t\t\t\tGain = Input {{ Value = 1, Expression = "1+0.65*sin(pi*Progress.Value)", }},
+\t\t\t\t\tGamma = Input {{ Value = 1, Expression = "1+0.25*sin(pi*Progress.Value)", }},
+\t\t\t\t}}, ViewInfo = OperatorInfo {{ Pos = {{ 430, 20 }} }}, }},""",
+    ])
+    return macro(name, "FlashGain", "Outgoing", tools, "Incoming")
+
+
+def tinted_leak(name, r, g, b, glow_size=28.0, opacity=0.88):
+    """Tinted optical light leak transition with SoftGlow halation & Screen blend."""
+    tools = "\n".join([
+        progress("Sine", "Sine"),
+        mover("Outgoing", (0.5, 0.5), (0.52, 0.5), 1.04, ease_in="Sine", ease_out="Sine"),
+        mover("Incoming", (0.48, 0.5), (0.5, 0.5), 1.04, ease_in="Sine", ease_out="Sine"),
+        dissolve("Mix", "Outgoing", "Incoming"),
+        f"""\t\t\t\tLeakGlow = SoftGlow {{ Inputs = {{
+\t\t\t\t\tInput = Input {{ SourceOp = "Mix", Source = "Output", }},
+\t\t\t\t\tThreshold = Input {{ Value = 0.5, }},
+\t\t\t\t\tGain = Input {{ Value = 0, Expression = "1.35*sin(pi*Progress.Value)", }},
+\t\t\t\t\tXGlowSize = Input {{ Value = {glow_size}, }},
+\t\t\t\t\tRedScale = Input {{ Value = {num(max(0.6, r + 0.25))}, }},
+\t\t\t\t\tGreenScale = Input {{ Value = {num(max(0.6, g + 0.25))}, }},
+\t\t\t\t\tBlueScale = Input {{ Value = {num(max(0.6, b + 0.25))}, }},
+\t\t\t\t}}, ViewInfo = OperatorInfo {{ Pos = {{ 310, 20 }} }}, }},""",
+        solid("LeakMatte", r, g, b),
+        overlay("LeakMerge", "LeakGlow", "LeakMatte", "Screen", opacity),
+    ])
+    return macro(name, "LeakMerge", "Outgoing", tools, "Incoming")
+
+
+def glitch_tear(name="AEP_GlitchTear", rgb_shift=0.022, jitter=0.032):
+    """Aggressive film-gate horizontal tear glitch with mirrored edges & RGB split."""
+    tools = "\n".join([
+        progress("Expo", "Expo"),
+        mover("Outgoing", (0.5, 0.5), (0.5, 0.5), 1.06, ease_in="Expo", ease_out="Expo"),
+        mover("Incoming", (0.5, 0.5), (0.5, 0.5), 1.06, ease_in="Expo", ease_out="Expo"),
+        dissolve("Mix", "Outgoing", "Incoming"),
+        f"""\t\t\t\tTearJitter = Transform {{ Inputs = {{
+\t\t\t\t\tInput = Input {{ SourceOp = "Mix", Source = "Output", }},
+\t\t\t\t\tCenter = Input {{ Value = {{ 0.5, 0.5 }}, Expression = "Point(0.5 + {jitter}*sin(pi*Progress.Value)*sin(time*27), 0.5 + {jitter*0.35:.4f}*sin(pi*Progress.Value)*cos(time*17))", }},
+\t\t\t\t\tEdges = Input {{ Value = 3, }},
+\t\t\t\t}}, ViewInfo = OperatorInfo {{ Pos = {{ 260, 20 }} }}, }},""",
+        f"""\t\t\t\tRedShift = Transform {{ Inputs = {{
+\t\t\t\t\tInput = Input {{ SourceOp = "TearJitter", Source = "Output", }},
+\t\t\t\t\tCenter = Input {{ Value = {{ 0.5, 0.5 }}, Expression = "Point(0.5 - {rgb_shift}*sin(pi*Progress.Value), 0.5)", }},
+\t\t\t\t\tEdges = Input {{ Value = 3, }},
+\t\t\t\t}}, ViewInfo = OperatorInfo {{ Pos = {{ 340, -10 }} }}, }},""",
+        f"""\t\t\t\tBlueShift = Transform {{ Inputs = {{
+\t\t\t\t\tInput = Input {{ SourceOp = "TearJitter", Source = "Output", }},
+\t\t\t\t\tCenter = Input {{ Value = {{ 0.5, 0.5 }}, Expression = "Point(0.5 + {rgb_shift}*sin(pi*Progress.Value), 0.5)", }},
+\t\t\t\t\tEdges = Input {{ Value = 3, }},
+\t\t\t\t}}, ViewInfo = OperatorInfo {{ Pos = {{ 340, 50 }} }}, }},""",
+        f"""\t\t\t\tSplitRG = ChannelBoolean {{ Inputs = {{
+\t\t\t\t\tBackground = Input {{ SourceOp = "TearJitter", Source = "Output", }},
+\t\t\t\t\tForeground = Input {{ SourceOp = "RedShift", Source = "Output", }},
+\t\t\t\t\tToRed = Input {{ Value = 5, }},
+\t\t\t\t\tToGreen = Input {{ Value = 1, }},
+\t\t\t\t\tToBlue = Input {{ Value = 2, }},
+\t\t\t\t\tToAlpha = Input {{ Value = 3, }},
+\t\t\t\t}}, ViewInfo = OperatorInfo {{ Pos = {{ 430, 10 }} }}, }},""",
+        f"""\t\t\t\tSplitRGB = ChannelBoolean {{ Inputs = {{
+\t\t\t\t\tBackground = Input {{ SourceOp = "SplitRG", Source = "Output", }},
+\t\t\t\t\tForeground = Input {{ SourceOp = "BlueShift", Source = "Output", }},
+\t\t\t\t\tToRed = Input {{ Value = 0, }},
+\t\t\t\t\tToGreen = Input {{ Value = 1, }},
+\t\t\t\t\tToBlue = Input {{ Value = 7, }},
+\t\t\t\t\tToAlpha = Input {{ Value = 3, }},
+\t\t\t\t}}, ViewInfo = OperatorInfo {{ Pos = {{ 520, 20 }} }}, }},""",
+        f"""\t\t\t\tTearSnap = BrightnessContrast {{ Inputs = {{
+\t\t\t\t\tInput = Input {{ SourceOp = "SplitRGB", Source = "Output", }},
+\t\t\t\t\tContrast = Input {{ Value = 0, Expression = "0.22*sin(pi*Progress.Value)", }},
+\t\t\t\t\tSaturation = Input {{ Value = 1, Expression = "1+0.18*sin(pi*Progress.Value)", }},
+\t\t\t\t}}, ViewInfo = OperatorInfo {{ Pos = {{ 610, 20 }} }}, }},""",
+    ])
+    return macro(name, "TearSnap", "Outgoing", tools, "Incoming")
+
+
+def handheld_drift_effect():
+    """Gentle organic low-frequency handheld camera drift with mirrored edges."""
+    tools = f"""\t\t\t\tDrift = Transform {{ Inputs = {{
+\t\t\t\t\tSize = Input {{ Value = 1.03, }},
+\t\t\t\t\tCenter = Input {{ Value = {{ 0.5, 0.5 }}, Expression = "Point(0.5 + 0.006*math.sin(time*0.17) + 0.0025*math.sin(time*0.41), 0.5 + 0.005*math.cos(time*0.23) + 0.002*math.sin(time*0.37))", }},
+\t\t\t\t\tAngle = Input {{ Value = 0, Expression = "0.35*math.sin(time*0.19)", }},
+\t\t\t\t\tEdges = Input {{ Value = 3, }},
+\t\t\t\t}}, ViewInfo = OperatorInfo {{ Pos = {{ 0, 0 }} }}, }},"""
+    return macro("AEP_HandheldDrift", "Drift", "Drift", tools)
+
+
+def beat_breathe_effect():
+    """Subtle periodic zoom breathe (1.00 -> 1.035 -> 1.00) with mirrored edges."""
+    tools = f"""\t\t\t\tBreathe = Transform {{ Inputs = {{
+\t\t\t\t\tSize = Input {{ Value = 1, Expression = "1 + 0.035 * (0.5 - 0.5 * math.cos(time * 0.5236))", }},
+\t\t\t\t\tEdges = Input {{ Value = 3, }},
+\t\t\t\t}}, ViewInfo = OperatorInfo {{ Pos = {{ 0, 0 }} }}, }},"""
+    return macro("AEP_BeatBreathe", "Breathe", "Breathe", tools)
+
+
+# --- Phase 5: Multi-layer V2 portal & double-exposure effects ---
+
+def luma_portal_dark_effect():
+    """V2 luma-key portal cutting out expanding dark cavity while zooming into center."""
+    tools = "\n".join([
+        progress("Expo", "Cubic"),
+        f"""\t\t\t\tPortalZoom = Transform {{ Inputs = {{
+\t\t\t\t\tSize = Input {{ Value = 1, Expression = "1 + 1.45 * Progress.Value", }},
+\t\t\t\t\tCenter = Input {{ Value = {{ 0.5, 0.5 }}, }},
+\t\t\t\t\tEdges = Input {{ Value = 3, }},
+\t\t\t\t}}, ViewInfo = OperatorInfo {{ Pos = {{ 0, 0 }} }}, }},""",
+        f"""\t\t\t\tPortalKey = LumaKeyer {{ Inputs = {{
+\t\t\t\t\tInput = Input {{ SourceOp = "PortalZoom", Source = "Output", }},
+\t\t\t\t\tLow = Input {{ Value = 0.06, Expression = "0.06 + 0.36 * Progress.Value", }},
+\t\t\t\t\tHigh = Input {{ Value = 0.20, Expression = "0.20 + 0.44 * Progress.Value", }},
+\t\t\t\t\tSoftEdge = Input {{ Value = 0.14, }},
+\t\t\t\t\tInvert = Input {{ Value = 0, }},
+\t\t\t\t}}, ViewInfo = OperatorInfo {{ Pos = {{ 140, 0 }} }}, }},""",
+    ])
+    return macro("AEP_LumaPortalDark", "PortalKey", "PortalZoom", tools)
+
+
+def luma_portal_bright_effect():
+    """V2 inverted luma-key portal with SoftGlow erupting through bright highlights."""
+    tools = "\n".join([
+        progress("Expo", "Cubic"),
+        f"""\t\t\t\tPortalZoom = Transform {{ Inputs = {{
+\t\t\t\t\tSize = Input {{ Value = 1, Expression = "1 + 1.40 * Progress.Value", }},
+\t\t\t\t\tCenter = Input {{ Value = {{ 0.5, 0.5 }}, }},
+\t\t\t\t\tEdges = Input {{ Value = 3, }},
+\t\t\t\t}}, ViewInfo = OperatorInfo {{ Pos = {{ 0, 0 }} }}, }},""",
+        f"""\t\t\t\tPortalKey = LumaKeyer {{ Inputs = {{
+\t\t\t\t\tInput = Input {{ SourceOp = "PortalZoom", Source = "Output", }},
+\t\t\t\t\tLow = Input {{ Value = 0.58, Expression = "0.58 - 0.34 * Progress.Value", }},
+\t\t\t\t\tHigh = Input {{ Value = 0.94, Expression = "0.94 - 0.42 * Progress.Value", }},
+\t\t\t\t\tSoftEdge = Input {{ Value = 0.16, }},
+\t\t\t\t\tInvert = Input {{ Value = 1, }},
+\t\t\t\t}}, ViewInfo = OperatorInfo {{ Pos = {{ 140, 0 }} }}, }},""",
+        f"""\t\t\t\tPortalGlow = SoftGlow {{ Inputs = {{
+\t\t\t\t\tInput = Input {{ SourceOp = "PortalKey", Source = "Output", }},
+\t\t\t\t\tThreshold = Input {{ Value = 0.60, }},
+\t\t\t\t\tGain = Input {{ Value = 1.25, Expression = "0.8 + 0.9*sin(pi*Progress.Value)", }},
+\t\t\t\t\tXGlowSize = Input {{ Value = 22, }},
+\t\t\t\t}}, ViewInfo = OperatorInfo {{ Pos = {{ 280, 0 }} }}, }},""",
+    ])
+    return macro("AEP_LumaPortalBright", "PortalGlow", "PortalZoom", tools)
+
+
+def double_exposure_effect():
+    """Screen-blend double exposure Merge with eased AnimCurves opacity ramp."""
+    tools = "\n".join([
+        progress("Sine", "Sine"),
+        mover("LayerA", (0.5, 0.5), (0.515, 0.5), 1.03, ease_in="Sine", ease_out="Sine"),
+        mover("LayerB", (0.485, 0.5), (0.5, 0.5), 1.03, ease_in="Sine", ease_out="Sine"),
+        f"""\t\t\t\tDoubleBlend = Merge {{ Inputs = {{
+\t\t\t\t\tBackground = Input {{ SourceOp = "LayerA", Source = "Output", }},
+\t\t\t\t\tForeground = Input {{ SourceOp = "LayerB", Source = "Output", }},
+\t\t\t\t\tApplyMode = Input {{ Value = FuID {{ "Screen" }}, }},
+\t\t\t\t\tBlend = Input {{ Value = 0, Expression = "0.85*sin(pi*Progress.Value)", }},
+\t\t\t\t\tPerformDepthMerge = Input {{ Value = 0, }},
+\t\t\t\t}}, ViewInfo = OperatorInfo {{ Pos = {{ 160, 20 }} }}, }},""",
+    ])
+    return macro("AEP_DoubleExposure", "DoubleBlend", "LayerA", tools, "LayerB")
+
+
+def silhouette_wipe_effect():
+    """Foreground silhouette wipe using a luma matte and a directional reveal."""
+    tools = "\n".join([
+        progress("Expo", "Sine"),
+        mover("WipeA", (0.5, 0.5), (0.5, 0.5), 1.04, ease_in="Expo", ease_out="Sine"),
+        mover("WipeB", (0.5, 0.5), (0.5, 0.5), 1.02, ease_in="Sine", ease_out="Expo"),
+        f"""\t\t\t\tWipeMatte = BitmapMask {{ Inputs = {{
+\t\t\t\t\tFilter = Input {{ Value = FuID {{ "Fast Gaussian" }}, }},
+\t\t\t\t\tSoftEdge = Input {{ Value = 0.04, }},
+\t\t\t\t\tLow = Input {{ Value = 0.18, }},
+\t\t\t\t\tHigh = Input {{ Value = 0.42, }},
+\t\t\t\t\tChannel = Input {{ Value = FuID {{ "Luminance" }}, }},
+\t\t\t\t}}, ViewInfo = OperatorInfo {{ Pos = {{ 0, 60 }} }}, }},""",
+        f"""\t\t\t\tWipeMerge = Merge {{ Inputs = {{
+\t\t\t\t\tBackground = Input {{ SourceOp = "WipeB", Source = "Output", }},
+\t\t\t\t\tForeground = Input {{ SourceOp = "WipeA", Source = "Output", }},
+\t\t\t\t\tEffectMask = Input {{ SourceOp = "WipeMatte", Source = "Mask", }},
+\t\t\t\t\tBlend = Input {{ Value = 1, Expression = "Progress.Value", }},
+\t\t\t\t\tPerformDepthMerge = Input {{ Value = 0, }},
+\t\t\t\t}}, ViewInfo = OperatorInfo {{ Pos = {{ 180, 0 }} }}, }},""",
+    ])
+    return macro("AEP_SilhouetteWipe", "WipeMerge", "WipeA", tools, "WipeB")
+
+
+def echo_burst_effect():
+    """Short echo/trail burst using a delayed merge and exposure pop."""
+    tools = "\n".join([
+        progress("Quad", "Sine"),
+        mover("EchoA", (0.5, 0.5), (0.5, 0.5), 1.0, ease_in="Quad", ease_out="Sine"),
+        mover("EchoB", (0.5, 0.5), (0.508, 0.5), 1.03, ease_in="Sine", ease_out="Quad"),
+        f"""\t\t\t\tEchoMerge = Merge {{ Inputs = {{
+\t\t\t\t\tBackground = Input {{ SourceOp = "EchoA", Source = "Output", }},
+\t\t\t\t\tForeground = Input {{ SourceOp = "EchoB", Source = "Output", }},
+\t\t\t\t\tApplyMode = Input {{ Value = FuID {{ "Screen" }}, }},
+\t\t\t\t\tBlend = Input {{ Value = 0, Expression = "0.55*sin(pi*Progress.Value)", }},
+\t\t\t\t\tPerformDepthMerge = Input {{ Value = 0, }},
+\t\t\t\t}}, ViewInfo = OperatorInfo {{ Pos = {{ 180, 0 }} }}, }},""",
+    ])
+    return macro("AEP_EchoBurst", "EchoMerge", "EchoA", tools, "EchoB")
+
+
+# --- Phase 6: Adjustment Clip Looks & Dynamic Letterbox ---
+
+def adjustment_look(name, contrast, saturation, gain, gamma, lift,
+                    gain_rgb, lift_rgb, glow_threshold, glow_gain, glow_size, glow_rgb):
+    """Multi-node Fusion adjustment look: BrightnessContrast + ColorGain + SoftGlow."""
+    r, g, b = gain_rgb
+    lr, lg, lb = lift_rgb
+    gr, gg, gb = glow_rgb
+    tools = f"""\t\t\t\tGrade = BrightnessContrast {{ Inputs = {{
+\t\t\t\t\tContrast = Input {{ Value = {contrast}, }},
+\t\t\t\t\tSaturation = Input {{ Value = {saturation}, }},
+\t\t\t\t\tGain = Input {{ Value = {gain}, }},
+\t\t\t\t\tGamma = Input {{ Value = {gamma}, }},
+\t\t\t\t\tLift = Input {{ Value = {lift}, }},
+\t\t\t\t}}, ViewInfo = OperatorInfo {{ Pos = {{ 0, 0 }} }}, }},
+\t\t\t\tTone = ColorGain {{ Inputs = {{
+\t\t\t\t\tInput = Input {{ SourceOp = "Grade", Source = "Output", }},
+\t\t\t\t\tGainRed = Input {{ Value = {r}, }},
+\t\t\t\t\tGainGreen = Input {{ Value = {g}, }},
+\t\t\t\t\tGainBlue = Input {{ Value = {b}, }},
+\t\t\t\t\tLiftRed = Input {{ Value = {lr}, }},
+\t\t\t\t\tLiftGreen = Input {{ Value = {lg}, }},
+\t\t\t\t\tLiftBlue = Input {{ Value = {lb}, }},
+\t\t\t\t}}, ViewInfo = OperatorInfo {{ Pos = {{ 120, 0 }} }}, }},
+\t\t\t\tHalation = SoftGlow {{ Inputs = {{
+\t\t\t\t\tInput = Input {{ SourceOp = "Tone", Source = "Output", }},
+\t\t\t\t\tThreshold = Input {{ Value = {glow_threshold}, }},
+\t\t\t\t\tGain = Input {{ Value = {glow_gain}, }},
+\t\t\t\t\tXGlowSize = Input {{ Value = {glow_size}, }},
+\t\t\t\t\tRedScale = Input {{ Value = {gr}, }},
+\t\t\t\t\tGreenScale = Input {{ Value = {gg}, }},
+\t\t\t\t\tBlueScale = Input {{ Value = {gb}, }},
+\t\t\t\t}}, ViewInfo = OperatorInfo {{ Pos = {{ 240, 0 }} }}, }},"""
+    return macro(name, "Halation", "Grade", tools)
+
+
+def dynamic_letterbox_effect():
+    """Animated 2.35:1 cinema letterbox framing using RectangleMask & Transform."""
+    tools = "\n".join([
+        progress("Sine", "Sine"),
+        f"""\t\t\t\tFrameTransform = Transform {{ Inputs = {{
+\t\t\t\t\tEdges = Input {{ Value = 3, }},
+\t\t\t\t}}, ViewInfo = OperatorInfo {{ Pos = {{ 0, 0 }} }}, }},""",
+        f"""\t\t\t\tLetterboxMask = RectangleMask {{ Inputs = {{
+\t\t\t\t\tFilter = Input {{ Value = FuID {{ "Fast Gaussian" }}, }},
+\t\t\t\t\tWidth = Input {{ Value = 1, }},
+\t\t\t\t\tHeight = Input {{ Value = 0.7556, Expression = "1 - 0.2444 * (0.5 + 0.5 * math.cos(pi * Progress.Value))", }},
+\t\t\t\t\tCenter = Input {{ Value = {{ 0.5, 0.5 }}, }},
+\t\t\t\t}}, ViewInfo = OperatorInfo {{ Pos = {{ 0, 60 }} }}, }},""",
+        solid("LetterboxMatte", 0, 0, 0),
+        f"""\t\t\t\tLetterboxMerge = Merge {{ Inputs = {{
+\t\t\t\t\tBackground = Input {{ SourceOp = "LetterboxMatte", Source = "Output", }},
+\t\t\t\t\tForeground = Input {{ SourceOp = "FrameTransform", Source = "Output", }},
+\t\t\t\t\tEffectMask = Input {{ SourceOp = "LetterboxMask", Source = "Mask", }},
+\t\t\t\t\tPerformDepthMerge = Input {{ Value = 0, }},
+\t\t\t\t}}, ViewInfo = OperatorInfo {{ Pos = {{ 180, 0 }} }}, }},""",
+    ])
+    return macro("AEP_DynamicLetterbox", "LetterboxMerge", "FrameTransform", tools)
+
+
 def write(folder=OUT):
     folder = Path(folder)
     transitions = folder / "Transitions"
@@ -497,12 +798,47 @@ def write(folder=OUT):
         (transitions / "AEP Light Leak.setting", light_leak()),
         (transitions / "AEP Dip Black.setting", dip_color("AEP_DipBlack", 0, 0, 0)),
         (transitions / "AEP Dip White.setting", dip_color("AEP_DipWhite", 1, 1, 1)),
+        (transitions / "AEP Camera Shake Hard.setting", camera_shake("AEP_CameraShakeHard", 0.027, 0.030, 3.2, 0.08, 0.45, 0.16)),
+        (transitions / "AEP Camera Shake Soft.setting", camera_shake("AEP_CameraShakeSoft", 0.015, 0.017, 1.6, 0.045, 0.38, 0.09)),
+        (transitions / "AEP Camera Shake Hit.setting", camera_shake("AEP_CameraShakeHit", 0.033, 0.037, 4.0, 0.10, 0.58, 0.20)),
+        (transitions / "AEP Optical Flash.setting", optical_flash("AEP_OpticalFlash")),
+        (transitions / "AEP Warm Leak.setting", tinted_leak("AEP_WarmLeak", 1.0, 0.46, 0.12, 30.0, 0.90)),
+        (transitions / "AEP Neon Leak.setting", tinted_leak("AEP_NeonLeak", 0.92, 0.18, 0.95, 28.0, 0.86)),
+        (transitions / "AEP Glitch Tear.setting", glitch_tear("AEP_GlitchTear")),
     ]
     files += [(effects / f"AEP {name}.setting", grade(name, *values)) for name, values in GRADES.items()]
     files += [
         (effects / "AEP Zoom Settle.setting", zoom_settle_effect()),
         (effects / "AEP Impact Shake.setting", impact_shake_effect()),
         (effects / "AEP Exposure Pop.setting", exposure_pop_effect()),
+        (effects / "AEP Handheld Drift.setting", handheld_drift_effect()),
+        (effects / "AEP Beat Breathe.setting", beat_breathe_effect()),
+        (effects / "AEP Luma Portal Dark.setting", luma_portal_dark_effect()),
+        (effects / "AEP Luma Portal Bright.setting", luma_portal_bright_effect()),
+        (effects / "AEP Double Exposure.setting", double_exposure_effect()),
+        (effects / "AEP Silhouette Wipe.setting", silhouette_wipe_effect()),
+        (effects / "AEP Echo Burst.setting", echo_burst_effect()),
+        (effects / "AEP Cyberpunk Neon.setting", adjustment_look(
+            "AEP_CyberpunkNeon", 0.16, 1.28, 1.02, 0.94, -0.02,
+            (1.14, 0.96, 1.16), (-0.03, -0.01, 0.04),
+            0.56, 1.45, 22.0, (1.28, 0.88, 1.26),
+        )),
+        (effects / "AEP Cinema Halation.setting", adjustment_look(
+            "AEP_CinemaHalation", 0.12, 1.10, 1.02, 0.97, 0.0,
+            (1.12, 1.04, 0.90), (0.02, 0.0, -0.03),
+            0.60, 1.25, 20.0, (1.30, 1.06, 0.82),
+        )),
+        (effects / "AEP Dark Trance.setting", adjustment_look(
+            "AEP_DarkTrance", 0.22, 0.94, 1.0, 0.91, -0.03,
+            (1.10, 0.97, 0.98), (-0.04, 0.01, 0.05),
+            0.58, 1.30, 18.0, (1.24, 0.94, 0.96),
+        )),
+        (effects / "AEP Dream Romance.setting", adjustment_look(
+            "AEP_DreamRomance", 0.04, 1.08, 1.03, 1.05, 0.02,
+            (1.08, 1.04, 0.97), (0.03, 0.01, 0.0),
+            0.52, 1.15, 24.0, (1.20, 1.08, 0.96),
+        )),
+        (effects / "AEP Dynamic Letterbox.setting", dynamic_letterbox_effect()),
     ]
     for dest, text in files:
         dest.write_text(text, encoding="utf-8")
