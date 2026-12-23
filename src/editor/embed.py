@@ -279,6 +279,10 @@ def _fresh(path, source, prepared):
         return False
     if data.get("model") != MODEL or not data.get("handles"):
         return False
+    if data.get("schema") != EMBED_SCHEMA:
+        return False
+    if any(not handle.get("fg_vector") for handle in data.get("handles") or []):
+        return False
     if data.get("source_size") != source.stat().st_size:
         return False
     if prepared and prepared.is_file() and data.get("prepared_size") != prepared.stat().st_size:

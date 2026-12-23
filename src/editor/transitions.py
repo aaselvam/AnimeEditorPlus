@@ -691,7 +691,7 @@ def _build_dip(name, total, fps, w, h):
         _norm_chain("0:v", "an", half_a, fps, w, h),
         f"[1:v]setpts=PTS-STARTPTS,fps={fps},settb=1/{fps},"
         f"scale={w}:{h}:force_original_aspect_ratio=increase,"
-        f"crop={w}:{h},setsar=1,trim=start_frame={half_a}:end_frame={half_a + half_b},"
+        f"crop={w}:{h},setsar=1,trim=start_frame=0:end_frame={half_b},"
         f"setpts=PTS-STARTPTS,format=yuv420p[bn]",
         f"[an]fade=t=out:st=0:d={d_a:.5f}:color={color},format=yuv420p[a_fx]",
         f"[bn]fade=t=in:st=0:d={d_b:.5f}:color={color},format=yuv420p[b_fx]",

@@ -32,6 +32,10 @@ DEFAULT_MIN_RATE = 0.40
 DEFAULT_MAX_RATE = 3.50
 _QUAD_STEPS = 256
 _EPS = 1e-9
+# Piecewise-linear setpts / XML keyframes sample the C1 Hermite curve every
+# timeline frame at 24 fps so in-between drift stays under ~0.5 frame.
+_HERMITE_SAMPLE_FPS = 24.0
+_HERMITE_SAMPLE_FRAMES = 1
 
 
 def _clamp(value, lo, hi):
@@ -961,11 +965,78 @@ def source_seconds(curve, slot_seconds=None):
     return max(0.0, slot_s * rate)
 
 
+def _uses_hermite(curve, pts=None):
+    pts = _curve_points(curve) if pts is None else pts
+    return curve.get("kind") != "constant" and len(pts) > 2
+
+
+def _dense_hermite_points(curve, slot_seconds=None, sample_dt=None):
+    """Sample the C1 Hermite path at a fixed interval, keeping original knots.
+
+    Returns strictly increasing ``(t_tl, t_src)`` pairs in the output slot's
+    timebase. Both axes are uniformly scaled when ``slot_seconds`` differs from
+    ``curve['slot_dur']``, matching the historical ``compile_setpts`` convention.
+    """
+    pts = _curve_points(curve)
+    base_dur = float(curve.get("slot_dur", pts[-1][0]))
+    slot_s = _normalize_duration(base_dur if slot_seconds is None else slot_seconds)
+    scale_t = slot_s / base_dur if base_dur > 1e-9 else 1.0
+    inv_scale = (base_dur / slot_s) if slot_s > 1e-9 else 1.0
+    if sample_dt is None:
+        sample_dt = float(_HERMITE_SAMPLE_FRAMES) / float(_HERMITE_SAMPLE_FPS)
+    sample_dt = max(1e-4, float(sample_dt))
+
+    knot_times = [0.0]
+    for t_tl, _s in pts:
+        knot_times.append(_clamp(float(t_tl) * scale_t, 0.0, slot_s))
+    knot_times.append(slot_s)
+    knot_times.sort()
+
+    cleaned_knots = [0.0]
+    min_sep = 1e-5
+    for t_tl in knot_times[1:]:
+        if t_tl - cleaned_knots[-1] > min_sep and slot_s - t_tl > min_sep:
+            cleaned_knots.append(t_tl)
+    cleaned_knots.append(slot_s)
+
+    times = list(cleaned_knots)
+    t = sample_dt
+    while t < slot_s - 1e-9:
+        if all(abs(t - kt) > min_sep for kt in cleaned_knots):
+            times.append(t)
+        t += sample_dt
+    times.sort()
+
+    cleaned = [0.0]
+    for t_tl in times[1:]:
+        t_tl = _clamp(float(t_tl), 0.0, slot_s)
+        if t_tl - cleaned[-1] > min_sep and slot_s - t_tl > min_sep:
+            cleaned.append(t_tl)
+    cleaned.append(slot_s)
+
+    dense = []
+    last_s = -1.0
+    for t_tl in cleaned:
+        t_src = eval_src(curve, t_tl * inv_scale) * scale_t
+        if dense and t_src <= last_s:
+            t_src = last_s + 1e-6
+        dense.append((t_tl, t_src))
+        last_s = t_src
+    dense[0] = (0.0, 0.0)
+    end_src = float(curve.get("src_dur", pts[-1][1])) * scale_t
+    if end_src <= dense[-2][1]:
+        end_src = dense[-2][1] + 1e-6
+    dense[-1] = (slot_s, end_src)
+    return dense
+
+
 def compile_setpts(curve, slot_seconds=None, lead_seconds=0.0):
     """Compile adaptive piecewise breakpoints into a single-pass FFmpeg ``setpts`` filter.
 
     Follows the exact nesting convention of ``looks.speed_setpts_filter``, continuing
-    at 1.0x past ``slot_seconds`` so overlap handles remain crisp.
+    at 1.0x past ``slot_seconds`` so overlap handles remain crisp. Spline curves are
+    densified by sampling ``eval_src`` every frame at 24 fps so the piecewise-linear
+    remap tracks the C1 Hermite path.
     """
     pts = _curve_points(curve)
     base_dur = float(curve.get("slot_dur", pts[-1][0]))
@@ -980,8 +1051,13 @@ def compile_setpts(curve, slot_seconds=None, lead_seconds=0.0):
     if (kind == "constant" or len(pts) <= 2) and lead_s <= 1e-4:
         return f"setpts=(PTS-STARTPTS)/{rate:.5f}"
 
+    if _uses_hermite(curve, pts):
+        work_pts = _dense_hermite_points(curve, slot_seconds=slot_s)
+    else:
+        scale_t = slot_s / base_dur if base_dur > 1e-9 else 1.0
+        work_pts = [(float(t) * scale_t, float(s) * scale_t) for t, s in pts]
+
     # Build continuous (src_start, src_end, tl_start, piece_rate) pieces.
-    scale_t = slot_s / base_dur if base_dur > 1e-9 else 1.0
     pieces = []
     s_cur = 0.0
     t_cur = 0.0
@@ -990,11 +1066,11 @@ def compile_setpts(curve, slot_seconds=None, lead_seconds=0.0):
         s_cur = lead_s
         t_cur = lead_s
 
-    for i in range(1, len(pts)):
-        t0, s0 = pts[i - 1]
-        t1, s1 = pts[i]
-        dt = max(0.0, (t1 - t0) * scale_t)
-        ds = max(0.0, (s1 - s0) * scale_t)
+    for i in range(1, len(work_pts)):
+        t0, s0 = work_pts[i - 1]
+        t1, s1 = work_pts[i]
+        dt = max(0.0, t1 - t0)
+        ds = max(0.0, s1 - s0)
         if dt <= 1e-6 or ds <= 1e-6:
             continue
         piece_rate = ds / dt
@@ -1031,23 +1107,41 @@ def resolve_keyframes(curve, slot_frames, source_in, clip_fps, timeline_fps=24):
     base_dur = max(1e-9, float(curve.get("slot_dur", pts[-1][0])))
     src_in = float(source_in)
 
-    out = [(0, round(src_in, 3))]
-    for t_tl, t_src in pts[1:]:
-        tl_frame = round((t_tl / base_dur) * slot_frames)
-        if tl_frame <= out[-1][0]:
-            continue
-        if tl_frame > slot_frames:
-            break
+    sample_frames = []
+    if _uses_hermite(curve, pts):
+        step = max(1, int(_HERMITE_SAMPLE_FRAMES))
+        sample_frames.extend(range(0, slot_frames + 1, step))
+        if sample_frames[-1] != slot_frames:
+            sample_frames.append(slot_frames)
+        for t_tl, _t_src in pts:
+            sample_frames.append(int(round((float(t_tl) / base_dur) * slot_frames)))
+    else:
+        sample_frames.append(0)
+        for t_tl, _t_src in pts[1:]:
+            sample_frames.append(int(round((float(t_tl) / base_dur) * slot_frames)))
+        sample_frames.append(slot_frames)
+
+    frames = []
+    for tl_frame in sorted(sample_frames):
+        tl_frame = max(0, min(slot_frames, int(tl_frame)))
+        if not frames or tl_frame > frames[-1]:
+            frames.append(tl_frame)
+    if frames[0] != 0:
+        frames.insert(0, 0)
+    if frames[-1] != slot_frames:
+        frames.append(slot_frames)
+
+    out = []
+    for tl_frame in frames:
+        t_tl = (tl_frame / float(slot_frames)) * base_dur
+        t_src = eval_src(curve, t_tl)
         src_frame = round(src_in + (t_src / base_dur) * slot_frames * fps_ratio, 3)
+        if not out:
+            out.append((tl_frame, round(src_in, 3)))
+            continue
         if src_frame <= out[-1][1]:
             src_frame = round(out[-1][1] + 0.001, 3)
         out.append((tl_frame, src_frame))
-
-    if out[-1][0] < slot_frames:
-        end_src = round(src_in + (pts[-1][1] / base_dur) * slot_frames * fps_ratio, 3)
-        if end_src <= out[-1][1]:
-            end_src = round(out[-1][1] + 0.001, 3)
-        out.append((slot_frames, end_src))
     return tuple(out)
 
 

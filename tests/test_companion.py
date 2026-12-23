@@ -62,7 +62,7 @@ class CompanionTest(unittest.TestCase):
         err = self.request("/export", bytes(15 * 48000 * 4), {"X-Edit": json.dumps(options)}, expected=400)
         self.assertIn("ffmpeg", err["error"].lower())
 
-        def fake_render(dest, clips, plan, music, seconds, name, look):
+        def fake_render(dest, clips, plan, music, seconds, name, look, **_kwargs):
             xml_path = dest / "AnimeEditorPlus.xml"
             mp4_path = dest / "edit.mp4"
             xml_path.write_text("<xmeml/>", encoding="utf-8")

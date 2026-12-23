@@ -100,7 +100,7 @@ def _norm_portal_hint(value, default="none"):
     return text if text in VALID_PORTAL_HINTS else default
 
 
-def _norm_apex_t(raw_apex, t, end):
+def _norm_apex_t(raw_apex, t, end, fill_missing=False):
     lo = float(t)
     hi = max(lo, float(end))
     if raw_apex is not None:
@@ -110,7 +110,9 @@ def _norm_apex_t(raw_apex, t, end):
                 return round(_clamp(val, lo, hi), 2)
         except (TypeError, ValueError):
             pass
-    return round((lo + hi) * 0.5, 2)
+    if fill_missing:
+        return round((lo + hi) * 0.5, 2)
+    return None
 
 
 def _norm_portal_kind(raw_kind):
@@ -125,7 +127,7 @@ def _norm_portal_kind(raw_kind):
         return "bright_blast"
     if any(tok in text for tok in ("wipe", "foreground", "silhouette", "occluder")):
         return "foreground_wipe"
-    if any(tok in text for tok in ("double", "exposure", "soft")):
+    if any(tok in text for tok in ("double", "exposure", "soft", "negative")):
         return "double_exposure_friendly"
     return "none"
 
@@ -138,10 +140,7 @@ def _infer_camera_axis(window):
             continue
         z = cam.get("zoom")
         if isinstance(z, (int, float)) and not isinstance(z, bool) and math.isfinite(z):
-            zf = float(z)
-            if 0.5 <= zf <= 1.5:
-                zf -= 1.0
-            zooms.append(zf)
+            zooms.append(float(z))
         r = cam.get("roll")
         if isinstance(r, (int, float)) and not isinstance(r, bool) and math.isfinite(r):
             rolls.append(float(r))
@@ -591,7 +590,7 @@ def local_moments(track):
         _, apex_sample = max(win_pairs, key=_apex_score)
         t_out = round(start, 2)
         end_out = round(max(end, start + 0.2), 2)
-        apex_t = _norm_apex_t(apex_sample.get("t"), t_out, end_out)
+        apex_t = _norm_apex_t(apex_sample.get("t"), t_out, end_out, fill_missing=True)
 
         if abs(dx) < 2 and abs(dy) < 2:
             way = "holding"
@@ -624,7 +623,7 @@ def local_moments(track):
         })
         if len(moments) >= 12:
             moments[-1]["end"] = round(seconds, 2)
-            moments[-1]["apex_t"] = _norm_apex_t(moments[-1]["apex_t"], moments[-1]["t"], moments[-1]["end"])
+            moments[-1]["apex_t"] = _norm_apex_t(moments[-1]["apex_t"], moments[-1]["t"], moments[-1]["end"], fill_missing=True)
             break
     return moments
 
@@ -674,7 +673,7 @@ def _normalize_moment(moment, idx, seconds, frame_map=None, id_prefix="m"):
         mid = f"{id_prefix}{idx}"
     t_out = round(t, 2)
     end_out = round(end, 2)
-    apex_t = _norm_apex_t(moment.get("apex_t"), t_out, end_out)
+    apex_t = _norm_apex_t(moment.get("apex_t"), t_out, end_out, fill_missing=True)
     return {
         "id": mid,
         "t": t_out,
@@ -891,8 +890,8 @@ def watch_clips(tool, clips, tracks, work, see=None):
     stories = []
     sheet_jobs = []
     for index, (clip, track) in enumerate(zip(clips, tracks), 1):
-        cached = load_story(clip.path, allow_legacy=(see is None))
-        if cached and (cached.get("source") == "vision" or not see):
+        cached = load_story(clip.path, allow_legacy=True)
+        if cached and (cached.get("source") == "vision" or not see or cached.get("moments")):
             stories.append({"clip": index, **cached, "_cached": True})
             continue
         local = {

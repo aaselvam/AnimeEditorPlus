@@ -31,7 +31,7 @@ Tags come from the Sakuga sidecar. Stop tags such as `yutapon_cubes` and `yutaka
 
 `peak_similarity` and `looks_like` rank clips that share a look.
 
-`flow.USE_CLIP` is false by default. When it is true, `pair_cost` adds a small CLIP term. Preview mode `noclip` leaves it off. Modes `before`, `after`, `scale`, and `scaleb` turn it on.
+`flow.USE_CLIP` defaults to `"auto"`. When cached vectors exist, `pair_cost` adds a CLIP term and prefers `fg_vector` crops. Preview mode `noclip` leaves it off. Modes `after`, `scale`, and `scaleb` turn it on. Re-run `encode_embeddings.py` after this schema bump so schema-2 `fg_vector`s are written.
 
 ## Current role
 

@@ -13,7 +13,7 @@ A track is one clip plus:
 - `vectors` and tags from embeddings
 - optional `about` and `cast` from the story
 
-`load_motion` accepts schema 2 through 9 feature samples. Schema 1 still reads `motion.rgb`.
+`load_motion` accepts schema 2 through 10 feature samples. Schema 1 still reads `motion.rgb`.
 
 If the motion cache is missing, `sample_clip` grabs a 32×18 frame every 0.35 seconds. That path starts one FFmpeg process per frame and should stay a fallback.
 

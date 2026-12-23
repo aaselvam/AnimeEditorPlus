@@ -36,6 +36,10 @@ test("duration, highlight, editable start, footage gate and stereo selection", (
   evaluate(read("app.js"));
   assert.equal(get("generate").disabled, true);
   assert.equal(get("seconds").textContent, "30 s");
+  assert.ok(read("index.html").includes('id="look"'));
+  assert.ok(read("index.html").includes('id="framing"'));
+  assert.ok(read("index.html").includes('id="fxIntensity"'));
+  assert.ok(read("app.js").includes("fx_intensity"));
   evaluate(`
     track = {length: 50, beats: [[22, 0.4, 0.9]], drops: [[24, 1.0], [42, 0.8]], starts: {15: 20, 30: 10, 45: 5}};
     clips.set("a", {seconds: 20, selected: true});

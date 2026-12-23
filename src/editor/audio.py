@@ -818,7 +818,7 @@ def analyze(samples):
     risers = detect_risers_and_breaths(energy, bands["high_air"], bands["low_mid"], drops, hop_s=0.01)
     sub_beats = build_sub_beats(beats, kicks=kick_hits, snares=snares)
     bpm = round(6000.0 / period)
-    return {
+    analyzed = {
         "beats": beats,
         "bpm": bpm,
         "kicks": kick_hits,
@@ -828,6 +828,8 @@ def analyze(samples):
         "risers": risers,
         "sub_beats": sub_beats,
     }
+    analyzed["pulse_envelope"] = pulse_envelope(analyzed, 0.0, len(samples) / RATE, fps=24)
+    return analyzed
 
 
 def suggest(beats, length, duration):

@@ -343,7 +343,7 @@ def _phrase_bar_target(phrase, full_bar, mid_bar, action_bar):
         return mid_bar
     label = " ".join(
         str(phrase.get(k) or "").lower()
-        for k in ("role", "kind", "label", "tag", "mood", "energy")
+        for k in ("mode", "role", "kind", "label", "tag", "mood")
     )
     tokens = set(label.replace("-", " ").replace("_", " ").split())
     if tokens & _OPEN_ROLES or phrase.get("is_climax") or phrase.get("is_drop"):
@@ -353,7 +353,7 @@ def _phrase_bar_target(phrase, full_bar, mid_bar, action_bar):
     if tokens & _TIGHT_ROLES or phrase.get("has_riser"):
         return full_bar
     energy = _as_float(phrase.get("energy"))
-    if energy is not None:
+    if energy is not None and 0.0 <= energy <= 1.0:
         if energy >= 0.78:
             return 0
         if energy >= 0.56:
@@ -478,7 +478,12 @@ def letterbox_bars_expr(framing, duration, phrases=None, climax=None, height=108
 
     # Cap total transitions so the filter expression stays compact.
     if len(merged) > 10:
-        merged = merged[:10]
+        last = merged[-1]
+        step = (len(merged) - 1) / 9.0
+        picked = [merged[min(len(merged) - 1, int(round(i * step)))] for i in range(9)]
+        if picked[-1] != last:
+            picked.append(last)
+        merged = picked
 
     keyframes = [(0.0, merged[0][2])]
     for i in range(1, len(merged)):
@@ -505,6 +510,29 @@ def letterbox_bars_expr(framing, duration, phrases=None, climax=None, height=108
         "keyframes": keyframes,
         "expr": expr,
     }
+
+
+def window_drops(drops, start, duration):
+    """Convert song-absolute drop times into the selected edit window."""
+    start = float(start or 0.0)
+    duration = float(duration or 0.0)
+    local = []
+    for entry in drops or ():
+        if isinstance(entry, dict):
+            t = _as_float(entry.get("t", entry.get("time")))
+            strength = entry.get("strength", entry.get("score", 1.0))
+        elif isinstance(entry, (list, tuple)) and entry:
+            t = _as_float(entry[0])
+            strength = entry[1] if len(entry) > 1 else 1.0
+        else:
+            t = _as_float(entry)
+            strength = 1.0
+        if t is None:
+            continue
+        rel = t - start
+        if 0.0 <= rel < duration:
+            local.append((round(rel, 3), strength))
+    return local
 
 
 def _normalize_drops(drops, duration, max_windows=12):

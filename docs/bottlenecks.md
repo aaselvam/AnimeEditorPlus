@@ -125,4 +125,4 @@ The application caps exist so FFmpeg and the editor cannot push the machine thro
    - Replaced O(N²) pairwise re-encoding in `render.join()` with localized `xfade` clusters + `-f concat -safe 0 -c copy`.
    - Cleaned up temporary cluster files and `shots/shot-*.mp4` after `edit.mp4` finishes (`keep_shots=False`).
 
-Schema versions (`handles.json` schema 3, `motion.json` schema 9) were left unchanged so existing library caches remain valid.
+Those measurements used `handles.json` schema 3 and `motion.json` schema 9. Current writers use schema 4 and schema 10; a live build rescans older caches when FFmpeg is available.

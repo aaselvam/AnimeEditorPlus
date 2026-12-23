@@ -56,7 +56,7 @@ This is the expensive local vision path. It never keeps the decoded frames after
 
 `story_segments(samples, seconds, card=None, moments=None, max_segments=None, include_expressive=True)` merges vision-anchored moments, expressive visual-shot sub-clips (subdividing uninterrupted shots `> 5.5s` at salience valleys), and kinetic `highlight_segments` into a deduplicated sub-clip pool carrying both `kinetic_quality` and `expressive_quality` plus moment metadata.
 
-`card_for` returns a cached card when `handles.json` schema is 4 and `motion.json` schema is 10 with `blob` present, and also supports read-only fallback for legacy schema 3/9 caches. Otherwise it rescans and writes both files.
+`scan_card` returns a cached card when `handles.json` schema is 4 and `motion.json` schema is 10 with `blob` and `fg_grid` present. If a fresh scan cannot run, it falls back read-only to schema 3/9 caches and does not overwrite them. Otherwise it rescans and writes both files.
 
 `detect_portal_cues` scans sample metrics to emit deduplicated visual-transition cues (`dark_portal`, `bright_portal`, `silhouette_wipe`, and `negative_space`) for the V2 compositor and transition choreographer.
 

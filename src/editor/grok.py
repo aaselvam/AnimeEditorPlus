@@ -29,6 +29,8 @@ SET_PIECE_KINDS = {
     "luma_portal_dark",
     "luma_portal_bright",
     "double_exposure_bridge",
+    "double_exposure",
+    "silhouette_wipe",
     "motif_montage",
     "apex_beat_lock",
     "breath_before_drop",
@@ -663,7 +665,8 @@ def judge_prompt(plan, issues):
         "rules": [
             "Do not edit files, run commands, or use tools. Reply with JSON only.",
             "You are watching the finished AMV. The attached image is a contact sheet of frames sampled across the cut.",
-            "Flag a join that stays inside the same source clip, a transition with no new shot, repeated footage, black frames, or a cut that makes no story sense.",
+            "Flag a join that stays inside the same source clip, a transition with no new shot, repeated footage, a fully black picture, or a cut that makes no story sense.",
+            "Cinema letterbox bars at the top and bottom are intentional. Do not treat those bars as black frames.",
             "repair is true when any of those problems are visible.",
         ],
         "plan": plan,

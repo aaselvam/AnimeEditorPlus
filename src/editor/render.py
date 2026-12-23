@@ -121,20 +121,23 @@ def render_shot(clips, item, dest, preroll=0, handle=0, blur_in=None, blur_out=N
             source_len = needed_no_handle
 
     norm_filter = normalize if normalize is not None else (item.get("normalize") or "")
-    filter_speed = None if is_spline else active_speed
+    # Pass spline specs through so shot_filter can add minterpolate/tmix.
+    # compile_setpts owns the actual remap; shot_filter must not emit a second setpts.
+    filter_speed = active_speed
     try:
         vf = shot_filter(
             item.get("effect", "none"), total, blur_in, blur_out, tint_in, tint_out,
             correct=item.get("correct"), look=look,
             speed=filter_speed, slot_seconds=slot_seconds, lead_seconds=lead_seconds,
             edge_in=edge_in, edge_out=edge_out,
-            normalize=norm_filter,
+            normalize=norm_filter, skip_setpts=is_spline,
+            slot_frames=slot, preroll_frames=lead,
         )
     except TypeError:
         vf = shot_filter(
             item.get("effect", "none"), total, blur_in, blur_out, tint_in, tint_out,
             correct=item.get("correct"), look=look,
-            speed=filter_speed, slot_seconds=slot_seconds, lead_seconds=lead_seconds,
+            speed=None if is_spline else filter_speed, slot_seconds=slot_seconds, lead_seconds=lead_seconds,
             edge_in=edge_in, edge_out=edge_out,
         )
         vf = _apply_normalize_to_vf(vf, norm_filter)
@@ -463,7 +466,7 @@ def _stitch_timeline(shot_files, cuts, lengths, leads, totals, folder):
 
 def render(dest, clips, plan, music, duration, title, look=None, keep_shots=False,
            framing="full", phrases=None, drops=None, climax=None,
-           fx_intensity="balanced", tracks=None):
+           fx_intensity="balanced", tracks=None, start=0.0):
     limits.ensure_headroom()
     dest = Path(dest)
     parts = dest / "shots"
@@ -480,7 +483,7 @@ def render(dest, clips, plan, music, duration, title, look=None, keep_shots=Fals
     for i, item in enumerate(plan):
         frames = max(1, round((item["end"] - item["start"]) * FPS))
         if i == len(plan) - 1:
-            frames = target - cursor
+            frames = max(1, target - cursor)
             item["end"] = item["start"] + frames / FPS
         lengths.append(frames)
         cursor += frames
@@ -490,10 +493,11 @@ def render(dest, clips, plan, music, duration, title, look=None, keep_shots=Fals
     look = look or next((item.get("look") for item in plan if item.get("look")), "native")
     look_key = str(look or "native").strip().lower() or "native"
     framing_key = str(framing or "full").strip().lower() or "full"
+    local_drops = finishing.window_drops(drops, start, duration) if drops else []
     use_adjustment = (
         (look_key in finishing.ADJUSTMENT_LOOKS and look_key != "native")
         or framing_key != "full"
-        or bool(drops)
+        or bool(local_drops)
     )
     shot_look = "native" if use_adjustment else look_key
 
@@ -528,17 +532,29 @@ def render(dest, clips, plan, music, duration, title, look=None, keep_shots=Fals
                 kfs = speed_keyframes(spd, frames, source_in, clip.fps, FPS)
             else:
                 kfs = ()
-            xml_fade = cuts[i]["out_frames"] if i else 0
+            executed = cuts[i] if i else {"kind": "cut", "out_frames": 0}
+            executed_comp = None
+            xml_transition = item["transition"] if i else "cut"
+            xml_fade = executed.get("out_frames") or 0
+            if executed.get("kind") == "composite":
+                executed_comp = dict(executed.get("spec") or item.get("composite") or {})
+                executed_comp["overlap_frames"] = int(executed.get("out_frames") or 0)
+                executed_comp["take_r"] = int(executed.get("take_r") or 0)
+                executed_comp["take_l"] = int(executed.get("take_l") or 0)
+                xml_transition = "cut"
+                xml_fade = 0
+            elif item.get("composite"):
+                xml_transition = item["transition"] if i else "cut"
             xml_shots.append(_make_shot(
                 clip, cursor, cursor + frames, source_in, source_out,
                 effect_name in ("punch_in", "punch_out", "zoom_settle", "zoom_punch"),
-                item["transition"] if i else "cut",
+                xml_transition,
                 xml_fade,
                 speed=float(spd.get("rate", 1.0)),
                 speed_preset=str(spd.get("preset", "normal")),
                 speed_keyframes=kfs,
                 effect=effect_name,
-                composite=item.get("composite"),
+                composite=executed_comp,
                 look=look_key,
                 framing=framing_key,
             ))
@@ -567,7 +583,7 @@ def render(dest, clips, plan, music, duration, title, look=None, keep_shots=Fals
             duration,
             framing=framing_key,
             phrases=phrases,
-            drops=drops,
+            drops=local_drops,
             climax=climax,
             fx_intensity=fx_intensity,
         )

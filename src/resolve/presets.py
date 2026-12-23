@@ -671,6 +671,47 @@ def double_exposure_effect():
     return macro("AEP_DoubleExposure", "DoubleBlend", "LayerA", tools, "LayerB")
 
 
+def silhouette_wipe_effect():
+    """Foreground silhouette wipe using a luma matte and a directional reveal."""
+    tools = "\n".join([
+        progress("Expo", "Sine"),
+        mover("WipeA", (0.5, 0.5), (0.5, 0.5), 1.04, ease_in="Expo", ease_out="Sine"),
+        mover("WipeB", (0.5, 0.5), (0.5, 0.5), 1.02, ease_in="Sine", ease_out="Expo"),
+        f"""\t\t\t\tWipeMatte = BitmapMask {{ Inputs = {{
+\t\t\t\t\tFilter = Input {{ Value = FuID {{ "Fast Gaussian" }}, }},
+\t\t\t\t\tSoftEdge = Input {{ Value = 0.04, }},
+\t\t\t\t\tLow = Input {{ Value = 0.18, }},
+\t\t\t\t\tHigh = Input {{ Value = 0.42, }},
+\t\t\t\t\tChannel = Input {{ Value = FuID {{ "Luminance" }}, }},
+\t\t\t\t}}, ViewInfo = OperatorInfo {{ Pos = {{ 0, 60 }} }}, }},""",
+        f"""\t\t\t\tWipeMerge = Merge {{ Inputs = {{
+\t\t\t\t\tBackground = Input {{ SourceOp = "WipeB", Source = "Output", }},
+\t\t\t\t\tForeground = Input {{ SourceOp = "WipeA", Source = "Output", }},
+\t\t\t\t\tEffectMask = Input {{ SourceOp = "WipeMatte", Source = "Mask", }},
+\t\t\t\t\tBlend = Input {{ Value = 1, Expression = "Progress.Value", }},
+\t\t\t\t\tPerformDepthMerge = Input {{ Value = 0, }},
+\t\t\t\t}}, ViewInfo = OperatorInfo {{ Pos = {{ 180, 0 }} }}, }},""",
+    ])
+    return macro("AEP_SilhouetteWipe", "WipeMerge", "WipeA", tools, "WipeB")
+
+
+def echo_burst_effect():
+    """Short echo/trail burst using a delayed merge and exposure pop."""
+    tools = "\n".join([
+        progress("Quad", "Sine"),
+        mover("EchoA", (0.5, 0.5), (0.5, 0.5), 1.0, ease_in="Quad", ease_out="Sine"),
+        mover("EchoB", (0.5, 0.5), (0.508, 0.5), 1.03, ease_in="Sine", ease_out="Quad"),
+        f"""\t\t\t\tEchoMerge = Merge {{ Inputs = {{
+\t\t\t\t\tBackground = Input {{ SourceOp = "EchoA", Source = "Output", }},
+\t\t\t\t\tForeground = Input {{ SourceOp = "EchoB", Source = "Output", }},
+\t\t\t\t\tApplyMode = Input {{ Value = FuID {{ "Screen" }}, }},
+\t\t\t\t\tBlend = Input {{ Value = 0, Expression = "0.55*sin(pi*Progress.Value)", }},
+\t\t\t\t\tPerformDepthMerge = Input {{ Value = 0, }},
+\t\t\t\t}}, ViewInfo = OperatorInfo {{ Pos = {{ 180, 0 }} }}, }},""",
+    ])
+    return macro("AEP_EchoBurst", "EchoMerge", "EchoA", tools, "EchoB")
+
+
 # --- Phase 6: Adjustment Clip Looks & Dynamic Letterbox ---
 
 def adjustment_look(name, contrast, saturation, gain, gamma, lift,
@@ -775,6 +816,8 @@ def write(folder=OUT):
         (effects / "AEP Luma Portal Dark.setting", luma_portal_dark_effect()),
         (effects / "AEP Luma Portal Bright.setting", luma_portal_bright_effect()),
         (effects / "AEP Double Exposure.setting", double_exposure_effect()),
+        (effects / "AEP Silhouette Wipe.setting", silhouette_wipe_effect()),
+        (effects / "AEP Echo Burst.setting", echo_burst_effect()),
         (effects / "AEP Cyberpunk Neon.setting", adjustment_look(
             "AEP_CyberpunkNeon", 0.16, 1.28, 1.02, 0.94, -0.02,
             (1.14, 0.96, 1.16), (-0.03, -0.01, 0.04),

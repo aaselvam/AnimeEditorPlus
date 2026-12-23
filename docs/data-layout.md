@@ -33,9 +33,9 @@ Documents/animeeditorplus_projects/
 |---|---|
 | `describe.json` | schema matches and source size matches |
 | `handles.json` | `schema == 4` and source size matches (schema 3 accepted read-only for legacy fallback) |
-| `motion.json` | `schema == 10` and the first sample look contains `blob` (schema 9 accepted read-only for legacy fallback) |
+| `motion.json` | `schema == 10` and the first sample look contains `blob` and `fg_grid` (schema 9 accepted read-only for legacy fallback) |
 | `story.json` | `schema == 3` and source size matches (schemas 1–2 accepted read-only for offline legacy fallback) |
-| `embed.json` | schema 2, model is `clip-vit-b-32`, source size matches, optional `fg_vector` |
+| `embed.json` | schema 2, model is `clip-vit-b-32`, source size matches, and every handle has `fg_vector` |
 
 A handles cache is reused only when `features_ready` is also true. That forces a rescan after a motion-schema change.
 

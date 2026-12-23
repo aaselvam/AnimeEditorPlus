@@ -21,10 +21,10 @@ python -B -S -m src.resolve.presets install
 
 `install` copies templates into the Resolve user Fusion folder, or into `resolve_templates=` from `.env`.
 
-Total: **53** Fusion `.setting` macros (35 Transitions + 18 Effects).
+Total: **55** Fusion `.setting` macros (35 Transitions + 20 Effects).
 
 Transitions (35): AEP Smooth/Fast/Blur Dissolve, Whip Left/Right/Up/Down, Whip Zoom In/Out, Slide Left/Right/Up/Down, Spin CW/CCW, Swoosh Left/Right/Up/Down, Flash, Exposure Flash, Optical Flash, Impact, Glitch, Glitch Tear, RGB Split, Light Leak, Neon Leak, Warm Leak, Camera Shake Hard/Hit/Soft, Zoom Through, Dip Black/White.  
-Effects (18): AEP Ember, Ink, Heat, Night, Bloom, Cinema Halation, Cyberpunk Neon, Dark Trance, Dream Romance, Dynamic Letterbox, Beat Breathe, Handheld Drift, Luma Portal Bright/Dark, Double Exposure, Zoom Settle, Impact Shake, Exposure Pop.
+Effects (20): AEP Ember, Ink, Heat, Night, Bloom, Cinema Halation, Cyberpunk Neon, Dark Trance, Dream Romance, Dynamic Letterbox, Beat Breathe, Handheld Drift, Luma Portal Bright/Dark, Double Exposure, Silhouette Wipe, Echo Burst, Zoom Settle, Impact Shake, Exposure Pop.
 
 The rendered MP4 already contains the matching grade and joins. The presets are for the editable Resolve timeline.
 

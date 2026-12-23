@@ -316,7 +316,9 @@ function preview(name, src) {
   $("player").showModal();
 }
 $("video").onerror = () => {
-  $("videoMessage").textContent = "This preview is unavailable. Try a different clip.";
+  $("videoMessage").textContent = $("videoTitle").textContent === "Finished edit"
+    ? "This edit could not be played. Open the file from the output folder."
+    : "This preview is unavailable. Try a different clip.";
 };
 $("player").onclose = () => {
   $("video").removeAttribute("src");
@@ -387,7 +389,7 @@ async function importClips(items) {
 
 async function loadReady() {
   let added = 0, skipped = 0;
-  await task("Loading clips that already have descriptions and embeddings…", async () => {
+  await task("Loading clips that already have descriptions…", async () => {
     const result = await api("/ready", {});
     result.issues.forEach(issue);
     skipped = result.skipped || 0;

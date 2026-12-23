@@ -75,6 +75,7 @@ class Project:
     def analyze(self, raw):
         samples = array("f", raw)
         info = audio.analyze(samples)
+        info.pop("pulse_envelope", None)
         length = len(samples) / audio.RATE
         self.analysis = dict(info, length=length, id=uid())
         return {**self.analysis, "starts": {
@@ -238,35 +239,25 @@ class Project:
         with wave.open(str(music), "wb") as output:
             output.setparams((2, 2, 48000, 0, "NONE", "not compressed"))
             output.writeframes(pcm)
-        try:
-            plan, report = direct(media.ffmpeg(), clips, track["beats"], seconds, start, dest,
-                                  track.get("kicks"), track.get("downbeats"), track.get("bpm"),
-                                  style=style, note=note, drops=track.get("drops"),
-                                  snares=track.get("snares"), risers=track.get("risers"),
-                                  sub_beats=track.get("sub_beats"), look=look,
-                                  framing=framing, fx_intensity=fx_intensity)
-        except TypeError as exc:
-            if "unexpected keyword argument" not in str(exc):
-                raise
-            plan, report = direct(media.ffmpeg(), clips, track["beats"], seconds, start, dest,
-                                  track.get("kicks"), track.get("downbeats"), track.get("bpm"),
-                                  style=style, note=note, drops=track.get("drops"))
+        plan, report = direct(media.ffmpeg(), clips, track["beats"], seconds, start, dest,
+                              track.get("kicks"), track.get("downbeats"), track.get("bpm"),
+                              style=style, note=note, drops=track.get("drops"),
+                              snares=track.get("snares"), risers=track.get("risers"),
+                              sub_beats=track.get("sub_beats"), look=look,
+                              framing=framing, fx_intensity=fx_intensity)
         resolved_look = report.get("adjustment_look") or finishing.resolve_look(
             look, style=style, brief=report.get("brief"), treatment=report.get("treatment"))
         resolved_framing = report.get("framing") or framing
-        try:
-            timeline, video, shots = render(dest, clips, plan, music, seconds,
-                                            f"AnimeEditor+ • {seconds}s • {dest.name}", resolved_look,
-                                            framing=resolved_framing, phrases=report.get("phrases"),
-                                            drops=track.get("drops"), climax=report.get("climax"),
-                                            fx_intensity=fx_intensity, tracks=report.get("tracks"))
-        except TypeError as exc:
-            if "unexpected keyword argument" not in str(exc):
-                raise
-            timeline, video, shots = render(dest, clips, plan, music, seconds,
-                                            f"AnimeEditor+ • {seconds}s • {dest.name}", resolved_look)
+        timeline, video, shots = render(dest, clips, plan, music, seconds,
+                                        f"AnimeEditor+ • {seconds}s • {dest.name}", resolved_look,
+                                        framing=resolved_framing, phrases=report.get("phrases"),
+                                        drops=track.get("drops"), climax=report.get("climax"),
+                                        fx_intensity=fx_intensity, tracks=report.get("tracks"),
+                                        start=start)
         verdict = review(media.ffmpeg(), video, plan, clips, report.get("tracks") or [],
-                         seconds, dest, brief=report.get("brief"))
+                         seconds, dest, brief=report.get("brief"),
+                         phrases=report.get("phrases"), treatment=report.get("treatment"),
+                         climax=report.get("climax"))
         finished = next_cut(self.master / "edits")
         shutil.copy2(video, finished)
         scorecard = report.get("aesthetic_scorecard")
@@ -275,10 +266,17 @@ class Project:
         if isinstance(scorecard, (int, float)):
             aesthetic = scorecard
         elif isinstance(scorecard, dict):
-            for key in ("overall", "score", "total"):
-                val = scorecard.get(key)
-                if isinstance(val, (int, float)):
-                    aesthetic = val
+            after = scorecard.get("after") if isinstance(scorecard.get("after"), dict) else scorecard
+            before = scorecard.get("before") if isinstance(scorecard.get("before"), dict) else {}
+            for blob in (after, before, scorecard):
+                if not isinstance(blob, dict):
+                    continue
+                for key in ("overall", "score", "total"):
+                    val = blob.get(key)
+                    if isinstance(val, (int, float)):
+                        aesthetic = val
+                        break
+                if aesthetic is not None:
                     break
         (dest / "director.json").write_text(json.dumps({
             "source": report["source"], "error": report["error"],

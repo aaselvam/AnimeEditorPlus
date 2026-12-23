@@ -8,7 +8,7 @@ All of these arm the resource caps before they touch media.
 python -B -S build_project.py "Polaris (Instrumental).m4a" yutapon_cubes --seconds 20 --name AKIRA_CUBES
 ```
 
-Reads the song from `audio/` and the clips from `footage/<name>/`. `--low` allows new clips under 720p. `--style` chooses the look. `--note` is the cut. `--no-director` keeps the local ranking and skips the model.
+Reads the song from `audio/` and the clips from `footage/<name>/`. `--low` allows new clips under 720p. `--style` chooses the flow style. `--look`, `--framing`, and `--fx-intensity` override the finishing pass. `--note` is the cut. `--no-director` keeps the local ranking and skips the model.
 
 Writes `edits/<name>_N.mp4` and scratch under `work/<name>/`.
 

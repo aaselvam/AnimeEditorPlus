@@ -44,6 +44,28 @@ def _round_move_cam(move):
             "roll": round(float(move.get("roll", 0)), 3)}
 
 
+def _largest_dark_blob(points, width, height):
+    """Return the largest 4-connected interior dark component."""
+    remaining = set(points)
+    best = []
+    while remaining:
+        start = remaining.pop()
+        stack = [start]
+        blob = [start]
+        while stack:
+            x, y = stack.pop()
+            for nx, ny in ((x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1)):
+                if (nx, ny) in remaining:
+                    remaining.remove((nx, ny))
+                    stack.append((nx, ny))
+                    blob.append((nx, ny))
+        if len(blob) > len(best):
+            best = blob
+    if len(points) >= 8 and len(best) < 0.55 * len(points):
+        return []
+    return best
+
+
 def _portal_metrics(cur_luma, width, height):
     """Compact dark/bright portal & border coverage metrics from a luma byte buffer."""
     total = width * height
@@ -58,7 +80,7 @@ def _portal_metrics(cur_luma, width, height):
     dk_all = br_all = 0
     dk_in = in_tot = 0
     dk_bdr = bdr_tot = 0
-    sx = sy = 0
+    interior_dark = []
     idx = 0
     for y in range(height):
         in_y = in_pad <= y < in_y1
@@ -73,21 +95,22 @@ def _portal_metrics(cur_luma, width, height):
             if in_y and in_pad <= x < in_x1:
                 in_tot += 1
                 if is_dk:
-                    dk_in += 1
-                    sx += x
-                    sy += y
+                    interior_dark.append((x, y))
             if bdr_y or x < bdr_pad or x >= bdr_x1:
                 bdr_tot += 1
                 if is_dk:
                     dk_bdr += 1
             idx += 1
+    blob = _largest_dark_blob(interior_dark, width, height)
+    dk_in = len(blob)
     dk_in_frac = (dk_in / in_tot) if in_tot else 0.0
     if dk_in_frac >= 0.025 and dk_in > 0:
-        dk_cx = (sx / dk_in) / width
-        dk_cy = (sy / dk_in) / height
+        dk_cx = (sum(x for x, _ in blob) / dk_in) / width
+        dk_cy = (sum(y for _, y in blob) / dk_in) / height
     else:
         dk_cx = 0.5
         dk_cy = 0.5
+        dk_in_frac = 0.0
     return {
         "dk_in": round(dk_in_frac, 3),
         "dk_all": round(dk_all / total, 3),
@@ -491,6 +514,8 @@ def _handle(sample, role, technique):
         "mag": round(move["mag"], 1),
         "cx": round(look["cx"], 3),
         "cy": round(look["cy"], 3),
+        "fg_cx": round(float(look.get("fg_cx", look["cx"])), 3),
+        "fg_cy": round(float(look.get("fg_cy", look["cy"])), 3),
         "y": round(look["y"], 1),
     }
 
@@ -957,10 +982,17 @@ def scan_card(ffmpeg, clip, track=None):
             card = card_from_samples(scanned, clip.frames / clip.fps)
         except (OSError, subprocess.SubprocessError, ValueError):
             card = None
+    if card is None:
+        legacy_card = load_card(clip.path, allow_legacy=True)
+        legacy_samples = load_features(clip.path, allow_legacy=True)
+        if legacy_card and legacy_samples is not None:
+            return legacy_card, legacy_samples
     if card is None and track:
         card = card_from_track(track)
     if card is None:
         card = card_from_samples([], clip.frames / clip.fps)
+        if not ffmpeg:
+            return card, None
     save_card(clip.path, card)
     if scanned:
         save_features(clip.path, scanned)

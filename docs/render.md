@@ -32,7 +32,7 @@ Clip-entry accents use cubic/quadratic easing (`zoom_settle`, `zoom_punch`, `imp
 
 ## Join
 
-`join` partitions shots into contiguous clusters connected by localized micro-bridges or V2 composites (`cluster_ranges`). Hard-cut shots stay standalone size-1 clusters (zero re-encodes). Multi-shot clusters render strictly across their touching overlap frames, never over the entire timeline built so far. All resulting segments are concatenated in linear time with FFmpeg's concat demuxer (`-f concat -safe 0 -c copy`), followed by the single-pass `finishing.py` Adjustment Clip pass when enabled.
+`render` plans hard cuts, physics bridges, and V2 composites with `_plan_cuts`, then stitches them with `_stitch_timeline`. Hard-cut shots stay untouched (`-c copy`) when they have no preroll or tail. Bridges and composites render only the touching overlap frames. All resulting segments are concatenated in linear time with FFmpeg's concat demuxer (`-f concat -safe 0 -c copy`), followed by the single-pass `finishing.py` Adjustment Clip pass when enabled.
 
 Intermediate cluster files and `shots/shot-*.mp4` are removed once `edit.mp4` is written (`keep_shots=False` by default). For direct callers passing ungraded shots (`already_graded=False`), `join` still supports a single final linear grade pass.
 

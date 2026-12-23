@@ -562,15 +562,16 @@ def _merge_frame_ranges(ranges, cap=4):
 def shot_filter(effect, frames, blur_in=None, blur_out=None, tint_in=False, tint_out=False, blur_sigma=28,
                 correct=None, look=None, speed=None, slot_seconds=None, lead_seconds=0.0,
                 edge_in=None, edge_out=None, normalize=None, slowmo_blend=True, motion_blur=True,
-                focus_xy=None):
+                focus_xy=None, skip_setpts=False, slot_frames=None, preroll_frames=0):
     parts = []
     spd_spec = speed_spec(speed) if speed and speed_is_active(speed) else None
     need_slowmo_blend = False
     if spd_spec is not None:
         slot_s = float(slot_seconds) if slot_seconds else max(0.1, frames / 24.0)
-        pts = speed_setpts_filter(spd_spec, slot_s, lead_seconds=lead_seconds)
-        if pts:
-            parts.append(pts)
+        if not skip_setpts:
+            pts = speed_setpts_filter(spd_spec, slot_s, lead_seconds=lead_seconds)
+            if pts:
+                parts.append(pts)
         if slowmo_blend:
             if _is_spline_spec(spd_spec):
                 need_slowmo_blend = velocity.has_slowmo(spd_spec)
@@ -584,11 +585,17 @@ def shot_filter(effect, frames, blur_in=None, blur_out=None, tint_in=False, tint
         parts.append(base())
     if normalize:
         parts.append(normalize)
-    if motion_blur and spd_spec is not None and _is_spline_spec(spd_spec) and frames and int(frames) > 0:
-        fast_ranges = _merge_frame_ranges(velocity.fast_frame_ranges(spd_spec, int(frames), fps=24), cap=4)
-        if fast_ranges:
-            enable_expr = "+".join(f"between(n,{a},{b})" for a, b in fast_ranges)
-            parts.append(f"tmix=frames=3:weights='1 2 1':enable='{enable_expr}'")
+    if motion_blur and spd_spec is not None and _is_spline_spec(spd_spec):
+        span = int(slot_frames) if slot_frames else (int(frames) if frames else 0)
+        if span > 0:
+            lead = max(0, int(preroll_frames or 0))
+            fast_ranges = _merge_frame_ranges(
+                [(a + lead, b + lead) for a, b in velocity.fast_frame_ranges(spd_spec, span, fps=24)],
+                cap=4,
+            )
+            if fast_ranges:
+                enable_expr = "+".join(f"between(n,{a},{b})" for a, b in fast_ranges)
+                parts.append(f"tmix=frames=3:weights='1 2 1':enable='{enable_expr}'")
     if correct:
         parts.append(
             "colorbalance=rs={r}:gs={g}:bs={b}:rm={r}:gm={g}:bm={b}".format(

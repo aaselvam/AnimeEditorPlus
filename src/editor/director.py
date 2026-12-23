@@ -19,6 +19,55 @@ from .watch import watch_clips
 FRAME = W * H * 3
 
 
+def _limit_clip_pool(clips, duration):
+    """Keep scan/watch bounded while preserving both high-motion and calm clips."""
+    pool = list(clips or [])
+    cap = min(32, max(16, int(round(float(duration or 15)))))
+    if len(pool) <= cap:
+        return pool
+    ranked = sorted(pool, key=lambda clip: float(getattr(clip, "motion", 0) or 0), reverse=True)
+    top_n = cap // 2
+    rest = ranked[top_n:]
+    need = cap - top_n
+    if need <= 0 or not rest:
+        return ranked[:cap]
+    if len(rest) <= need:
+        return ranked[:top_n] + rest
+    step = (len(rest) - 1) / max(1, need - 1)
+    sampled = [rest[int(round(i * step))] for i in range(need)]
+    return ranked[:top_n] + sampled
+
+
+def _executed_set_pieces(plan, phrases=None, climax=None):
+    executed = []
+    seen = set()
+    for shot in plan or ():
+        comp = shot.get("composite") if isinstance(shot, dict) else None
+        if isinstance(comp, dict) and comp.get("kind"):
+            kind = str(comp["kind"])
+            if kind not in seen:
+                executed.append({"kind": kind, "at_time": round(float(shot.get("start") or 0.0), 2)})
+                seen.add(kind)
+        if shot.get("anchor") and "apex_beat_lock" not in seen:
+            executed.append({"kind": "apex_beat_lock", "at_time": round(float(shot.get("start") or 0.0), 2)})
+            seen.add("apex_beat_lock")
+        if str(shot.get("set_piece") or "") == "breath_before_drop" and "breath_before_drop" not in seen:
+            executed.append({"kind": "breath_before_drop", "at_time": round(float(shot.get("start") or 0.0), 2)})
+            seen.add("breath_before_drop")
+    if phrases:
+        for shot in plan or ():
+            s0 = float(shot.get("start") or 0.0)
+            s1 = float(shot.get("end") or s0)
+            for ph in phrases:
+                bw = ph.get("breath_window") if isinstance(ph, dict) else None
+                if isinstance(bw, (list, tuple)) and len(bw) == 2 and bw[0] is not None and bw[1] is not None:
+                    ov = min(s1, float(bw[1])) - max(s0, float(bw[0]))
+                    if ov >= 0.20 and (s1 - s0) >= 0.35 and "breath_before_drop" not in seen:
+                        executed.append({"kind": "breath_before_drop", "at_time": round(float(bw[0]), 2)})
+                        seen.add("breath_before_drop")
+    return executed
+
+
 def load_motion(path):
     """Reuse cached motion features without requiring legacy motion.rgb for schemas 2-10."""
     entry = lookup(path)
@@ -1714,6 +1763,11 @@ def assign_speed(plan, tracks, marks, style="flow", phrases=None, brief=None, tr
     if not plan:
         return
     emotional = _is_emotional_brief(brief) and style == "flow"
+    vstyle = str((treatment or {}).get("velocity_style") or "").lower()
+    if vstyle == "dramatic_slowmo":
+        emotional = True
+    elif vstyle in {"kinetic_burst", "expressive_u_curve"}:
+        emotional = False
     if not tracks:
         for shot in plan:
             slot = max(0.1, float(shot.get("end", 0)) - float(shot.get("start", 0)))
@@ -1996,6 +2050,9 @@ def _pick_composite_for_join(left_shot, right_shot, tracks, treatment, emotional
         if isinstance(sp, dict)
     }
     allow_double_exp = emotional or ("double_exposure" in treat_kinds) or ("double_exposure_bridge" in treat_kinds)
+    prefer_dark = "luma_portal_dark" in treat_kinds
+    prefer_bright = "luma_portal_bright" in treat_kinds
+    prefer_wipe = "silhouette_wipe" in treat_kinds
 
     ov_max = min(0.95, 0.45 * min(left_slot, right_slot))
     best = None
@@ -2049,6 +2106,12 @@ def _pick_composite_for_join(left_shot, right_shot, tracks, treatment, emotional
             norm = compositor_mod.normalize_composite(spec, max_overlap_s=ov_max)
             norm["score"] = round(score, 3)
             prio = (1 if ck in {"dark_portal", "bright_portal", "silhouette_wipe"} else 0, score)
+            if prefer_dark and ck == "dark_portal":
+                prio = (2, score)
+            elif prefer_bright and ck == "bright_portal":
+                prio = (2, score)
+            elif prefer_wipe and ck == "silhouette_wipe":
+                prio = (2, score)
             if best is None or prio > best[0]:
                 best = (prio, norm)
     return best[1] if best else None
@@ -2372,6 +2435,15 @@ def polish_plan(plan, tracks, marks, phrases, brief=None, treatment=None, climax
                     shot["preset"] = fusion_name(picked)
                     used_trs.add(picked)
                     changed = True
+            elif kind == "missing_set_piece" and 1 <= idx < len(cand):
+                if not cand[idx].get("composite"):
+                    comp = _pick_composite_for_join(
+                        cand[idx - 1], cand[idx], tracks, treatment, emotional,
+                    )
+                    if comp is not None:
+                        cand[idx]["composite"] = comp
+                        cand[idx]["transition"] = "dissolve"
+                        changed = True
             elif kind == "flat_velocity":
                 target_idx = idx if (0 <= idx < len(cand) and not cand[idx].get("anchor")) else -1
                 if target_idx < 0:
@@ -2504,7 +2576,8 @@ def cut_record(plan, planner, director, phrases=None, brief=None, climax=None,
         rec["brief"] = summary
     if treatment is not None:
         rec["treatment"] = treatment
-        rec["set_pieces"] = list(treatment.get("set_pieces") or [])
+        rec["planned_set_pieces"] = list(treatment.get("set_pieces") or [])
+        rec["set_pieces"] = _executed_set_pieces(plan, phrases=phrases, climax=climax)
     if look is not None:
         rec["adjustment_look"] = look
     if framing is not None:
@@ -2555,6 +2628,7 @@ def direct(ffmpeg, clips, beats, duration=60, start=0, work=None, kicks=None, do
     from .flow import search as beam_search
 
     limits.ensure_headroom()
+    clips = _limit_clip_pool(clips, duration)
     work = Path(work or Path(clips[0].path).parent / "work")
     probe = work / "_probe.rgb"
     cards = []
@@ -2586,6 +2660,7 @@ def direct(ffmpeg, clips, beats, duration=60, start=0, work=None, kicks=None, do
     phrases = segment_phrases(beats, start, duration, kicks, downbeats, drops, risers=risers, snares=snares)
     climax = _detect_climax(phrases, beats, start, duration, drops=drops)
     audio_info = {
+        "start": start,
         "drops": list(drops or []),
         "snares": list(snares or []),
         "risers": list(risers or []),
@@ -2703,7 +2778,7 @@ def direct(ffmpeg, clips, beats, duration=60, start=0, work=None, kicks=None, do
         "pairs": [], "joins": joins, "arc": [], "flow": [], "phrases": phrases,
         "climax": climax, "brief": brief_summary,
         "treatment": treatment,
-        "set_pieces": list(treatment.get("set_pieces") or []),
+        "set_pieces": _executed_set_pieces(plan, phrases=phrases, climax=climax),
         "adjustment_look": resolved_look,
         "framing": resolved_framing,
         "fx_intensity": fx_intensity,

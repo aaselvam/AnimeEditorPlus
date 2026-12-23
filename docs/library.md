@@ -6,7 +6,7 @@ The library is the durable memory of each clip. A later build should reuse it.
 
 ## Ready clips
 
-`is_ready` is true when the clip has a description and a playable file. Embeddings are optional. The UI copy still mentions embeddings; the loader does not require them.
+`is_ready` is true when the clip has a description and a playable file. Embeddings are optional. The UI copy matches that loader rule.
 
 `load_ready` in `run.py` adds every ready library entry. It does not describe or encode.
 
@@ -14,7 +14,7 @@ The library is the durable memory of each clip. A later build should reuse it.
 
 ## Description
 
-`describe_clip` samples the clip about every 0.7 seconds with `eye.grab`, summarizes framing and motion, and writes a thumbnail. Those samples are coarser than the 10 fps handle scan.
+`describe_clip` samples the clip about every 0.7 seconds by streaming frames, summarizes framing and motion, and writes a thumbnail. Those samples are coarser than the 10 fps handle scan.
 
 ## Skip rules
 

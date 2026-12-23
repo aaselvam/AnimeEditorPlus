@@ -1964,7 +1964,7 @@ class VelocityEngineTest(unittest.TestCase):
 
 
 class TransitionPhysicsTest(unittest.TestCase):
-    """Phase 4: optical/physics bridge graphs, physics pick_join, and 53 Resolve .setting presets."""
+    """Phase 4: optical/physics bridge graphs, physics pick_join, and 55 Resolve .setting presets."""
 
     def test_every_bridge_spec_compiles_clean_graph_and_overscan(self):
         from src.editor import transitions as tr
@@ -2030,7 +2030,7 @@ class TransitionPhysicsTest(unittest.TestCase):
 
     def test_all_53_resolve_setting_presets_balanced(self):
         preset_files = sorted((ROOT / "resolve_presets").rglob("*.setting"))
-        self.assertEqual(len(preset_files), 53, f"Expected 53 .setting presets, found {len(preset_files)}")
+        self.assertEqual(len(preset_files), 55, f"Expected 55 .setting presets, found {len(preset_files)}")
         for path in preset_files:
             text = path.read_text(encoding="utf-8")
             self.assertIn("GroupOperator", text, path.name)
@@ -2322,6 +2322,50 @@ class CreativeDirectorAndCritiqueTest(unittest.TestCase):
         self.assertEqual(anchors_after[0]["end"], anchor_shot["end"])
         self.assertEqual(anchors_after[0]["transition"], anchor_shot["transition"])
         self.assertEqual(anchors_after[0]["speed"], anchor_shot["speed"])
+
+
+class ReviewFixRegressionTest(unittest.TestCase):
+    def test_window_drops_are_section_relative(self):
+        from src.editor.finishing import window_drops
+
+        local = window_drops([(32.0, 0.9), (6.0, 0.8)], start=29.0, duration=15.0)
+        self.assertEqual(local, [(3.0, 0.9)])
+
+    def test_dip_bridge_keeps_incoming_head_frames(self):
+        from src.editor.transitions import build_bridge_graph
+
+        graph = build_bridge_graph("dip_black", 5, fps=24, width=1920, height=1080)
+        self.assertIn("trim=start_frame=0:end_frame=", graph)
+        self.assertNotIn("trim=start_frame=3:end_frame=", graph)
+
+    def test_spline_shot_filter_keeps_blend_without_second_setpts(self):
+        from src.editor.looks import shot_filter
+        from src.editor.velocity import whip_u_curve
+
+        curve = whip_u_curve(2.0, target_avg=1.0, depth=0.45)
+        vf = shot_filter("none", 48, speed=curve, slot_seconds=2.0, skip_setpts=True,
+                         slot_frames=48, preroll_frames=0)
+        self.assertNotIn("setpts=", vf)
+        self.assertTrue("minterpolate=" in vf or "tmix=" in vf)
+
+    def test_legacy_story_does_not_invent_apex(self):
+        from src.editor.watch import _normalize_legacy_story
+
+        story = _normalize_legacy_story({
+            "moments": [{"id": "m1", "t": 0.0, "end": 2.0, "action": "kiss"}],
+        })
+        self.assertIsNone(story["moments"][0]["apex_t"])
+
+    def test_scattered_dark_pixels_are_not_a_portal_blob(self):
+        from src.editor.handles import _portal_metrics
+
+        width, height = 64, 36
+        luma = bytearray([180] * (width * height))
+        for y in range(8, 28, 3):
+            for x in range(10, 54, 4):
+                luma[y * width + x] = 8
+        metrics = _portal_metrics(luma, width, height)
+        self.assertLess(metrics["dk_in"], 0.025)
 
 
 

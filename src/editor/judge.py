@@ -139,7 +139,7 @@ def sample_times(plan, duration):
         times.append(max(0.04, shot["start"] + 0.04))
         mid = (shot["start"] + shot["end"]) / 2
         times.append(mid)
-    times.append(max(0.04, duration - 0.08))
+    times.append(max(0.04, duration - 0.20))
     clean = []
     for t in times:
         t = round(min(duration - 0.04, max(0.04, t)), 2)
@@ -559,7 +559,7 @@ def _detect_set_pieces(plan, phrases, climax, apex_error_ms):
             count += 1
 
         # Breath-before-drop hold detection.
-        if sp_tag == "breath_before_drop" or "breath" in reason_l:
+        if sp_tag == "breath_before_drop":
             executed_kinds.add("breath_before_drop")
             count += 1
         elif isinstance(phrases, (list, tuple)):
@@ -1054,7 +1054,10 @@ def score_aesthetics(plan, tracks=None, marks=None, phrases=None, brief=None, tr
                     fits.append(float(shot["semantic_fit"]))
                 except (TypeError, ValueError):
                     pass
-        must_inc = brief.get("must_include") or []
+        must_inc = list(brief.get("must_include") or [])
+        for act in brief.get("acts") or ():
+            if isinstance(act, dict):
+                must_inc.extend(act.get("must_include") or [])
         anchor_ok = (not must_inc) or any(shot.get("anchor") for shot in plan)
         mean_fit = (sum(fits) / len(fits)) if fits else 0.0
         brief_pts = (2.0 if anchor_ok else 0.5) + 2.0 * _clamp((mean_fit + 0.2) / 0.8, 0.0, 1.0)
@@ -1097,9 +1100,13 @@ def score_aesthetics(plan, tracks=None, marks=None, phrases=None, brief=None, tr
     }
 
 
-def review(ffmpeg, video, plan, clips, tracks, duration, work, brief=None):
+def review(ffmpeg, video, plan, clips, tracks, duration, work, brief=None,
+           marks=None, phrases=None, treatment=None, climax=None):
     issues = inspect_plan(plan, len(clips), brief=brief)
-    aesthetic = score_aesthetics(plan, tracks=tracks, brief=brief)
+    aesthetic = score_aesthetics(
+        plan, tracks=tracks, marks=marks, phrases=phrases,
+        brief=brief, treatment=treatment, climax=climax,
+    )
     verdict = {"ok": not issues, "issues": issues, "repair": bool(issues),
                "source": "local", "raw": "",
                "aesthetic": {

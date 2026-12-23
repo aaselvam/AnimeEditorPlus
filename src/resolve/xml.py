@@ -312,8 +312,12 @@ def _collect_v2_entries(shots, total):
             overlap_frames = max(2, round(float(comp["overlap_s"]) * FPS))
         else:
             overlap_frames = round(0.9 * FPS)
-        half_pre = overlap_frames // 2
-        half_post = overlap_frames - half_pre
+        if comp.get("take_r") is not None and comp.get("take_l") is not None:
+            half_pre = max(0, int(comp["take_r"]))
+            half_post = max(1, int(comp["take_l"]))
+        else:
+            half_pre = overlap_frames // 2
+            half_post = overlap_frames - half_pre
         v2_start = max(0, shot.start - half_pre)
         v2_end = min(total, shot.start + half_post)
         if v2_end <= v2_start:

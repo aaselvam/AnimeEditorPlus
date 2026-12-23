@@ -138,21 +138,13 @@ def main():
     beats = heard["beats"]
     length = len(samples) / RATE
     start = args.start if args.start is not None else suggest(beats, length, args.seconds)
-    try:
-        plan, report = direct(tool, clips, beats, args.seconds, start, work,
-                              heard.get("kicks"), heard.get("downbeats"), heard.get("bpm"),
-                              style=args.style, note=args.note, use_model=not args.no_director,
-                              save_joins=args.review_joins, drops=heard.get("drops"),
-                              snares=heard.get("snares"), risers=heard.get("risers"),
-                              sub_beats=heard.get("sub_beats"), look=args.look,
-                              framing=args.framing, fx_intensity=args.fx_intensity)
-    except TypeError as exc:
-        if "unexpected keyword argument" not in str(exc):
-            raise
-        plan, report = direct(tool, clips, beats, args.seconds, start, work,
-                              heard.get("kicks"), heard.get("downbeats"), heard.get("bpm"),
-                              style=args.style, note=args.note, use_model=not args.no_director,
-                              save_joins=args.review_joins, drops=heard.get("drops"))
+    plan, report = direct(tool, clips, beats, args.seconds, start, work,
+                          heard.get("kicks"), heard.get("downbeats"), heard.get("bpm"),
+                          style=args.style, note=args.note, use_model=not args.no_director,
+                          save_joins=args.review_joins, drops=heard.get("drops"),
+                          snares=heard.get("snares"), risers=heard.get("risers"),
+                          sub_beats=heard.get("sub_beats"), look=args.look,
+                          framing=args.framing, fx_intensity=args.fx_intensity)
     resolved_look = report.get("adjustment_look") or finishing.resolve_look(
         args.look, style=args.style, brief=report.get("brief"), treatment=report.get("treatment"))
     resolved_framing = report.get("framing") or args.framing
@@ -161,8 +153,11 @@ def main():
                                 f"{args.name} • {args.seconds}s", resolved_look,
                                 framing=resolved_framing, phrases=report.get("phrases"),
                                 drops=heard.get("drops"), climax=report.get("climax"),
-                                fx_intensity=args.fx_intensity, tracks=report.get("tracks"))
-    review(tool, video, plan, clips, report.get("tracks") or [], args.seconds, work, brief=report.get("brief"))
+                                fx_intensity=args.fx_intensity, tracks=report.get("tracks"),
+                                start=start)
+    review(tool, video, plan, clips, report.get("tracks") or [], args.seconds, work,
+           brief=report.get("brief"), phrases=report.get("phrases"),
+           treatment=report.get("treatment"), climax=report.get("climax"))
     final = next_cut(paths.EDITS, args.name)
     shutil.copy2(video, final)
     sequence = []
