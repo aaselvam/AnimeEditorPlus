@@ -378,39 +378,56 @@ def _encode_images(model, preprocess, torch, image_cls, paths, centers=None):
     return rows[:split], rows[split:]
 
 
-def _remember_embeds(root, idents, clip_dir):
+def has_fresh_embedding(source, prepared=None, root=None):
+    """Return True when the clip has a current schema-2 CLIP embed.json."""
+    if not source:
+        return False
+    source_path = Path(source)
+    if not source_path.is_file():
+        return False
+    lib_root = Path(root or library.DEFAULT)
+    entry = library.lookup(source_path, lib_root)
+    if not entry and prepared:
+        entry = library.lookup(prepared, lib_root)
+    embed_file = library.embed_path(lib_root, entry)
+    if not embed_file or not embed_file.is_file():
+        return False
+    prep_path = Path(prepared) if prepared else (Path(entry["prepared"]) if entry and entry.get("prepared") else None)
+    return _fresh(embed_file, source_path, prep_path)
+
+
+def _remember_embeds(root, idents, set_name=None):
     if not idents:
         return
     catalog = library.load(root)
     changed = False
-    set_name = Path(clip_dir).name
     for ident in idents:
         stored = catalog["clips"].get(ident)
         if stored is None:
             continue
-        if stored.get("embedded") is not True or stored.get("set") != set_name:
+        if stored.get("embedded") is not True or (set_name and stored.get("set") != set_name):
             stored["embedded"] = True
-            stored["set"] = set_name
+            if set_name:
+                stored["set"] = set_name
             changed = True
     if changed:
         library.save(root, catalog)
 
 
-def encode_folder(clip_dir, ffmpeg, allow_low=True, force=False, root=None):
-    """Scan handle frames and write embed.json beside each clip. Frames are not kept."""
+def encode_clips(videos, ffmpeg, allow_low=True, force=False, root=None, set_name=None, log=None):
+    """Scan handle frames and write embed.json for an explicit list of video paths."""
     from .handles import card_for
-    from .media import VIDEO
 
-    clip_dir = Path(clip_dir)
+    emit = log if callable(log) else (lambda msg: print(msg, flush=True))
     root = Path(root or library.DEFAULT)
-    videos = [path for path in sorted(clip_dir.iterdir()) if path.suffix.lower() in VIDEO]
-    if not videos:
-        raise RuntimeError(f"No videos in {clip_dir}")
+    video_paths = [Path(p) for p in videos if Path(p).is_file()]
+    if not video_paths:
+        raise RuntimeError("No valid video files to encode.")
     pending, cached, errors = [], [], []
     handle_count = 0
-    print(f"Reading {len(videos)} clips", flush=True)
-    for path in videos:
-        print(f"preparing {path.stem}", flush=True)
+    emit(f"Reading {len(video_paths)} clips")
+    for path in video_paths:
+        emit(f"preparing {path.stem}")
         try:
             clip, entry = library.admit(path, allow_low, root)
         except ValueError as exc:
@@ -425,19 +442,19 @@ def encode_folder(clip_dir, ffmpeg, allow_low=True, force=False, root=None):
                 handle_count += len(json.loads(out.read_text(encoding="utf-8")).get("handles") or [])
             except (OSError, json.JSONDecodeError):
                 pass
-            print(f"cached {source.stem}", flush=True)
+            emit(f"cached {source.stem}")
             continue
         pending.append((source, prepared, clip, out, entry["id"]))
-        print(f"queued {source.stem}", flush=True)
+        emit(f"queued {source.stem}")
     encoded = 0
     embedded_ids = list(cached)
     if pending:
-        print(f"Loading CLIP for {len(pending)} clips", flush=True)
+        emit(f"Loading CLIP for {len(pending)} clips")
         model, preprocess, torch, image_cls = _load_clip()
         frame_dir = root / "_embed_frames"
         frame_dir.mkdir(parents=True, exist_ok=True)
         for index, (source, prepared, clip, out, ident) in enumerate(pending, 1):
-            print(f"encoding {source.stem} ({index}/{len(pending)})", flush=True)
+            emit(f"encoding {source.stem} ({index}/{len(pending)})")
             frame_paths = []
             try:
                 card = card_for(ffmpeg, clip)
@@ -487,11 +504,26 @@ def encode_folder(clip_dir, ffmpeg, allow_low=True, force=False, root=None):
             frame_dir.rmdir()
         except OSError:
             pass
-    _remember_embeds(root, embedded_ids, clip_dir)
+    _remember_embeds(root, embedded_ids, set_name=set_name)
     return {
         "clips": encoded + len(cached),
         "encoded": encoded,
         "cached": len(cached),
         "handles": handle_count,
         "errors": errors,
+        "embedded_ids": embedded_ids,
     }
+
+
+def encode_folder(clip_dir, ffmpeg, allow_low=True, force=False, root=None, log=None):
+    """Scan handle frames and write embed.json beside each clip. Frames are not kept."""
+    from .media import VIDEO
+
+    clip_dir = Path(clip_dir)
+    videos = [path for path in sorted(clip_dir.iterdir()) if path.suffix.lower() in VIDEO]
+    if not videos:
+        raise RuntimeError(f"No videos in {clip_dir}")
+    return encode_clips(
+        videos, ffmpeg, allow_low=allow_low, force=force,
+        root=root, set_name=clip_dir.name, log=log,
+    )

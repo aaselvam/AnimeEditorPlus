@@ -622,6 +622,8 @@ def render(dest, clips, plan, music, duration, title, look=None, keep_shots=Fals
                         "shot": i, "factor": interp_proxy["factor"], "fps": interp_proxy["fps"],
                         "reason": cand["reason"], "min_speed": cand["min_speed"],
                         "proxy_mb": interp_proxy["proxy_mb"], "cached": interp_proxy["cached"],
+                        "proxy": str(interp_proxy["path"]),
+                        "cache_file": str(interp_proxy.get("cache_file") or ""),
                     })
                     item["interp"] = {
                         "factor": interp_proxy["factor"], "fps": interp_proxy["fps"],

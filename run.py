@@ -5,6 +5,7 @@ import os
 import secrets
 import shutil
 import subprocess
+import sys
 import threading
 import time
 import wave
@@ -16,7 +17,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
-from src.editor import audio, finishing, interpolate, library, limits, media, paths
+from src.editor import audio, edits_store, embed, finishing, interpolate, library, limits, media, paths
 from src.editor.director import direct, release_track_samples
 from src.editor.judge import review
 from src.editor.looks import STYLE_LOOK, STYLES
@@ -196,13 +197,15 @@ class Project:
             self.thumbs[code] = thumb
         self.remember(name, clip, entry)
         self.entries[code] = entry
+        source_path = entry.get("source") or clip.path
         row = {"id": code, "name": name, "width": clip.width, "height": clip.height,
                "seconds": clip.frames / clip.fps, "fps": round(clip.fps, 3),
                "description": entry.get("description", ""),
                "motion": entry.get("motion", 0),
                "thumb": f"/thumb/{code}" if code in self.thumbs else "",
                "library": entry.get("id") or "",
-               "folder": library.group_label(entry, self.footage_root()) if entry else "Uploads"}
+               "folder": library.group_label(entry, self.footage_root()) if entry else "Uploads",
+               "embedded": embed.has_fresh_embedding(source_path, clip.path, self.library)}
         if entry.get("reused"):
             row["cached"] = True
         return row
@@ -320,10 +323,123 @@ class Project:
             raise ValueError("Those clips are not loaded.")
         return {"deleted": deleted, "kept": kept, "missing": missing}
 
+    def list_edits(self):
+        return edits_store.list_edits(self.master, extra_work_roots=(self.directory,))
+
+    def edit_media_path(self, name):
+        try:
+            candidate = edits_store._safe_edit_path(self.master, unquote(name))
+        except ValueError:
+            return None
+        return candidate if candidate.is_file() else None
+
+    def delete_edit(self, data):
+        name = data.get("name")
+        delete_video = bool(data.get("delete_video", True))
+        delete_work = bool(data.get("delete_work", True))
+        delete_interp = bool(data.get("delete_interp", True))
+        if not (delete_video or delete_work or delete_interp):
+            raise ValueError("Choose at least one item to delete.")
+        result = edits_store.delete_edit(
+            self.master, name,
+            delete_video=delete_video,
+            delete_work=delete_work,
+            delete_interp=delete_interp,
+            extra_work_roots=(self.directory,),
+        )
+        if delete_video and self.last_video and Path(self.last_video).name == result["name"]:
+            self.last_video = None
+            self.last_export = None
+        return result
+
+    def clear_interp_cache(self):
+        return edits_store.clear_interp_cache(self.master)
+
+    def encode_embeddings(self, data):
+        ids = data.get("ids")
+        force = bool(data.get("force", False))
+        if not isinstance(ids, list) or not ids:
+            raise ValueError("Choose at least one clip to generate CLIP embeddings.")
+        file_paths = []
+        id_by_lib = {}
+        requested_codes = []
+        for raw_id in ids:
+            code = str(raw_id)
+            clip = self.clips.get(code)
+            if clip is None:
+                continue
+            entry = self.entries.get(code) or {}
+            source = Path(entry.get("source") or clip.path)
+            if not source.is_file():
+                source = Path(clip.path)
+            if not source.is_file():
+                continue
+            file_paths.append(str(source))
+            requested_codes.append(code)
+            if entry.get("id"):
+                id_by_lib[entry["id"]] = code
+        if not file_paths:
+            raise ValueError("None of the selected clips are available on disk.")
+        cmd = [sys.executable, str(ROOT / "encode_embeddings.py"), "--json", "--child",
+               "--root", str(self.library), "--files", *file_paths]
+        if force:
+            cmd.append("--force")
+        breakaway = getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0) if os.name == "nt" else 0
+        try:
+            try:
+                proc = subprocess.run(
+                    cmd, cwd=str(ROOT), capture_output=True, text=True,
+                    timeout=1800, creationflags=breakaway,
+                )
+            except PermissionError:
+                proc = subprocess.run(
+                    cmd, cwd=str(ROOT), capture_output=True, text=True,
+                    timeout=1800,
+                )
+        except subprocess.TimeoutExpired as exc:
+            raise ValueError("CLIP embedding generation timed out.") from exc
+        except OSError as exc:
+            raise ValueError(f"Could not start CLIP encoder: {exc}") from exc
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout or "").strip().splitlines()
+            msg = detail[-1] if detail else "CLIP embedding generation failed."
+            raise ValueError(msg)
+        try:
+            summary = json.loads(proc.stdout)
+        except json.JSONDecodeError as exc:
+            raise ValueError("CLIP encoder returned unexpected output.") from exc
+        updated_codes = []
+        for code in requested_codes:
+            clip = self.clips.get(code)
+            entry = self.entries.get(code) or {}
+            if clip and embed.has_fresh_embedding(entry.get("source") or clip.path, clip.path, self.library):
+                updated_codes.append(code)
+        summary["updated_ids"] = updated_codes
+        return summary
+
     def action(self, route, data):
         if route == "/folder" and self.last_export:
             os.startfile(str(self.last_video.parent if self.last_video else self.last_export.parent))
             return {}
+        if route == "/edits/open":
+            name = data.get("name")
+            kind = data.get("kind") or "edits"
+            if name and kind == "xml":
+                listing = self.list_edits()
+                found = next((e for e in listing["edits"] if e["name"] == name), None)
+                if found and found.get("xml_dir") and Path(found["xml_dir"]).is_dir():
+                    os.startfile(found["xml_dir"])
+                    return {}
+            target = self.master / "edits"
+            target.mkdir(parents=True, exist_ok=True)
+            os.startfile(str(target))
+            return {}
+        if route == "/edits/delete":
+            return self.delete_edit(data)
+        if route == "/edits/clear-interp-cache":
+            return self.clear_interp_cache()
+        if route == "/embeddings":
+            return self.encode_embeddings(data)
         if route == "/pick":
             folder = data.get("path") or pick_folder()
             if not folder:
@@ -431,7 +547,7 @@ class Project:
                                             fx_intensity=fx_intensity, tracks=report.get("tracks"),
                                             start=start, interp_mode=interp_mode,
                                             interp_max_factor=interp_max_factor,
-                                            interp_cache_dir=paths.INTERP_CACHE,
+                                            interp_cache_dir=self.master / "work" / "_interp_cache",
                                             interp_report=interp_report)
             verdict = review(media.ffmpeg(), video, plan, clips, report.get("tracks") or [],
                              seconds, dest, brief=report.get("brief"),
@@ -461,6 +577,7 @@ class Project:
                     break
         (dest / "director.json").write_text(json.dumps({
             "source": report["source"], "error": report["error"],
+            "duration": seconds, "shots": len(shots),
             "style": style, "look": resolved_look, "adjustment_look": resolved_look,
             "framing": resolved_framing, "fx_intensity": fx_intensity,
             "interp": interp_report,
@@ -523,6 +640,13 @@ class Handler(BaseHTTPRequestHandler):
             thumb = self.server.project.thumbs.get(route[7:])
             if thumb and thumb.is_file():
                 return self.reply(thumb.read_bytes(), "image/jpeg")
+        if route == "/edits":
+            return self.reply(self.server.project.list_edits())
+        if route.startswith("/edit-media/"):
+            media_path = self.server.project.edit_media_path(route[12:])
+            if media_path:
+                return self.stream(media_path)
+            return self.send_error(404)
         if route == "/preview" and self.server.project.last_video:
             return self.stream(self.server.project.last_video)
         if route == "/songfile":

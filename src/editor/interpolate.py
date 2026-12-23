@@ -630,6 +630,7 @@ def interpolate_window(
                 "model": model_dir.name,
                 "device": str(device),
                 "cached": True,
+                "cache_file": str(cached_path) if cached_path else "",
             }
         except (ValueError, OSError):
             cached_path.unlink(missing_ok=True)
@@ -738,6 +739,7 @@ def interpolate_window(
             "model": model_dir.name,
             "device": used_device,
             "cached": False,
+            "cache_file": str(cached_path) if cached_path and cached_path.is_file() else "",
         }
     finally:
         # Unconditionally wipe raw frame temp directories before returning.

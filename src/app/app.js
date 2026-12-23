@@ -9,9 +9,60 @@ let busy = false, track = null, buffer = null, bars = [];
 let duration = 30, start = 0, context, playing, playTime = 0, automaticStart = true;
 let pendingDelete = [];
 let lengthConfirmed = false, lockedDuration = 30, playhead = 0, playFrom = 0;
-let userCuts = [], marking = false, waveDrag = null;
+let userCuts = [], marking = false, waveDrag = null, zoomed = false;
+let generatedEdits = [], interpCacheInfo = {count: 0, size_bytes: 0}, pendingEditDelete = null;
+let activeView = "editor";
 const MARGIN = 2, MARGIN_STEP = 0.1;
 
+/* ---------- Theme (Dark / Light) ---------- */
+function applyTheme(theme) {
+  const mode = theme === "light" ? "light" : "dark";
+  if (document.documentElement.dataset) document.documentElement.dataset.theme = mode;
+  if (typeof document.documentElement.setAttribute === "function") {
+    document.documentElement.setAttribute("data-theme", mode);
+  }
+  const btn = $("themeToggle");
+  if (btn) {
+    const use = btn.querySelector("use");
+    if (use) use.setAttribute("href", mode === "dark" ? "#sun" : "#moon");
+  }
+  if ($("themeLabel")) $("themeLabel").textContent = mode === "dark" ? "Light" : "Dark";
+  try {
+    if (typeof localStorage !== "undefined") localStorage.setItem("aep-theme", mode);
+  } catch {}
+}
+
+(function initTheme() {
+  let saved = "dark";
+  try {
+    if (typeof localStorage !== "undefined") {
+      saved = localStorage.getItem("aep-theme") || "dark";
+    }
+  } catch {}
+  applyTheme(saved);
+})();
+
+$("themeToggle").onclick = () => {
+  const current = document.documentElement.dataset?.theme || "dark";
+  applyTheme(current === "dark" ? "light" : "dark");
+};
+
+/* ---------- View Switcher (Editor / Generated Edits) ---------- */
+function setView(view) {
+  activeView = view === "edits" ? "edits" : "editor";
+  $("editorView").hidden = activeView !== "editor";
+  $("editsView").hidden = activeView !== "edits";
+  $("tabEditor").classList.toggle("active", activeView === "editor");
+  $("tabEdits").classList.toggle("active", activeView === "edits");
+  $("tabEditor").setAttribute("aria-selected", activeView === "editor" ? "true" : "false");
+  $("tabEdits").setAttribute("aria-selected", activeView === "edits" ? "true" : "false");
+  if (activeView === "edits") loadEdits();
+  else draw();
+}
+$("tabEditor").onclick = () => setView("editor");
+$("tabEdits").onclick = () => setView("edits");
+
+/* ---------- API Helpers ---------- */
 async function api(route, data, headers = {}) {
   const binary = data instanceof Blob || ArrayBuffer.isView(data);
   const response = await fetch(route, {
@@ -26,6 +77,18 @@ async function api(route, data, headers = {}) {
   return result;
 }
 
+async function apiGet(route) {
+  const response = await fetch(route).catch(() => {
+    throw Error("Connection lost. Check that the launcher is still open.");
+  });
+  if (!response.headers.get("Content-Type")?.includes("application/json")) {
+    throw Error("The local service stopped responding. Restart the launcher.");
+  }
+  const result = await response.json();
+  if (!response.ok) throw Error(result.error || "Request failed.");
+  return result;
+}
+
 function notice(message = "", pending = false) {
   $("notice").hidden = !message;
   $("notice").classList.toggle("busy", pending);
@@ -37,7 +100,8 @@ $("dismiss").onclick = () => notice();
 async function task(label, run) {
   if (busy) return;
   busy = true;
-  document.querySelector("main").inert = true;
+  const mainEl = document.querySelector("main");
+  if (mainEl) mainEl.inert = true;
   $("helpBtn").disabled = true;
   notice(label, true);
   try {
@@ -47,33 +111,86 @@ async function task(label, run) {
     notice(error.message);
   } finally {
     busy = false;
-    document.querySelector("main").inert = false;
+    if (mainEl) mainEl.inert = false;
     $("helpBtn").disabled = false;
     update();
   }
 }
 
+/* ---------- Formatting ---------- */
 function time(seconds) {
-  const s = Math.floor(seconds);
+  const s = Math.floor(Math.max(0, seconds || 0));
   return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
 }
 
 function clock(seconds) {
-  const tenths = Math.round(seconds * 10) / 10;
+  const safe = Math.max(0, seconds || 0);
+  const tenths = Math.round(safe * 10) / 10;
   const whole = Math.floor(tenths);
   const frac = Math.round((tenths - whole) * 10);
   const base = `${Math.floor(whole / 60)}:${String(whole % 60).padStart(2, "0")}`;
   return frac ? `${base}.${frac}` : base;
 }
 
+function formatBytes(bytes) {
+  const b = Math.max(0, Number(bytes) || 0);
+  if (b < 1024) return `${b} B`;
+  if (b < 1024 * 1024) return `${(b / 1024).toFixed(1)} KB`;
+  if (b < 1024 ** 3) return `${(b / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(b / (1024 ** 3)).toFixed(2)} GB`;
+}
+
+function formatDate(epochSeconds) {
+  if (!epochSeconds) return "";
+  try {
+    return new Date(epochSeconds * 1000).toLocaleString(undefined, {
+      month: "short", day: "numeric", hour: "2-digit", minute: "2-digit"
+    });
+  } catch {
+    return "";
+  }
+}
+
+function viewRange() {
+  if (!track) return {vStart: 0, vEnd: 1, span: 1};
+  if (lengthConfirmed && zoomed) {
+    const pad = Math.min(2.5, Math.max(1.0, duration * 0.12));
+    const vStart = Math.max(0, start - pad);
+    const vEnd = Math.min(track.length, start + duration + pad);
+    return {vStart, vEnd, span: Math.max(0.1, vEnd - vStart)};
+  }
+  return {vStart: 0, vEnd: track.length, span: Math.max(0.1, track.length)};
+}
+
+function timeToX(t, w) {
+  const {vStart, span} = viewRange();
+  return (t - vStart) / span * w;
+}
+
+/* ---------- State Sync ---------- */
+function updatePlayheadUI(now = null) {
+  if (!track) return;
+  const current = now == null ? currentPlayhead() : now;
+  const {vStart, vEnd} = viewRange();
+  $("playheadTime").textContent = clock(current);
+  $("playheadScrub").min = Math.round(vStart * 100) / 100;
+  $("playheadScrub").max = Math.round(vEnd * 100) / 100;
+  $("playheadScrub").step = (lengthConfirmed && zoomed) ? "0.02" : "0.05";
+  $("playheadScrub").value = Math.round(Math.max(vStart, Math.min(vEnd, current)) * 100) / 100;
+}
+
 function update() {
   const selected = [...clips.values()].filter(c => c.selected);
   const frames = selected.reduce((sum, c) => sum + Math.floor(c.seconds * 24 + 1e-6), 0);
+  const embeddedCount = [...clips.values()].filter(c => c.embedded).length;
   $("count").textContent = selected.length;
   $("empty").hidden = clips.size > 0;
   $("clipTools").hidden = clips.size === 0;
-  $("clipSummary").textContent = clips.size ? `${selected.length} of ${clips.size} selected` : "";
+  $("clipSummary").textContent = clips.size
+    ? `${selected.length} of ${clips.size} selected · ${embeddedCount}/${clips.size} CLIP`
+    : "";
   $("deleteSelected").disabled = selected.length === 0;
+  $("embedSelected").disabled = selected.length === 0;
   $("selectAll").disabled = clips.size === 0;
   $("selectNone").disabled = selected.length === 0;
   $("seconds").textContent = `${Number(duration.toFixed(2))} s`;
@@ -84,6 +201,9 @@ function update() {
   $("start").max = Math.max(0, Math.floor(((track?.length ?? 0) - duration) * 100) / 100);
   $("start").value = start;
   $("listen").disabled = $("suggest").disabled = !track;
+  $("playheadBar").hidden = !track;
+  $("playheadScrub").disabled = !track;
+  $("snapStart").disabled = !track;
   $("interval").textContent = `${clock(start)} – ${clock(start + duration)}`;
   $("duration").max = Math.floor(Math.min(60, track?.length ?? 60));
   $("duration").disabled = lengthConfirmed || Number($("duration").max) === 15;
@@ -99,14 +219,17 @@ function update() {
   $("markCuts").disabled = !lengthConfirmed;
   $("markCuts").setAttribute("aria-pressed", marking ? "true" : "false");
   if ($("markNow")) $("markNow").disabled = !lengthConfirmed;
+  $("toggleZoom").hidden = !lengthConfirmed;
+  $("toggleZoom").textContent = zoomed ? "Full song" : "Zoom section";
   $("clearMarks").disabled = !lengthConfirmed || userCuts.length === 0;
   for (const id of ["startEarlier", "startLater", "endEarlier", "endLater"]) $(id).disabled = !lengthConfirmed;
   $("marginInfo").textContent = !lengthConfirmed ? "Confirm length to nudge the edges" :
     `${Number(duration.toFixed(2))} s  ·  ${userCuts.length} cut mark${userCuts.length === 1 ? "" : "s"}`;
   $("sectionNote").textContent = !lengthConfirmed
-    ? "Confirm the AMV length, then place the section, jump through it, mark cuts, and nudge the edges."
-    : marking ? "Click the selection to add or remove a transition mark."
-    : "Click inside the selection to jump and play from that point. Drag the edges to cover a few more notes.";
+    ? "Drag the playhead or click the waveform to audition any part of the song. Confirm length to zoom in, mark cuts, and nudge edges."
+    : marking ? "Click the selection to add or remove a transition mark, or drag any mark left/right to reposition it."
+    : "Click inside the selection to jump and play, drag any cyan cut mark to move it, or drag the edges to adjust.";
+  if (track) updatePlayheadUI();
   renderMarks();
   $("ready").textContent = !track ? "Choose a song to get started." :
     !lengthConfirmed ? "Confirm the AMV length to check the section and mark cuts." :
@@ -116,6 +239,7 @@ function update() {
   draw();
 }
 
+/* ---------- Waveform + Movable Playhead ---------- */
 function draw() {
   const canvas = $("waveform"), ctx = canvas.getContext("2d");
   const w = canvas.clientWidth, h = canvas.clientHeight;
@@ -123,25 +247,37 @@ function draw() {
   canvas.width = w * scale;
   canvas.height = h * scale;
   ctx.scale(scale, scale);
-  const left = track ? start / track.length * w : 0;
-  const right = track ? (start + duration) / track.length * w : w;
+  const {vStart, vEnd, span} = viewRange();
+  const left = track ? timeToX(start, w) : 0;
+  const right = track ? timeToX(start + duration, w) : w;
   if (track) {
-    ctx.fillStyle = "#9e90ff22";
-    ctx.fillRect(left, 0, right - left, h);
+    // Subtle top scrubber rail indicator
+    ctx.fillStyle = "#ffffff0c";
+    ctx.fillRect(0, 0, w, 16);
+    // Selected window highlight
+    const hlLeft = Math.max(0, left);
+    const hlRight = Math.min(w, right);
+    if (hlRight > hlLeft) {
+      ctx.fillStyle = "#9e90ff24";
+      ctx.fillRect(hlLeft, 0, hlRight - hlLeft, h);
+    }
     ctx.fillStyle = "#bbb0ff";
-    ctx.fillRect(left, 0, 2, h);
-    ctx.fillRect(right - 2, 0, 2, h);
+    if (left >= -2 && left <= w + 2) ctx.fillRect(left, 0, 2, h);
+    if (right >= -2 && right <= w + 2) ctx.fillRect(right - 2, 0, 2, h);
     for (const riser of track.risers || []) {
       const rStart = riser?.breath_start ?? riser?.start;
       const rEnd = riser?.breath_end ?? riser?.drop;
       if (rStart == null || rEnd == null || rEnd <= start || rStart >= start + duration) continue;
-      const rx1 = w * Math.max(start, rStart) / track.length;
-      const rx2 = w * Math.min(start + duration, rEnd) / track.length;
-      ctx.fillStyle = "#b388ff88";
-      ctx.fillRect(rx1, 0, Math.max(2, rx2 - rx1), 4);
+      const rx1 = Math.max(0, timeToX(Math.max(start, rStart), w));
+      const rx2 = Math.min(w, timeToX(Math.min(start + duration, rEnd), w));
+      if (rx2 > rx1) {
+        ctx.fillStyle = "#b388ff88";
+        ctx.fillRect(rx1, 0, Math.max(2, rx2 - rx1), 4);
+      }
     }
     for (const [drop] of track.drops || []) {
-      const dx = w * drop / track.length;
+      if (drop < vStart || drop > vEnd) continue;
+      const dx = timeToX(drop, w);
       if (drop >= start && drop < start + duration) {
         ctx.fillStyle = "#ffb86c38";
         ctx.fillRect(dx - 0.5, 0, 2, h);
@@ -149,24 +285,29 @@ function draw() {
     }
     ctx.fillStyle = "#90efd3";
     for (const [beat, , strength] of track.beats) {
-      if (strength > .7 && beat >= start && beat < start + duration) {
-        ctx.fillRect(w * beat / track.length, h - 5, 2, 5);
+      if (strength > .7 && beat >= start && beat < start + duration && beat >= vStart && beat <= vEnd) {
+        ctx.fillRect(timeToX(beat, w), h - 5, 2, 5);
       }
     }
-    ctx.fillStyle = "#7af0ff";
-    for (const stamp of userCuts) {
-      if (stamp >= start && stamp <= start + duration) {
-        const cx = w * stamp / track.length;
-        ctx.fillRect(cx - 1, 0, 2.5, h);
+    for (let idx = 0; idx < userCuts.length; idx++) {
+      const stamp = userCuts[idx];
+      if (stamp >= start && stamp <= start + duration && stamp >= vStart && stamp <= vEnd) {
+        const cx = timeToX(stamp, w);
+        const active = waveDrag?.mode === "dragMark" && waveDrag.markIndex === idx;
+        ctx.fillStyle = active ? "#ffffff" : "#7af0ff";
+        ctx.fillRect(cx - 1, 0, active ? 3 : 2.5, h);
+        // Draggable handle pill at bottom of each transition mark
+        ctx.fillRect(cx - 5, h - 14, 11, 12);
       }
     }
     if (lengthConfirmed) {
       ctx.fillStyle = "#ffffffcc";
-      ctx.fillRect(left - 3, h / 2 - 10, 6, 20);
-      ctx.fillRect(right - 3, h / 2 - 10, 6, 20);
+      if (left >= -6 && left <= w + 6) ctx.fillRect(left - 3, h / 2 - 12, 6, 24);
+      if (right >= -6 && right <= w + 6) ctx.fillRect(right - 3, h / 2 - 12, 6, 24);
     }
     for (const [drop] of track.drops || []) {
-      const dx = w * drop / track.length;
+      if (drop < vStart || drop > vEnd) continue;
+      const dx = timeToX(drop, w);
       if (drop >= start && drop < start + duration) {
         ctx.fillStyle = "#ffb86c";
         ctx.fillRect(dx - 1, 0, 3, 8);
@@ -179,22 +320,33 @@ function draw() {
   }
   for (let x = 1; x < w; x += 4) {
     const placeholder = .05 + .45 * Math.abs(Math.sin(x * .035) * Math.cos(x * .12) * Math.sin(x * .93));
-    const level = track ? bars[Math.floor(x / w * bars.length)] : placeholder;
-    const height = Math.max(2, level * (h - 18));
-    ctx.fillStyle = !track ? "#8477cf77" : x < left || x > right ? "#66688b" : "#c1b8ff";
-    ctx.fillRect(x, (h - height) / 2, 2.5, height);
+    let level = placeholder;
+    if (track && bars.length) {
+      const tAtX = vStart + (x / w) * span;
+      const bin = Math.max(0, Math.min(bars.length - 1, Math.floor(tAtX / track.length * bars.length)));
+      level = bars[bin];
+    }
+    const height = Math.max(2, level * (h - 24));
+    ctx.fillStyle = !track ? "#8477cf66" : x < left || x > right ? "#61668a" : "#c5bdff";
+    ctx.fillRect(x, 8 + (h - 8 - height) / 2, 2.5, height);
   }
-  if (track && (playing || lengthConfirmed)) {
+  // Always draw the movable playhead whenever a song is loaded
+  if (track) {
     const now = playing ? playFrom + (context.currentTime - playTime) : playhead;
-    ctx.fillStyle = "white";
-    ctx.fillRect(now / track.length * w, 0, 2, h);
+    if (now >= vStart - 0.05 && now <= vEnd + 0.05) {
+      const px = Math.max(1, Math.min(w - 2, timeToX(now, w)));
+      ctx.fillStyle = "#7af0ff";
+      ctx.fillRect(px - 5, 0, 11, 10);
+      ctx.fillStyle = "#ffffff";
+      ctx.fillRect(px - 1, 0, 2, h);
+    }
   }
 }
 
 function stop() {
   if (playing) {
     if (context) {
-      playhead = Math.max(start, Math.min(start + duration, playFrom + (context.currentTime - playTime)));
+      playhead = Math.max(0, Math.min(track?.length ?? 0, playFrom + (context.currentTime - playTime)));
     }
     playing.onended = null;
     playing.stop();
@@ -203,6 +355,7 @@ function stop() {
   }
   $("listen").querySelector("use").setAttribute("href", "#play");
   $("listen").setAttribute("aria-label", "Play selected section");
+  if (track) updatePlayheadUI();
   draw();
 }
 
@@ -212,9 +365,13 @@ function highlightStart(seconds = lengthConfirmed ? lockedDuration : duration) {
   return track.starts[key] ?? track.starts[String(key)] ?? 0;
 }
 
-function keepSection() {
+function keepSection(clampPlayhead = true) {
   userCuts = userCuts.filter(stamp => stamp >= start + 0.3 && stamp <= start + duration - 0.3);
-  playhead = Math.max(start, Math.min(start + duration, playhead || start));
+  if (clampPlayhead) {
+    playhead = Math.max(start, Math.min(start + duration, playhead || start));
+  } else if (track) {
+    playhead = Math.max(0, Math.min(track.length, playhead));
+  }
 }
 
 function windowLimits() {
@@ -228,8 +385,17 @@ function position(value, automatic = false) {
   automaticStart = automatic;
   const limit = track ? Math.floor((track.length - duration) * 100) / 100 : 0;
   start = Math.max(0, Math.min(limit, Math.round(value * 100) / 100));
-  keepSection();
+  keepSection(true);
   update();
+}
+
+function setPlayhead(value, autoPlay = false) {
+  if (!track) return;
+  const clamped = Math.max(0, Math.min(track.length, Math.round(value * 100) / 100));
+  playhead = clamped;
+  updatePlayheadUI(playhead);
+  draw();
+  if (autoPlay) playFromPoint(playhead);
 }
 
 function setDuration(value) {
@@ -250,7 +416,7 @@ function setStartEdge(value) {
   next = Math.max(end - maxDur, next);
   start = next;
   duration = Math.round((end - start) * 100) / 100;
-  keepSection();
+  keepSection(true);
   update();
 }
 
@@ -263,7 +429,7 @@ function setEndEdge(value) {
   end = Math.min(track.length, Math.max(start + minDur, end));
   end = Math.min(start + maxDur, end);
   duration = Math.round((end - start) * 100) / 100;
-  keepSection();
+  keepSection(true);
   update();
 }
 
@@ -291,9 +457,9 @@ function toggleMark(stamp) {
 function currentPlayhead() {
   if (!track) return 0;
   if (playing && context) {
-    return Math.max(start, Math.min(start + duration, playFrom + (context.currentTime - playTime)));
+    return Math.max(0, Math.min(track.length, playFrom + (context.currentTime - playTime)));
   }
-  return Math.max(start, Math.min(start + duration, playhead || start));
+  return Math.max(0, Math.min(track.length, playhead));
 }
 
 function markAtPlayhead() {
@@ -322,20 +488,23 @@ function confirmLength() {
   if (!track) return;
   lockedDuration = duration;
   lengthConfirmed = true;
+  zoomed = true;
   marking = false;
-  playhead = start;
-  keepSection();
+  if (playhead < start || playhead > start + duration) playhead = start;
+  keepSection(true);
   update();
 }
 
 function changeLength() {
   stop();
   lengthConfirmed = false;
+  zoomed = false;
   marking = false;
   userCuts = [];
   duration = Math.min(lockedDuration, Math.floor(track?.length ?? 60));
   position(start, automaticStart);
 }
+
 $("duration").oninput = e => setDuration(Number(e.target.value));
 for (const btn of $("presets").children) btn.onclick = () => setDuration(parseInt(btn.textContent));
 $("start").onchange = e => position(Number(e.target.value) || 0);
@@ -344,53 +513,154 @@ $("confirmLength").onclick = confirmLength;
 $("changeLength").onclick = changeLength;
 $("markCuts").onclick = () => { if (!lengthConfirmed) return; marking = !marking; update(); };
 if ($("markNow")) $("markNow").onclick = markAtPlayhead;
+$("toggleZoom").onclick = () => { if (!lengthConfirmed) return; zoomed = !zoomed; update(); };
 $("clearMarks").onclick = () => { userCuts = []; update(); };
+
+$("playheadScrub").oninput = e => {
+  if (!track) return;
+  const wasPlaying = !!playing;
+  if (wasPlaying) stop();
+  setPlayhead(Number(e.target.value) || 0, false);
+};
+$("playheadScrub").onchange = e => {
+  if (!track) return;
+  setPlayhead(Number(e.target.value) || 0, false);
+};
+$("snapStart").onclick = () => {
+  if (!track) return;
+  position(currentPlayhead(), false);
+};
+
 if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
   window.addEventListener("keydown", e => {
-    if (e.key !== "m" && e.key !== "M") return;
     const tag = (e.target?.tagName || "").toUpperCase();
     if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
-    if (lengthConfirmed && track) { e.preventDefault(); markAtPlayhead(); }
+    if (activeView !== "editor" || !track) return;
+    if ((e.key === "m" || e.key === "M") && lengthConfirmed) {
+      e.preventDefault();
+      markAtPlayhead();
+    } else if (e.key === " " && tag !== "BUTTON") {
+      e.preventDefault();
+      $("listen").click();
+    } else if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+      e.preventDefault();
+      const step = e.shiftKey ? 1.0 : 0.25;
+      const next = currentPlayhead() + (e.key === "ArrowRight" ? step : -step);
+      const wasPlaying = !!playing;
+      setPlayhead(next, wasPlaying);
+    }
   });
 }
+
 $("startEarlier").onclick = () => setStartEdge(start - MARGIN_STEP);
 $("startLater").onclick = () => setStartEdge(start + MARGIN_STEP);
 $("endEarlier").onclick = () => setEndEdge(start + duration - MARGIN_STEP);
 $("endLater").onclick = () => setEndEdge(start + duration + MARGIN_STEP);
+
 new ResizeObserver(draw).observe($("waveform"));
 const wave = $("waveform");
 let grab = 0;
+
 function pointerTime(e) {
   const rect = wave.getBoundingClientRect();
-  return (e.clientX - rect.left) / rect.width * track.length;
+  const {vStart, span} = viewRange();
+  const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+  return Math.max(0, Math.min(track.length, vStart + ratio * span));
 }
+
 function hitEdge(e) {
   if (!lengthConfirmed || !track) return "";
   const rect = wave.getBoundingClientRect();
   const x = e.clientX - rect.left;
-  const left = start / track.length * rect.width;
-  const right = (start + duration) / track.length * rect.width;
+  const left = timeToX(start, rect.width);
+  const right = timeToX(start + duration, rect.width);
   if (Math.abs(x - left) <= 10) return "start";
   if (Math.abs(x - right) <= 10) return "end";
   return "";
 }
+
+function hitPlayhead(e) {
+  if (!track) return false;
+  const rect = wave.getBoundingClientRect();
+  const x = e.clientX - rect.left;
+  const y = e.clientY - rect.top;
+  const px = timeToX(currentPlayhead(), rect.width);
+  // Top 20px scrubber rail OR within 10px horizontally of the playhead needle
+  return y <= 20 || Math.abs(x - px) <= 10;
+}
+
+function hitMark(e) {
+  if (!lengthConfirmed || !track || !userCuts.length) return -1;
+  const rect = wave.getBoundingClientRect();
+  const x = e.clientX - rect.left;
+  let best = -1, bestDist = 11;
+  for (let i = 0; i < userCuts.length; i++) {
+    const mx = timeToX(userCuts[i], rect.width);
+    const dist = Math.abs(x - mx);
+    if (dist < bestDist) { best = i; bestDist = dist; }
+  }
+  return best;
+}
+
+function moveMark(index, stamp, snap = false) {
+  if (!lengthConfirmed || !track || index < 0 || index >= userCuts.length) return;
+  const raw = snap ? nearestBeat(stamp) : stamp;
+  const clamped = Math.max(start + 0.3, Math.min(start + duration - 0.3, Math.round(raw * 100) / 100));
+  userCuts[index] = clamped;
+  if (snap) {
+    // Deduplicate if dropped directly onto another mark
+    const deduped = [];
+    for (const t of [...userCuts].sort((a, b) => a - b)) {
+      if (!deduped.length || Math.abs(deduped[deduped.length - 1] - t) > 0.08) deduped.push(t);
+    }
+    userCuts = deduped;
+  }
+}
+
 wave.onpointerdown = e => {
   if (!track) return;
   try { wave.setPointerCapture(e.pointerId); } catch {}
   const at = pointerTime(e);
   const edge = hitEdge(e);
-  waveDrag = {x: e.clientX, moved: false, mode: "move"};
-  if (edge) waveDrag.mode = edge;
-  else if (lengthConfirmed && marking && at >= start && at <= start + duration) waveDrag.mode = "mark";
-  else if (lengthConfirmed && at >= start && at <= start + duration) waveDrag.mode = "seek";
-  grab = at >= start && at <= start + duration ? at - start : duration / 2;
+  const markIdx = hitMark(e);
+  const inWindow = at >= start && at <= start + duration;
+  waveDrag = {x: e.clientX, moved: false, mode: "move", wasPlaying: !!playing, markIndex: -1};
+  if (edge) {
+    waveDrag.mode = edge;
+  } else if (hitPlayhead(e)) {
+    waveDrag.mode = "scrub";
+    stop();
+    setPlayhead(at, false);
+  } else if (markIdx >= 0) {
+    waveDrag.mode = "dragMark";
+    waveDrag.markIndex = markIdx;
+  } else if (lengthConfirmed && marking && inWindow) {
+    waveDrag.mode = "mark";
+  } else if (inWindow) {
+    // Click seeks & plays (even before confirming length!), drag slides the selection window
+    waveDrag.mode = "seek";
+  } else {
+    waveDrag.mode = "move";
+  }
+  grab = inWindow ? at - start : duration / 2;
   if (waveDrag.mode === "move") position(at - grab);
 };
+
 wave.onpointermove = e => {
   if (!wave.hasPointerCapture(e.pointerId) || !waveDrag) return;
   if (Math.abs(e.clientX - waveDrag.x) > 4) waveDrag.moved = true;
-  if (!waveDrag.moved) return;
   const at = pointerTime(e);
+  if (waveDrag.mode === "scrub") {
+    setPlayhead(at, false);
+    return;
+  }
+  if (!waveDrag.moved) return;
+  if (waveDrag.mode === "dragMark") {
+    moveMark(waveDrag.markIndex, at, false);
+    $("marginInfo").textContent = `Moving cut mark → ${clock(userCuts[waveDrag.markIndex])}`;
+    draw();
+    return;
+  }
   if (waveDrag.mode === "start") setStartEdge(at);
   else if (waveDrag.mode === "end") setEndEdge(at);
   else if (waveDrag.mode === "move" || waveDrag.mode === "seek") {
@@ -398,10 +668,23 @@ wave.onpointermove = e => {
     position(at - grab);
   }
 };
+
 wave.onpointerup = e => {
   if (!waveDrag) return;
   const at = pointerTime(e);
-  if (!waveDrag.moved) {
+  if (waveDrag.mode === "scrub") {
+    setPlayhead(at, !waveDrag.moved || waveDrag.wasPlaying);
+  } else if (waveDrag.mode === "dragMark") {
+    if (waveDrag.moved) {
+      moveMark(waveDrag.markIndex, at, true);
+      update();
+    } else if (marking) {
+      userCuts.splice(waveDrag.markIndex, 1);
+      update();
+    } else {
+      jumpPlay(userCuts[waveDrag.markIndex]);
+    }
+  } else if (!waveDrag.moved) {
     if (waveDrag.mode === "mark") toggleMark(at);
     else if (waveDrag.mode === "seek") jumpPlay(at);
   }
@@ -413,12 +696,14 @@ async function playFromPoint(from) {
   if (!track || !buffer) return;
   stop();
   await context.resume();
-  const begin = Math.max(start, Math.min(start + duration - 0.05, from));
-  const remain = Math.max(0.05, start + duration - begin);
+  const inWindow = from >= start - 0.05 && from < start + duration - 0.05;
+  const begin = Math.max(0, Math.min(track.length - 0.05, from));
+  const stopAt = inWindow ? start + duration : track.length;
+  const remain = Math.max(0.05, stopAt - begin);
   playing = context.createBufferSource();
   playing.buffer = buffer;
   playing.connect(context.destination);
-  playing.onended = () => { playhead = start + duration; stop(); };
+  playing.onended = () => { playhead = stopAt; stop(); };
   playTime = context.currentTime;
   playFrom = begin;
   playhead = begin;
@@ -426,19 +711,26 @@ async function playFromPoint(from) {
   $("listen").querySelector("use").setAttribute("href", "#stop");
   $("listen").setAttribute("aria-label", "Stop playback");
   function tick() {
-    if (playing) { draw(); requestAnimationFrame(tick); }
+    if (playing) {
+      updatePlayheadUI();
+      draw();
+      requestAnimationFrame(tick);
+    }
   }
   tick();
 }
 
 async function jumpPlay(stamp) {
-  playhead = Math.max(start, Math.min(start + duration, stamp));
+  playhead = Math.max(0, Math.min(track.length, stamp));
   await playFromPoint(playhead);
 }
 
 $("listen").onclick = async () => {
   if (playing) return stop();
-  const from = playhead >= start + duration - 0.08 ? start : Math.max(start, playhead || start);
+  let from = currentPlayhead();
+  if (from >= track.length - 0.08 || (from >= start + duration - 0.08 && from <= start + duration + 0.08)) {
+    from = start;
+  }
   await playFromPoint(from);
 };
 
@@ -454,7 +746,7 @@ async function selectSong(file) {
     const left = decoded.getChannelData(0);
     const right = decoded.getChannelData(decoded.numberOfChannels > 1 ? 1 : 0);
     const mono = new Float32Array(Math.floor(left.length / 4));
-    const waveform = Array(1300).fill(0);
+    const waveform = Array(4000).fill(0);
     for (let i = 0; i < mono.length; i++) {
       let sum = 0;
       for (let j = i * 4; j < i * 4 + 4; j++) sum += left[j] + right[j];
@@ -475,6 +767,7 @@ async function selectSong(file) {
     $("songBtn").textContent = "Replace";
     $("wave").classList.add("active");
     lengthConfirmed = false;
+    zoomed = false;
     marking = false;
     userCuts = [];
     duration = Math.min(duration, Math.floor(track.length));
@@ -496,6 +789,7 @@ function pcmSection() {
   return output;
 }
 
+/* ---------- Clip Measurement & Preview ---------- */
 function eventOnce(video, type) {
   return new Promise((resolve, reject) => {
     const cleanup = () => {
@@ -567,6 +861,7 @@ $("player").onclose = () => {
   $("video").load();
 };
 
+/* ---------- Footage Library & CLIP Embeddings ---------- */
 function clipQuery() {
   return ($("clipFilter").value || "").trim().toLowerCase();
 }
@@ -588,6 +883,24 @@ function groupedClips() {
   return [...groups.entries()].sort((a, b) => a[0].localeCompare(b[0]));
 }
 
+async function generateEmbeddings(ids, label, force = false) {
+  const valid = ids.filter(id => clips.has(id));
+  if (!valid.length) return;
+  let result = null;
+  await task(`Generating CLIP embeddings for ${label}…`, async () => {
+    result = await api("/embeddings", {ids: valid, force});
+    for (const id of result.updated_ids || []) {
+      const c = clips.get(id);
+      if (c) c.embedded = true;
+    }
+    if (Array.isArray(result.errors)) result.errors.forEach(issue);
+    renderClips();
+  });
+  if (result) {
+    notice(`CLIP ready: ${result.encoded || 0} encoded, ${result.cached || 0} cached (${result.handles || 0} handle frames).`);
+  }
+}
+
 function clipRow(clip) {
   const row = element("div"), label = element("label"), info = element("div");
   row.className = "clip";
@@ -603,17 +916,36 @@ function clipRow(clip) {
     label.append(img);
   }
   const details = `${clip.seconds.toFixed(1)}s · ${clip.width}×${clip.height} · ${clip.fps} fps${clip.unavailable ? " · No preview" : ""}`;
-  info.append(element("strong", clip.name), element("p", details));
+  const metaRow = element("div");
+  metaRow.className = "clip-meta-row";
+  const badge = element("span", clip.embedded ? "CLIP ✓" : "No CLIP");
+  badge.className = `clip-badge ${clip.embedded ? "ok" : "missing"}`;
+  badge.title = clip.embedded
+    ? "CLIP visual embeddings are cached for flow/match-cut scoring"
+    : "No CLIP embeddings yet — click CLIP to generate for better match cuts";
+  metaRow.append(element("p", details), badge);
+  info.append(element("strong", clip.name), metaRow);
   if (clip.description) info.append(element("p", clip.description));
   info.title = `${clip.name}\n${details}${clip.description ? "\n" + clip.description : ""}`;
   label.append(info);
+
+  const actions = element("div");
+  actions.className = "clip-actions";
+  const embedBtn = element("button", clip.embedded ? "Re-CLIP" : "CLIP");
+  embedBtn.className = clip.embedded ? "ghost" : "accent-outline";
+  embedBtn.title = clip.embedded ? "Regenerate CLIP embeddings for this clip" : "Generate CLIP embeddings for this clip";
+  embedBtn.onclick = () => generateEmbeddings([clip.id], `“${clip.name}”`, !!clip.embedded);
+
   const play = element("button", "Preview");
   play.disabled = !!clip.unavailable;
   play.onclick = () => preview(clip.name, `/media/${clip.id}`);
+
   const remove = element("button", "Delete");
   remove.className = "danger";
   remove.onclick = () => askDelete([clip.id], `Delete “${clip.name}” and all of its saved data?`);
-  row.append(label, play, remove);
+
+  actions.append(embedBtn, play, remove);
+  row.append(label, actions);
   return row;
 }
 
@@ -621,6 +953,19 @@ function folderBlock(name, items) {
   const block = element("section"), head = element("div"), body = element("div");
   const label = element("label"), check = element("input"), title = element("strong", name);
   const count = element("small");
+  const embeddedInFolder = items.filter(c => c.embedded).length;
+  const clipBadge = element("span", `${embeddedInFolder}/${items.length} CLIP`);
+  clipBadge.className = `clip-badge ${embeddedInFolder === items.length && items.length > 0 ? "ok" : "missing"}`;
+
+  const embedFolder = element("button", embeddedInFolder === items.length ? "Re-CLIP folder" : "Generate CLIP");
+  embedFolder.className = embeddedInFolder === items.length ? "ghost" : "accent-outline";
+  embedFolder.title = `Generate CLIP visual embeddings for all ${items.length} clips in ${name}`;
+  embedFolder.onclick = () => generateEmbeddings(
+    items.map(c => c.id),
+    `folder “${name}” (${items.length} clips)`,
+    embeddedInFolder === items.length
+  );
+
   const toggle = element("button", collapsedFolders.has(name) ? "Show" : "Hide");
   const remove = element("button", "Delete folder");
   block.className = "folder" + (collapsedFolders.has(name) ? " collapsed" : "");
@@ -645,8 +990,8 @@ function folderBlock(name, items) {
   remove.className = "danger";
   remove.onclick = () => askDelete(items.map(clip => clip.id),
     `Delete ${items.length} clip${items.length === 1 ? "" : "s"} in “${name}” and all of their saved data?`);
-  label.append(check, title, count);
-  head.append(label, toggle, remove);
+  label.append(check, title, count, clipBadge);
+  head.append(label, embedFolder, toggle, remove);
   for (const clip of items) body.append(clipRow(clip));
   block.append(head, body);
   return block;
@@ -654,6 +999,7 @@ function folderBlock(name, items) {
 
 function renderClips() {
   const box = $("clips");
+  if (!box || typeof box.replaceChildren !== "function") return;
   box.replaceChildren();
   for (const [name, items] of groupedClips()) box.append(folderBlock(name, items));
 }
@@ -684,6 +1030,202 @@ async function deletePending() {
   else notice(`Deleted ${deleted} clip${deleted === 1 ? "" : "s"} and saved data.`);
 }
 
+/* ---------- Generated Edits Gallery & Deep Cleanup ---------- */
+function renderEdits() {
+  $("editsCount").textContent = String(generatedEdits.length);
+  const grid = $("editsGrid");
+  if (!grid || typeof grid.replaceChildren !== "function") return;
+  grid.replaceChildren();
+  $("editsEmpty").hidden = generatedEdits.length > 0;
+
+  const cacheCount = interpCacheInfo?.count || 0;
+  const cacheBytes = interpCacheInfo?.size_bytes || 0;
+  $("interpCacheBanner").hidden = cacheCount === 0;
+  if (cacheCount > 0) {
+    $("interpCacheInfo").textContent = `${cacheCount} cached Flowframes proxy file${cacheCount === 1 ? "" : "s"} (${formatBytes(cacheBytes)}) dynamically created in work/_interp_cache.`;
+  }
+
+  for (const edit of generatedEdits) {
+    const card = element("article");
+    card.className = "edit-card";
+
+    const thumb = element("div");
+    thumb.className = "edit-thumb";
+    const vid = element("video");
+    vid.src = edit.video_url;
+    vid.muted = true;
+    vid.preload = "metadata";
+    vid.playsInline = true;
+    const overlay = element("div");
+    overlay.className = "edit-play-badge";
+    const playCircle = element("span");
+    playCircle.innerHTML = '<svg><use href="#play"/></svg>';
+    overlay.append(playCircle);
+    thumb.append(vid, overlay);
+    thumb.onclick = () => preview(edit.name, edit.video_url);
+
+    const body = element("div");
+    body.className = "edit-body";
+
+    const titleRow = element("div");
+    titleRow.className = "edit-title-row";
+    titleRow.append(element("strong", edit.name), element("span", formatDate(edit.created)));
+    titleRow.lastChild.className = "edit-date";
+
+    const pills = element("div");
+    pills.className = "edit-pills";
+    const addPill = (text, cls = "") => {
+      if (!text) return;
+      const p = element("span", text);
+      p.className = `edit-pill ${cls}`.trim();
+      pills.append(p);
+    };
+    if (edit.duration) addPill(`${Number(edit.duration).toFixed(1)}s`, "accent");
+    if (edit.shots) addPill(`${edit.shots} shots`);
+    if (edit.style) addPill(edit.style);
+    if (edit.look) addPill(edit.look);
+    if (edit.framing && edit.framing !== "auto") addPill(edit.framing);
+    if (typeof edit.aesthetic === "number") addPill(`Aesthetic ${Math.round(edit.aesthetic)}/100`, "score");
+    if (edit.interp_shots > 0) addPill(`${edit.interp_shots} interp`, "accent");
+
+    body.append(titleRow, pills);
+
+    if (edit.direction) {
+      const note = element("p", `“${edit.direction}”`);
+      note.className = "edit-note";
+      note.title = edit.direction;
+      body.append(note);
+    }
+
+    const storage = element("div");
+    storage.className = "edit-storage";
+    const sVideo = element("span");
+    sVideo.innerHTML = `Video: <b>${formatBytes(edit.size_bytes)}</b>`;
+    storage.append(sVideo);
+    if (edit.work_dirs?.length) {
+      const sWork = element("span");
+      sWork.innerHTML = `Work: <b>${formatBytes(edit.work_size_bytes)}</b>`;
+      storage.append(sWork);
+    }
+    if (edit.interp_files?.length) {
+      const sInterp = element("span");
+      sInterp.innerHTML = `Interp: <b>${formatBytes(edit.interp_size_bytes)}</b>`;
+      storage.append(sInterp);
+    }
+    body.append(storage);
+
+    const actions = element("div");
+    actions.className = "edit-actions";
+    const playBtn = element("button", "Play");
+    playBtn.className = "soft-btn";
+    playBtn.onclick = () => preview(edit.name, edit.video_url);
+    actions.append(playBtn);
+
+    if (edit.has_xml) {
+      const xmlBtn = element("button", "XML folder");
+      xmlBtn.className = "ghost";
+      xmlBtn.onclick = () => task("Opening XML folder…", () => api("/edits/open", {name: edit.name, kind: "xml"}));
+      actions.append(xmlBtn);
+    }
+
+    const delBtn = element("button", "Delete…");
+    delBtn.className = "danger";
+    delBtn.onclick = () => openEditDeleteModal(edit);
+    actions.append(delBtn);
+
+    body.append(actions);
+    card.append(thumb, body);
+    grid.append(card);
+  }
+}
+
+async function loadEdits() {
+  if (typeof fetch !== "function") return;
+  try {
+    const data = await apiGet("/edits");
+    generatedEdits = Array.isArray(data.edits) ? data.edits : [];
+    interpCacheInfo = data.interp_cache || {count: 0, size_bytes: 0};
+    renderEdits();
+  } catch (error) {
+    if (activeView === "edits") notice(error.message);
+  }
+}
+
+function updateEditDeleteSummary() {
+  const edit = pendingEditDelete;
+  if (!edit) return;
+  const v = $("delEditVideo").checked;
+  const w = !$("delEditWork").disabled && $("delEditWork").checked;
+  const i = !$("delEditInterp").disabled && $("delEditInterp").checked;
+  const freed = (v ? edit.size_bytes : 0) + (w ? edit.work_size_bytes : 0) + (i ? edit.interp_size_bytes : 0);
+  $("delEditGo").disabled = !(v || w || i);
+  $("delEditGo").textContent = (v || w || i) ? `Delete (${formatBytes(freed)})` : "Select an item";
+}
+
+function openEditDeleteModal(edit) {
+  pendingEditDelete = edit;
+  $("editDeleteTitle").textContent = `Choose what to remove for “${edit.name}”:`;
+  $("delEditVideo").checked = true;
+  $("delEditVideoInfo").textContent = `edits/${edit.name} · ${formatBytes(edit.size_bytes)}`;
+
+  const hasWork = (edit.work_dirs?.length || 0) > 0;
+  $("delEditWorkWrap").hidden = !hasWork;
+  $("delEditWork").disabled = !hasWork;
+  $("delEditWork").checked = hasWork;
+  if (hasWork) {
+    $("delEditWorkInfo").textContent = `${edit.work_dirs.length} work folder${edit.work_dirs.length === 1 ? "" : "s"} (XML, cuts.json, director.json, renders, audio scratch) · ${formatBytes(edit.work_size_bytes)}`;
+  }
+
+  const hasInterp = (edit.interp_files?.length || 0) > 0;
+  $("delEditInterpWrap").hidden = !hasInterp;
+  $("delEditInterp").disabled = !hasInterp;
+  $("delEditInterp").checked = hasInterp;
+  if (hasInterp) {
+    $("delEditInterpInfo").textContent = `${edit.interp_files.length} interpolated proxy file${edit.interp_files.length === 1 ? "" : "s"} · ${formatBytes(edit.interp_size_bytes)}`;
+  }
+
+  updateEditDeleteSummary();
+  $("confirmEditDelete").showModal();
+}
+
+$("delEditVideo").onchange = updateEditDeleteSummary;
+$("delEditWork").onchange = updateEditDeleteSummary;
+$("delEditInterp").onchange = updateEditDeleteSummary;
+$("delEditCancel").onclick = () => { pendingEditDelete = null; $("confirmEditDelete").close(); };
+$("delEditGo").onclick = async () => {
+  const edit = pendingEditDelete;
+  if (!edit) return;
+  const payload = {
+    name: edit.name,
+    delete_video: $("delEditVideo").checked,
+    delete_work: !$("delEditWork").disabled && $("delEditWork").checked,
+    delete_interp: !$("delEditInterp").disabled && $("delEditInterp").checked,
+  };
+  pendingEditDelete = null;
+  $("confirmEditDelete").close();
+  let res = null;
+  await task(`Deleting ${edit.name} and selected artifacts…`, async () => {
+    res = await api("/edits/delete", payload);
+    if ($("player").open) $("player").close();
+    await loadEdits();
+  });
+  if (res) {
+    notice(`Cleaned up ${res.name} · freed ${formatBytes(res.freed_bytes)} (raw clips untouched).`);
+  }
+};
+
+$("refreshEdits").onclick = () => loadEdits();
+$("openEditsDir").onclick = () => task("Opening edits folder…", () => api("/edits/open", {kind: "edits"}));
+$("clearInterpCache").onclick = async () => {
+  let res = null;
+  await task("Clearing shared interpolation cache…", async () => {
+    res = await api("/edits/clear-interp-cache", {});
+    await loadEdits();
+  });
+  if (res) notice(`Cleared ${res.removed} cached interpolated file${res.removed === 1 ? "" : "s"} (${formatBytes(res.freed_bytes)} freed).`);
+};
+
+/* ---------- Footage Actions & Import ---------- */
 function issue(text) {
   $("issues").parentElement.hidden = false;
   $("issues").append(element("li", text));
@@ -695,8 +1237,6 @@ async function addClip(clip, progress) {
     await measure(clip);
   }
   if (clip.motion == null) clip.motion = 0;
-  // A readable container alone doesn't guarantee the frames can be decoded.
-  // Keep unpreviewable footage opt-in so it cannot silently spoil the edit.
   clip.selected = !clip.unavailable;
   clip.folder = clip.folder || "Clips";
   clips.set(clip.id, clip);
@@ -778,6 +1318,7 @@ async function chooseSong() {
   }
   if (file) await selectSong(file);
 }
+
 $("songBtn").onclick = () => chooseSong();
 $("song").onchange = e => { selectSong(e.target.files[0]); e.target.value = ""; };
 $("localBtn").onclick = () => $("local").click();
@@ -810,6 +1351,7 @@ $("sakugaGo").onclick = () => {
     else if (added) notice(`Added ${added} Sakugabooru clip${added === 1 ? "" : "s"}.`);
   });
 };
+
 $("selectAll").onclick = () => {
   for (const clip of clips.values()) if (clipVisible(clip)) clip.selected = true;
   renderClips();
@@ -819,6 +1361,14 @@ $("selectNone").onclick = () => {
   for (const clip of clips.values()) if (clipVisible(clip)) clip.selected = false;
   renderClips();
   update();
+};
+$("embedSelected").onclick = () => {
+  const selected = [...clips.values()].filter(clip => clip.selected);
+  if (!selected.length) return;
+  const missing = selected.filter(c => !c.embedded);
+  const target = missing.length ? missing : selected;
+  const force = missing.length === 0;
+  generateEmbeddings(target.map(c => c.id), `${target.length} selected clip${target.length === 1 ? "" : "s"}`, force);
 };
 $("deleteSelected").onclick = () => {
   const ids = [...clips.values()].filter(clip => clip.selected).map(clip => clip.id);
@@ -837,7 +1387,9 @@ $("clearIssues").onclick = () => {
   $("issues").replaceChildren();
   $("issues").parentElement.hidden = true;
 };
+
 for (const zone of [$("sound"), document.querySelector(".library")]) {
+  if (!zone) continue;
   zone.ondragover = e => { e.preventDefault(); zone.classList.add("drag"); };
   zone.ondragleave = () => zone.classList.remove("drag");
   zone.ondrop = e => {
@@ -878,6 +1430,7 @@ $("generate").onclick = () => {
     $("filePath").textContent = result.video ? `${result.path}\n${result.video}` : result.path;
     $("playEdit").hidden = !result.video;
     $("done").scrollIntoView({block: "nearest"});
+    loadEdits();
   });
 };
 $("playEdit").onclick = () => preview("Finished edit", "/preview");
@@ -888,4 +1441,6 @@ window.addEventListener("beforeunload", event => {
     event.returnValue = true;
   }
 });
+
 update();
+loadEdits();

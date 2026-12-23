@@ -46,22 +46,68 @@ test("duration, highlight, editable start, footage gate and stereo selection", (
   assert.ok(read("index.html").includes('id="deleteSelected"'));
   assert.ok(read("index.html").includes('id="clipFilter"'));
   assert.ok(read("index.html").includes('id="lowRes" checked'));
+  assert.ok(read("index.html").includes('id="themeToggle"'));
+  assert.ok(read("index.html").includes('id="tabEdits"'));
+  assert.ok(read("index.html").includes('id="playheadScrub"'));
+  assert.ok(read("index.html").includes('id="snapStart"'));
+  assert.ok(read("index.html").includes('id="embedSelected"'));
+  assert.ok(read("index.html").includes('id="confirmEditDelete"'));
   assert.ok(read("app.js").includes("fx_intensity"));
   assert.ok(read("app.js").includes("/delete"));
+  assert.ok(read("app.js").includes("/edits/delete"));
+  assert.ok(read("app.js").includes("/embeddings"));
   assert.ok(read("app.js").includes("/songpick"));
   assert.ok(read("app.js").includes("/songfile"));
+
+  // Theme toggle switches dark <-> light
+  assert.equal(sandbox.document.documentElement.dataset.theme, "dark");
+  get("themeToggle").onclick();
+  assert.equal(sandbox.document.documentElement.dataset.theme, "light");
+  get("themeToggle").onclick();
+  assert.equal(sandbox.document.documentElement.dataset.theme, "dark");
+
+  // View tab switcher
+  get("tabEdits").onclick();
+  assert.equal(get("editorView").hidden, true);
+  assert.equal(get("editsView").hidden, false);
+  get("tabEditor").onclick();
+  assert.equal(get("editorView").hidden, false);
+  assert.equal(get("editsView").hidden, true);
+
   evaluate(`
     track = {length: 50, beats: [[22, 0.4, 0.9]], drops: [[24, 1.0], [42, 0.8]], starts: {15: 20, 30: 10, 45: 5}};
     clips.set("a", {seconds: 20, selected: true});
     update();
   `);
+  // Playhead is movable even BEFORE confirming length, and Snap Start moves selection to playhead
+  get("playheadScrub").oninput({target: {value: 12.5}});
+  assert.equal(evaluate("playhead"), 12.5);
+  assert.equal(get("playheadTime").textContent, "0:12.5");
+  assert.ok(drawnFills.some(item => item.fill === "#ffffff"), "Expected movable playhead needle before length confirm");
+
   assert.equal(get("generate").disabled, true);
   assert.equal(get("presets").children[3].disabled, true);
   get("presets").children[0].onclick();
   assert.equal(get("start").value, 20);
+  get("playheadScrub").oninput({target: {value: 12.5}});
+  get("snapStart").onclick();
+  assert.equal(get("start").value, 12.5);
+  get("suggest").onclick();
+  assert.equal(get("start").value, 20);
   assert.equal(get("generate").disabled, true);
   get("confirmLength").onclick();
   assert.equal(get("generate").disabled, false);
+  // Confirming length automatically zooms into the highlighted section
+  assert.equal(evaluate("zoomed"), true);
+  assert.ok(evaluate("viewRange().vStart") > 0, "Expected zoomed viewStart > 0");
+  assert.ok(evaluate("viewRange().vEnd") < 50, "Expected zoomed viewEnd < full length");
+  assert.equal(get("toggleZoom").hidden, false);
+  get("toggleZoom").onclick();
+  assert.equal(evaluate("zoomed"), false);
+  assert.equal(evaluate("viewRange().vStart"), 0);
+  get("toggleZoom").onclick();
+  assert.equal(evaluate("zoomed"), true);
+
   get("startEarlier").onclick();
   assert.equal(get("start").value, 19.9);
   get("endLater").onclick();
@@ -71,6 +117,11 @@ test("duration, highlight, editable start, footage gate and stereo selection", (
   evaluate("playhead = 26");
   assert.equal(evaluate("playhead"), 26);
   get("markNow").onclick();
+  assert.deepEqual([...evaluate("userCuts")], [24, 26]);
+  // Moving an existing transition mark updates its timestamp and keeps list sorted
+  evaluate("moveMark(0, 27.4, true)");
+  assert.deepEqual([...evaluate("userCuts")], [26, 27.4]);
+  evaluate("moveMark(1, 24, true)");
   assert.deepEqual([...evaluate("userCuts")], [24, 26]);
   assert.ok(drawnFills.some(item => item.fill === "#7af0ff"), "Expected user cut marker fill");
   // Waveform renders both strong beat ticks (#90efd3) and detected beat drop markers (#ffb86c).

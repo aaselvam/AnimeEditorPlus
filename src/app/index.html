@@ -1,9 +1,9 @@
 <!doctype html>
-<html lang="en" data-session="__TOKEN__" data-tools="__TOOLS__" data-interp="__INTERP__">
+<html lang="en" data-theme="dark" data-session="__TOKEN__" data-tools="__TOOLS__" data-interp="__INTERP__">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>AnimeEditor+ · New edit</title>
+  <title>AnimeEditor+ · Studio</title>
   <link rel="stylesheet" href="/style.css">
   <script defer src="/app.js"></script>
 </head>
@@ -14,177 +14,313 @@
     <symbol id="search" viewBox="0 0 24 24"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></symbol>
     <symbol id="play" viewBox="0 0 24 24"><path d="M6 4v16l14-8z" fill="currentColor"/></symbol>
     <symbol id="stop" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="1" fill="currentColor"/></symbol>
-    <symbol id="key" viewBox="0 0 24 24"><circle cx="16" cy="8" r="5.5"/><path d="m12 12-9 9m2-2 3 3m0-6 2 2M17 7h.1"/></symbol>
     <symbol id="guide" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.5"/><path d="M9 9c0-4 6-4 6 0 0 2-3 2-3 4m0 3v.3"/></symbol>
     <symbol id="film" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="M6 4v16M18 4v16M2 9h4m12 0h4M2 15h4m12 0h4M6 12h12"/></symbol>
     <symbol id="arrow" viewBox="0 0 24 24"><path d="M3 12h17m-7-7 7 7-7 7"/></symbol>
     <symbol id="spark" viewBox="0 0 24 24"><path d="m10 4 2.5 7 6.5 2-6.5 2-2.5 7-2.5-7L1 13l6.5-2zM19 2v6m-3-3h6"/></symbol>
+    <symbol id="sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M4.93 19.07l1.41-1.41m11.32-11.32 1.41-1.41"/></symbol>
+    <symbol id="moon" viewBox="0 0 24 24"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></symbol>
+    <symbol id="trash" viewBox="0 0 24 24"><path d="M3 6h18M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2m2 0v14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2V6m4 5v6m4-6v6"/></symbol>
+    <symbol id="layers" viewBox="0 0 24 24"><path d="m12 2 10 5-10 5L2 7zM2 12l10 5 10-5M2 17l10 5 10-5"/></symbol>
+    <symbol id="refresh" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-2.64-6.36L21 8m0-5v5h-5"/></symbol>
   </svg>
-  <header><div class="wrap row">
-    <div class="brand"><svg viewBox="0 0 36 36" aria-hidden="true"><rect width="36" height="36" rx="10" fill="#5846df"/><path fill="white" d="M5 26 15 8h6L11 26zm10 0 8-14 8 14z"/><path fill="#85f5c6" d="m15 26 8-14-1 14z"/></svg>AnimeEditor<span>+</span></div>
-    <nav><button id="helpBtn" class="ghost"><svg><use href="#guide"/></svg>Import guide</button></nav>
-  </div></header>
-  <main class="wrap">
-    <div class="intro row"><h1>New edit</h1><span class="destination">DaVinci Resolve <b>18.6</b></span></div>
-    <div class="workspace">
-      <div class="column">
-        <section class="sound" id="sound">
-          <div class="row">
-            <div class="track"><div class="tile"><svg><use href="#music"/></svg></div>
-              <div><h2 id="trackName">Soundtrack</h2><p id="trackInfo">Choose a song to detect its rhythm</p></div>
-            </div>
-            <button id="songBtn">Choose song</button>
-            <input type="file" id="song" accept="audio/*" hidden>
-          </div>
-          <div class="wave" id="wave"><canvas id="waveform" aria-label="Song waveform and selected interval"></canvas></div>
-          <div class="row transport">
-            <div class="inline"><button id="listen" disabled aria-label="Play selected section"><svg><use href="#play"/></svg></button>
-              <output id="interval">0:00 – 0:30</output>
-              <span class="wave-legend" id="waveLegend" hidden><i class="sw-beat"></i>Strong beat<i class="sw-drop"></i>Beat drop<i class="sw-riser"></i>Riser/breath<i class="sw-cut"></i>Your cut</span></div>
-            <button class="ghost" id="suggest" disabled><svg><use href="#spark"/></svg>Find highlight</button>
-          </div>
-          <div class="section-tools" id="sectionTools" hidden>
-            <p id="sectionNote">Confirm the AMV length, then place the section, jump through it, mark cuts, and nudge the edges.</p>
-            <div class="inline section-actions">
-              <button type="button" id="markCuts" disabled aria-pressed="false">Mark transitions</button>
-              <button type="button" id="markNow" disabled title="Drop a beat-snapped transition mark at the playhead (M)">Mark at playhead (M)</button>
-              <button type="button" class="ghost" id="clearMarks" disabled>Clear marks</button>
-            </div>
-            <div class="margin-row" id="marginRow">
-              <div class="inline">
-                <span>Start</span>
-                <button type="button" id="startEarlier" disabled aria-label="Include a little more before the section">−</button>
-                <button type="button" id="startLater" disabled aria-label="Start a little later">+</button>
-              </div>
-              <div class="inline">
-                <span>End</span>
-                <button type="button" id="endEarlier" disabled aria-label="End a little earlier">−</button>
-                <button type="button" id="endLater" disabled aria-label="Include a little more after the section">+</button>
-              </div>
-              <output id="marginInfo">Edges locked until length is confirmed</output>
-            </div>
-            <ul id="markList"></ul>
-          </div>
-        </section>
-        <section class="panel library">
-          <div class="row"><h2>Footage <span id="count">0</span></h2>
-            <div class="inline">
-              <button id="readyBtn">Load ready clips</button>
-              <button class="ghost" id="sakugaBtn">Sakuga</button>
-              <button class="ghost" id="folderBtn"><svg><use href="#folder"/></svg>Choose folder</button>
-              <button class="ghost" id="localBtn">Add files</button>
-            </div>
-            <input type="file" id="local" accept="video/*,.mkv,.mov" multiple hidden>
-          </div>
-          <div class="row options">
-            <label class="toggle"><input type="checkbox" id="lowRes" checked> Allow low-res clips <small>(under 720p)</small></label>
-            <small id="folderPath"></small>
-          </div>
-          <div class="clip-tools" id="clipTools" hidden>
-            <input id="clipFilter" type="search" placeholder="Filter clips or folders" autocomplete="off">
-            <div class="inline">
-              <button type="button" class="ghost" id="selectAll">Select all</button>
-              <button type="button" class="ghost" id="selectNone">Select none</button>
-              <button type="button" class="danger" id="deleteSelected">Delete selected</button>
-            </div>
-            <small id="clipSummary"></small>
-          </div>
-          <div id="empty"><svg><use href="#film"/></svg><strong>Add footage to your edit</strong>
-            <p>Load ready clips to use described clips with a playable file.<br>
-              Choose a folder only for new footage, or download a Sakugabooru batch.<br>
-              <span id="resNote">Low-res clips allowed · upscaled to 1080p</span></p></div>
-          <div id="clips"></div>
-          <div class="issues" hidden><div class="row"><strong>Skipped files</strong><button class="ghost" id="clearIssues">Dismiss</button></div><ul id="issues"></ul></div>
-        </section>
+
+  <header>
+    <div class="wrap row">
+      <div class="brand">
+        <svg viewBox="0 0 36 36" aria-hidden="true">
+          <rect width="36" height="36" rx="10" fill="url(#brandGrad)"/>
+          <defs><linearGradient id="brandGrad" x1="0" y1="0" x2="36" y2="36"><stop offset="0%" stop-color="#6c5ce7"/><stop offset="100%" stop-color="#4834d4"/></linearGradient></defs>
+          <path fill="white" d="M5 26 15 8h6L11 26zm10 0 8-14 8 14z"/>
+          <path fill="#7af0ff" d="m15 26 8-14-1 14z"/>
+        </svg>
+        AnimeEditor<span>+</span>
       </div>
-      <aside class="panel">
-        <h2>Timeline settings</h2>
-        <div class="row field"><label for="duration">Duration</label><output id="seconds">30 s</output></div>
-        <input type="range" id="duration" min="15" max="60" value="30" step="1">
-        <div class="presets" id="presets">
-          <button>15s</button><button>30s</button><button>45s</button><button>60s</button>
-        </div>
-        <div class="inline length-actions">
-          <button type="button" id="confirmLength" disabled>Confirm length</button>
-          <button type="button" class="ghost" id="changeLength" hidden>Change length</button>
-        </div>
-        <div class="field row"><label for="start">Start <small>in seconds</small></label><input type="number" id="start" value="0" min="0" step="0.01" disabled></div>
-        <div class="field"><label for="style">Flow style</label>
-          <select id="style">
-            <option value="flow">Flow match</option>
-            <option value="ink">Ink flash</option>
-            <option value="leak">Light leak</option>
-            <option value="zoom">Zoom through</option>
-            <option value="whip">Whip blur</option>
-            <option value="mix">All techniques</option>
-          </select>
-        </div>
-        <div class="field"><label for="look">Look / Filter</label>
-          <select id="look">
-            <option value="auto" selected>Auto from mood/style</option>
-            <option value="cyberpunk_neon">Cyberpunk Neon</option>
-            <option value="cinema_halation">Cinema Halation</option>
-            <option value="dark_trance">Dark Trance</option>
-            <option value="dream_romance">Dream Romance</option>
-            <option value="ember">Ember</option>
-            <option value="ink">Ink</option>
-            <option value="heat">Heat</option>
-            <option value="night">Night</option>
-            <option value="bloom">Bloom</option>
-            <option value="native">Native / None</option>
-          </select>
-        </div>
-        <div class="field"><label for="framing">Framing</label>
-          <select id="framing">
-            <option value="auto" selected>Auto</option>
-            <option value="full">Full 16:9</option>
-            <option value="cinema_235">Cinema 2.35:1</option>
-            <option value="dynamic">Dynamic Bars</option>
-          </select>
-        </div>
-        <div class="field"><label for="fxIntensity">FX intensity</label>
-          <select id="fxIntensity">
-            <option value="subtle">Subtle</option>
-            <option value="balanced" selected>Balanced</option>
-            <option value="bold">Bold</option>
-          </select>
-        </div>
-        <div class="field"><label for="interp">Slow-mo interp</label>
-          <select id="interp">
-            <option value="off" selected>Off (FFmpeg blend)</option>
-            <option value="2x">Flowframes 2× (48 fps)</option>
-            <option value="4x">Flowframes 4× (short clips)</option>
-          </select>
-        </div>
-        <div class="field"><label for="direction">Director note <small>this is the cut</small></label>
-          <textarea id="direction" rows="4" maxlength="800" placeholder="Flash the logo on the opening beats, then the computer guy. Flow into the eye, the headache, and the red figure climbing out. Finish on the fight."></textarea>
-        </div>
-        <hr>
-        <div class="row"><strong>Output</strong><small>FCP 7 XML</small></div>
-        <p class="spec">1920 × 1080 &nbsp; / &nbsp; 24 fps &nbsp; / &nbsp; Stereo</p>
-        <div class="row meterLabel"><span>Selected footage</span><output id="total">0 / 30 s</output></div>
-        <progress id="meter" max="30" value="0"></progress>
-        <p id="ready"></p>
-        <button class="primary" id="generate" disabled>Build timeline <svg><use href="#arrow"/></svg></button>
-        <div id="done" hidden>
-          <strong>Timeline ready</strong><p id="stats"></p><p id="filePath"></p>
-          <button id="playEdit" hidden>Play edit with song</button>
-          <button id="openFolder"><svg><use href="#folder"/></svg>Show XML in folder</button>
-        </div>
-      </aside>
+
+      <div class="view-tabs" role="tablist" aria-label="Workspace views">
+        <button type="button" id="tabEditor" class="tab-btn active" role="tab" aria-selected="true">
+          <svg><use href="#film"/></svg>Editor
+        </button>
+        <button type="button" id="tabEdits" class="tab-btn" role="tab" aria-selected="false">
+          <svg><use href="#layers"/></svg>Generated edits <span id="editsCount" class="pill-count">0</span>
+        </button>
+      </div>
+
+      <nav>
+        <button type="button" id="themeToggle" class="ghost icon-btn" title="Switch light / dark mode" aria-label="Switch color theme">
+          <svg><use href="#sun"/></svg><span id="themeLabel">Light</span>
+        </button>
+        <button type="button" id="helpBtn" class="ghost"><svg><use href="#guide"/></svg>Import guide</button>
+      </nav>
     </div>
+  </header>
+
+  <main class="wrap">
+    <div id="editorView">
+      <div class="intro row">
+        <div>
+          <h1>New edit</h1>
+          <p class="subtitle">Beat-synced anime flow cuts with visual match scoring and Resolve XML export</p>
+        </div>
+        <span class="destination">DaVinci Resolve <b>18.6</b></span>
+      </div>
+
+      <div class="workspace">
+        <div class="column">
+          <section class="sound" id="sound">
+            <div class="row">
+              <div class="track">
+                <div class="tile"><svg><use href="#music"/></svg></div>
+                <div>
+                  <h2 id="trackName">Soundtrack</h2>
+                  <p id="trackInfo">Choose a song to detect its rhythm and beat drops</p>
+                </div>
+              </div>
+              <button id="songBtn">Choose song</button>
+              <input type="file" id="song" accept="audio/*" hidden>
+            </div>
+
+            <div class="wave" id="wave">
+              <canvas id="waveform" aria-label="Song waveform, playhead, and selected interval"></canvas>
+            </div>
+
+            <div class="playhead-bar" id="playheadBar" hidden>
+              <span class="playhead-label">Playhead <output id="playheadTime">0:00</output></span>
+              <input type="range" id="playheadScrub" min="0" max="60" value="0" step="0.05" aria-label="Move playhead across the song">
+              <button type="button" id="snapStart" class="ghost sm-btn" title="Move the selected section start to the current playhead">Set start here</button>
+            </div>
+
+            <div class="row transport">
+              <div class="inline">
+                <button id="listen" disabled aria-label="Play selected section"><svg><use href="#play"/></svg></button>
+                <output id="interval">0:00 – 0:30</output>
+                <span class="wave-legend" id="waveLegend" hidden>
+                  <i class="sw-beat"></i>Strong beat
+                  <i class="sw-drop"></i>Beat drop
+                  <i class="sw-riser"></i>Riser/breath
+                  <i class="sw-cut"></i>Your cut
+                </span>
+              </div>
+              <button class="ghost" id="suggest" disabled><svg><use href="#spark"/></svg>Find highlight</button>
+            </div>
+
+            <div class="section-tools" id="sectionTools" hidden>
+              <p id="sectionNote">Drag the playhead or click the waveform to audition any part of the song. Confirm length to mark cuts and nudge edges.</p>
+              <div class="inline section-actions">
+                <button type="button" id="markCuts" disabled aria-pressed="false">Mark transitions</button>
+                <button type="button" id="markNow" disabled title="Drop a beat-snapped transition mark at the playhead (M)">Mark at playhead (M)</button>
+                <button type="button" class="ghost" id="toggleZoom" hidden title="Toggle between zoomed section view and full song">Full song</button>
+                <button type="button" class="ghost" id="clearMarks" disabled>Clear marks</button>
+              </div>
+              <div class="margin-row" id="marginRow">
+                <div class="inline">
+                  <span>Start</span>
+                  <button type="button" id="startEarlier" disabled aria-label="Include a little more before the section">−</button>
+                  <button type="button" id="startLater" disabled aria-label="Start a little later">+</button>
+                </div>
+                <div class="inline">
+                  <span>End</span>
+                  <button type="button" id="endEarlier" disabled aria-label="End a little earlier">−</button>
+                  <button type="button" id="endLater" disabled aria-label="Include a little more after the section">+</button>
+                </div>
+                <output id="marginInfo">Edges locked until length is confirmed</output>
+              </div>
+              <ul id="markList"></ul>
+            </div>
+          </section>
+
+          <section class="panel library">
+            <div class="row library-head">
+              <h2>Footage <span id="count">0</span></h2>
+              <div class="inline">
+                <button id="readyBtn" class="soft-btn">Load ready clips</button>
+                <button class="ghost" id="sakugaBtn">Sakuga</button>
+                <button class="ghost" id="folderBtn"><svg><use href="#folder"/></svg>Choose folder</button>
+                <button class="ghost" id="localBtn">Add files</button>
+              </div>
+              <input type="file" id="local" accept="video/*,.mkv,.mov" multiple hidden>
+            </div>
+
+            <div class="row options">
+              <label class="toggle"><input type="checkbox" id="lowRes" checked> Allow low-res clips <small>(under 720p)</small></label>
+              <small id="folderPath"></small>
+            </div>
+
+            <div class="clip-tools" id="clipTools" hidden>
+              <input id="clipFilter" type="search" placeholder="Filter clips, folders, or descriptions…" autocomplete="off">
+              <div class="row clip-tools-row">
+                <div class="inline">
+                  <button type="button" class="ghost" id="selectAll">Select all</button>
+                  <button type="button" class="ghost" id="selectNone">Select none</button>
+                  <button type="button" class="accent-outline" id="embedSelected" title="Generate CLIP visual embeddings for selected clips to improve flow/match-cut transitions">
+                    <svg><use href="#spark"/></svg>Generate CLIP
+                  </button>
+                  <button type="button" class="danger" id="deleteSelected">Delete selected</button>
+                </div>
+                <small id="clipSummary"></small>
+              </div>
+            </div>
+
+            <div id="empty">
+              <svg><use href="#film"/></svg>
+              <strong>Add footage to your edit</strong>
+              <p>Load ready clips to use described clips with a playable file.<br>
+                Choose a folder for new footage, or download a Sakugabooru batch.<br>
+                <span id="resNote">Low-res clips allowed · upscaled to 1080p</span></p>
+            </div>
+
+            <div id="clips"></div>
+
+            <div class="issues" hidden>
+              <div class="row"><strong>Skipped files</strong><button class="ghost" id="clearIssues">Dismiss</button></div>
+              <ul id="issues"></ul>
+            </div>
+          </section>
+        </div>
+
+        <aside class="panel sidebar">
+          <h2>Timeline settings</h2>
+
+          <div class="setting-group">
+            <div class="row field-top"><label for="duration">Duration</label><output id="seconds">30 s</output></div>
+            <input type="range" id="duration" min="15" max="60" value="30" step="1">
+            <div class="presets" id="presets">
+              <button>15s</button><button>30s</button><button>45s</button><button>60s</button>
+            </div>
+            <div class="inline length-actions">
+              <button type="button" id="confirmLength" disabled>Confirm length</button>
+              <button type="button" class="ghost" id="changeLength" hidden>Change length</button>
+            </div>
+            <div class="field row">
+              <label for="start">Start <small>in seconds</small></label>
+              <input type="number" id="start" value="0" min="0" step="0.01" disabled>
+            </div>
+          </div>
+
+          <hr>
+
+          <div class="setting-group">
+            <div class="field"><label for="style">Flow style</label>
+              <select id="style">
+                <option value="flow">Flow match</option>
+                <option value="ink">Ink flash</option>
+                <option value="leak">Light leak</option>
+                <option value="zoom">Zoom through</option>
+                <option value="whip">Whip blur</option>
+                <option value="mix">All techniques</option>
+              </select>
+            </div>
+            <div class="field"><label for="look">Look / Filter</label>
+              <select id="look">
+                <option value="auto" selected>Auto from mood/style</option>
+                <option value="cyberpunk_neon">Cyberpunk Neon</option>
+                <option value="cinema_halation">Cinema Halation</option>
+                <option value="dark_trance">Dark Trance</option>
+                <option value="dream_romance">Dream Romance</option>
+                <option value="ember">Ember</option>
+                <option value="ink">Ink</option>
+                <option value="heat">Heat</option>
+                <option value="night">Night</option>
+                <option value="bloom">Bloom</option>
+                <option value="native">Native / None</option>
+              </select>
+            </div>
+            <div class="field-grid">
+              <div class="field"><label for="framing">Framing</label>
+                <select id="framing">
+                  <option value="auto" selected>Auto</option>
+                  <option value="full">Full 16:9</option>
+                  <option value="cinema_235">Cinema 2.35:1</option>
+                  <option value="dynamic">Dynamic Bars</option>
+                </select>
+              </div>
+              <div class="field"><label for="fxIntensity">FX intensity</label>
+                <select id="fxIntensity">
+                  <option value="subtle">Subtle</option>
+                  <option value="balanced" selected>Balanced</option>
+                  <option value="bold">Bold</option>
+                </select>
+              </div>
+            </div>
+            <div class="field"><label for="interp">Slow-mo interp</label>
+              <select id="interp">
+                <option value="off" selected>Off (FFmpeg blend)</option>
+                <option value="2x">Flowframes 2× (48 fps)</option>
+                <option value="4x">Flowframes 4× (short clips)</option>
+              </select>
+            </div>
+            <div class="field"><label for="direction">Director note <small>optional cut guidance</small></label>
+              <textarea id="direction" rows="4" maxlength="800" placeholder="Flash the logo on the opening beats, then the computer guy. Flow into the eye, the headache, and the red figure climbing out. Finish on the fight."></textarea>
+            </div>
+          </div>
+
+          <hr>
+
+          <div class="row"><strong>Output</strong><small class="badge">FCP 7 XML + MP4</small></div>
+          <p class="spec">1920 × 1080 &nbsp;/&nbsp; 24 fps &nbsp;/&nbsp; Stereo</p>
+          <div class="row meterLabel"><span>Selected footage</span><output id="total">0 / 30 s</output></div>
+          <progress id="meter" max="30" value="0"></progress>
+          <p id="ready"></p>
+          <button class="primary" id="generate" disabled>Build timeline <svg><use href="#arrow"/></svg></button>
+
+          <div id="done" hidden>
+            <strong>Timeline ready</strong>
+            <p id="stats"></p>
+            <p id="filePath"></p>
+            <div class="done-actions">
+              <button id="playEdit" hidden>Play edit with song</button>
+              <button id="openFolder"><svg><use href="#folder"/></svg>Show XML in folder</button>
+            </div>
+          </div>
+        </aside>
+      </div>
+    </div>
+
+    <section id="editsView" hidden>
+      <div class="intro row">
+        <div>
+          <h1>Generated edits</h1>
+          <p class="subtitle">Preview finished renders, open their Resolve XML work folders, or clean up dynamic work &amp; interpolated footage without touching raw clips.</p>
+        </div>
+        <div class="inline">
+          <button type="button" class="ghost" id="refreshEdits"><svg><use href="#refresh"/></svg>Refresh</button>
+          <button type="button" class="ghost" id="openEditsDir"><svg><use href="#folder"/></svg>Open edits folder</button>
+        </div>
+      </div>
+
+      <div id="interpCacheBanner" class="cache-banner" hidden>
+        <div>
+          <strong>Shared Flowframes interpolation cache</strong>
+          <p id="interpCacheInfo"></p>
+        </div>
+        <button type="button" class="danger sm-btn" id="clearInterpCache"><svg><use href="#trash"/></svg>Clear interp cache</button>
+      </div>
+
+      <div id="editsEmpty" class="panel empty-edits" hidden>
+        <svg><use href="#layers"/></svg>
+        <strong>No generated edits yet</strong>
+        <p>Build a timeline in the Editor tab and it will appear here with preview, XML links, and cleanup controls.</p>
+      </div>
+
+      <div id="editsGrid" class="edits-grid"></div>
+    </section>
+
     <footer>Songs live in <b>audio</b>, footage in <b>footage</b>, and finished cuts in <b>edits</b>. Keep this tab open while editing.</footer>
   </main>
+
   <dialog id="help">
     <h2>Import into Resolve Free</h2>
-    <ol><li>Build a timeline, then choose <b>Show XML in folder</b>.</li>
+    <ol>
+      <li>Build a timeline, then choose <b>Show XML in folder</b>.</li>
       <li>In a new 24 fps Resolve project, choose <b>File → Import → Timeline</b> and select <b>AnimeEditorPlus.xml</b>.</li>
       <li>Enable automatic source clip import and sizing information if available. Use “Scale entire image to fit” for mixed resolutions.</li>
       <li>Check sync and joins against the song. The rendered MP4 bakes the style's grade and transitions.</li>
-      <li>For the smear, flash, leak, and zoom, install <b>resolve_presets</b> and drag the matching <b>AEP</b> transition onto the cut. Drag <b>AEP Ember, Ink, Heat, Night, or Bloom</b> from Effects onto the clips. The MP4 already has that grade.</li></ol>
+      <li>For the smear, flash, leak, and zoom, install <b>resolve_presets</b> and drag the matching <b>AEP</b> transition onto the cut. Drag <b>AEP Ember, Ink, Heat, Night, or Bloom</b> from Effects onto the clips. The MP4 already has that grade.</li>
+    </ol>
     <p>Keep the project folder in place. XML links to the media; it doesn’t contain it.</p>
     <form method="dialog"><button class="primary">Got it</button></form>
   </dialog>
+
   <dialog id="sakuga">
     <h2>Download from Sakugabooru</h2>
     <p>Save a small batch of safe posts, then add them to this edit. Sources under 720p are kept. At most 20 clips, and the download pauses between files.</p>
@@ -199,6 +335,7 @@
       <button type="button" class="primary" id="sakugaGo">Download</button>
     </div>
   </dialog>
+
   <dialog id="confirmDelete">
     <h2>Delete clips</h2>
     <p id="deleteSummary"></p>
@@ -208,8 +345,46 @@
       <button type="button" class="danger" id="deleteGo">Delete</button>
     </div>
   </dialog>
-  <dialog id="player"><div class="row"><h2 id="videoTitle"></h2><form method="dialog"><button>Close</button></form></div>
-    <video id="video" controls playsinline preload="metadata"></video><p id="videoMessage"></p></dialog>
+
+  <dialog id="confirmEditDelete">
+    <h2>Delete generated edit</h2>
+    <p id="editDeleteTitle"></p>
+    <div class="delete-options">
+      <label class="check-card">
+        <input type="checkbox" id="delEditVideo" checked>
+        <div>
+          <strong>Finished video</strong>
+          <small id="delEditVideoInfo">MP4 in edits/</small>
+        </div>
+      </label>
+      <label class="check-card" id="delEditWorkWrap">
+        <input type="checkbox" id="delEditWork" checked>
+        <div>
+          <strong>Work folder &amp; build metadata</strong>
+          <small id="delEditWorkInfo">Resolve XML, cuts.json, director.json, shot renders, song scratch</small>
+        </div>
+      </label>
+      <label class="check-card" id="delEditInterpWrap">
+        <input type="checkbox" id="delEditInterp" checked>
+        <div>
+          <strong>Interpolated footage</strong>
+          <small id="delEditInterpInfo">Flowframes proxies dynamically created for this edit</small>
+        </div>
+      </label>
+    </div>
+    <p class="safe-note">Raw source clips in <b>footage/</b>, <b>uploads/</b>, and <b>library/</b> are never deleted.</p>
+    <div class="actions">
+      <button type="button" id="delEditCancel">Cancel</button>
+      <button type="button" class="danger" id="delEditGo">Delete selected</button>
+    </div>
+  </dialog>
+
+  <dialog id="player">
+    <div class="row"><h2 id="videoTitle"></h2><form method="dialog"><button>Close</button></form></div>
+    <video id="video" controls playsinline preload="metadata"></video>
+    <p id="videoMessage"></p>
+  </dialog>
+
   <div id="notice" role="status" hidden><span id="message"></span><button id="dismiss">Dismiss</button></div>
 </body>
 </html>

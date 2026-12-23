@@ -115,3 +115,110 @@ class CompanionTest(unittest.TestCase):
         self.request("/analyze", b"{}", {"X-Session": ""}, expected=403)
         self.request("/PLAN.md", expected=404)
         self.request("/media/no-such-clip", expected=404)
+
+    def test_list_stream_and_delete_generated_edit_with_cleanup(self):
+        master = Path(self.server.project.master)
+        # Raw clips and library must never be touched
+        raw_clip = master / "footage" / "set1" / "raw.mp4"
+        raw_clip.parent.mkdir(parents=True, exist_ok=True)
+        raw_clip.write_bytes(b"raw-video-bytes")
+        lib_meta = master / "library" / "clip01" / "describe.json"
+        lib_meta.parent.mkdir(parents=True, exist_ok=True)
+        lib_meta.write_text('{"description": "hero"}', encoding="utf-8")
+
+        # Generated edit + linked work dir + interp proxy + shared interp cache file
+        edits_dir = master / "edits"
+        edits_dir.mkdir(parents=True, exist_ok=True)
+        edit_mp4 = edits_dir / "edit_1.mp4"
+        edit_mp4.write_bytes(b"0123456789abcdef")
+
+        cache_dir = master / "work" / "_interp_cache"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        cached_proxy = cache_dir / "deadbeef01.mp4"
+        cached_proxy.write_bytes(b"cached-interp-proxy")
+
+        work_dir = master / "work" / "20261223-110000-abc123" / "edit-11223344"
+        (work_dir / "interp").mkdir(parents=True, exist_ok=True)
+        (work_dir / "AnimeEditorPlus.xml").write_text("<xmeml/>", encoding="utf-8")
+        (work_dir / "cuts.json").write_text("[]", encoding="utf-8")
+        (work_dir / "interp" / "shot-000-2x.mp4").write_bytes(b"shot-interp-proxy")
+        (work_dir / "director.json").write_text(json.dumps({
+            "output": str(edit_mp4),
+            "duration": 30,
+            "shots": 12,
+            "style": "flow",
+            "look": "cyberpunk_neon",
+            "framing": "cinema_235",
+            "direction": "sync the drop",
+            "aesthetic_scorecard": {"overall": 88},
+            "interp": {
+                "shots_interpolated": 1,
+                "shots": [{"shot": 0, "cache_file": str(cached_proxy)}],
+            },
+        }), encoding="utf-8")
+
+        listing = self.request("/edits")
+        self.assertEqual(len(listing["edits"]), 1)
+        item = listing["edits"][0]
+        self.assertEqual(item["name"], "edit_1.mp4")
+        self.assertTrue(item["has_xml"])
+        self.assertEqual(item["style"], "flow")
+        self.assertEqual(item["aesthetic"], 88.0)
+        self.assertEqual(len(item["work_dirs"]), 1)
+        self.assertEqual(len(item["interp_files"]), 2)
+        self.assertEqual(listing["interp_cache"]["count"], 1)
+
+        # Stream range from /edit-media/
+        chunk = self.request("/edit-media/edit_1.mp4", headers={"Range": "bytes=2-7"}, expected=206)
+        self.assertEqual(chunk, b"234567")
+
+        # Delete edit + work + interp
+        deleted = self.request("/edits/delete", json.dumps({
+            "name": "edit_1.mp4",
+            "delete_video": True,
+            "delete_work": True,
+            "delete_interp": True,
+        }).encode())
+        self.assertTrue(deleted["deleted_video"])
+        self.assertEqual(deleted["removed_work_dirs"], 1)
+        self.assertEqual(deleted["removed_interp_files"], 2)
+        self.assertGreater(deleted["freed_bytes"], 0)
+        self.assertFalse(edit_mp4.exists())
+        self.assertFalse(work_dir.exists())
+        self.assertFalse(work_dir.parent.exists())  # empty session dir cleaned up
+        self.assertFalse(cached_proxy.exists())
+        # Raw footage & library untouched!
+        self.assertTrue(raw_clip.is_file())
+        self.assertTrue(lib_meta.is_file())
+
+    def test_clear_interp_cache_and_reject_bad_edit_name(self):
+        master = Path(self.server.project.master)
+        cache_dir = master / "work" / "_interp_cache"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        (cache_dir / "a.mp4").write_bytes(b"12345")
+        (cache_dir / "b.mp4").write_bytes(b"67890")
+        res = self.request("/edits/clear-interp-cache", b"{}")
+        self.assertEqual(res["removed"], 2)
+        self.assertEqual(res["freed_bytes"], 10)
+        self.assertEqual(list(cache_dir.glob("*.mp4")), [])
+
+        err = self.request("/edits/delete", json.dumps({"name": "../footage/raw.mp4"}).encode(), expected=400)
+        self.assertIn("invalid", err["error"].lower())
+
+    def test_embeddings_endpoint_invokes_encoder_subprocess(self):
+        clip = self.request("/clip", mp4(), {"X-Name": "Flow%20clip.mp4"})
+        self.assertFalse(clip["embedded"])
+        fake_proc = SimpleNamespace(
+            returncode=0,
+            stdout=json.dumps({"clips": 1, "encoded": 1, "cached": 0, "handles": 6, "errors": []}),
+            stderr="",
+        )
+        with patch("run.subprocess.run", return_value=fake_proc) as mocked_run:
+            res = self.request("/embeddings", json.dumps({"ids": [clip["id"]]}).encode())
+        self.assertEqual(res["encoded"], 1)
+        self.assertEqual(res["handles"], 6)
+        cmd = mocked_run.call_args[0][0]
+        self.assertIn("encode_embeddings.py", cmd[1])
+        self.assertIn("--json", cmd)
+        self.assertIn("--child", cmd)
+        self.assertIn("--files", cmd)

@@ -1,16 +1,18 @@
 """Write CLIP vectors for cut-handle frames.
 
 python encode_embeddings.py yutapon_cubes
+python encode_embeddings.py --files clip1.mp4 clip2.mp4 --json
 
-Reads Documents/animeeditorplus_projects/footage/<clips>/ and writes
-library/<id>/embed.json. The app itself does not need PyTorch.
+Reads Documents/animeeditorplus_projects/footage/<clips>/ (or explicit files)
+and writes library/<id>/embed.json. The app itself does not need PyTorch.
 """
 import argparse
 import json
+import sys
 from pathlib import Path
 
 from src.editor import limits, media, paths
-from src.editor.embed import encode_folder
+from src.editor.embed import encode_clips, encode_folder
 
 
 def clip_dir(name):
@@ -25,19 +27,33 @@ def clip_dir(name):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("clips", help="Folder name under footage/, or a path to a clip folder.")
+    parser.add_argument("clips", nargs="?", help="Folder name under footage/, or a path to a clip folder.")
+    parser.add_argument("--files", nargs="+", help="Explicit video file paths to encode.")
+    parser.add_argument("--root", help="Optional library root directory.")
     parser.add_argument("--force", action="store_true", help="Encode again even if the vectors are current.")
+    parser.add_argument("--json", action="store_true", help="Emit only the JSON summary on stdout.")
+    parser.add_argument("--child", action="store_true", help="Run as a child of an active AnimeEditor+ session.")
     args = parser.parse_args()
+    if not args.clips and not args.files:
+        parser.error("Provide a clip folder or --files.")
     try:
-        limits.arm(encode=True)
+        limits.arm(encode=True, claim_instance=not args.child)
     except ValueError as exc:
         raise SystemExit(str(exc)) from exc
-    print(limits.banner(), flush=True)
+    log = (lambda msg: print(msg, file=sys.stderr, flush=True)) if args.json else (lambda msg: print(msg, flush=True))
+    log(limits.banner())
     tool = media.ffmpeg()
     if not tool:
         raise SystemExit("FFmpeg was not found.")
     try:
-        summary = encode_folder(clip_dir(args.clips), tool, force=args.force)
+        if args.files:
+            summary = encode_clips(
+                args.files, tool, force=args.force, root=args.root, log=log,
+            )
+        else:
+            summary = encode_folder(
+                clip_dir(args.clips), tool, force=args.force, root=args.root, log=log,
+            )
     except RuntimeError as exc:
         raise SystemExit(str(exc)) from exc
     print(json.dumps(summary, indent=2))
