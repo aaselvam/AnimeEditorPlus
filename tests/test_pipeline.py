@@ -1975,6 +1975,18 @@ class MicroRhythmAudioTest(unittest.TestCase):
         self.assertTrue(tagged, f"Expected a phrase tagged has_riser=True: {phrases}")
         self.assertEqual(tagged[0]["breath_window"], [7.65, 8.0])
 
+    def test_user_cut_markers_become_phrase_boundaries(self):
+        from src.editor.audio import section_cuts, segment_phrases
+
+        beats = [(round(i * 0.5, 2), 0.28, 0.7) for i in range(60)]
+        kicks = [(round(i * 0.5, 2), 0.7) for i in range(60)]
+        downs = [round(i * 2.0, 2) for i in range(15)]
+        self.assertEqual(section_cuts([4.0, 11.5, 22.0], 0.0, 30.0), [4.0, 11.5, 22.0])
+        self.assertEqual(section_cuts([14.0, 21.5, 32.0], 10.0, 30.0), [4.0, 11.5, 22.0])
+        phrases = segment_phrases(beats, 0.0, 30.0, kicks, downs, cuts=[4.0, 11.5, 22.0])
+        bounds = [ph["start"] for ph in phrases] + [phrases[-1]["end"]]
+        self.assertEqual(bounds, [0.0, 4.0, 11.5, 22.0, 30.0])
+
 
 class ForegroundFlowPerceptionTest(unittest.TestCase):
     """Phase 2: camera zoom/roll, fg_grid_cost, eoh_cost, portal cues, and legacy offline loads."""

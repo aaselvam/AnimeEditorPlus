@@ -12,7 +12,7 @@ import shutil
 from array import array
 from pathlib import Path
 
-from src.editor import finishing, library, limits, media, paths
+from src.editor import finishing, interpolate, library, limits, media, paths
 from src.editor.audio import RATE, analyze, suggest
 from src.editor.director import direct, release_track_samples
 from src.editor.judge import review
@@ -101,6 +101,14 @@ def main():
                         help="Skip the model and keep the ranked sequence.")
     parser.add_argument("--review-joins", action="store_true",
                         help="Write full-resolution outgoing/incoming join stills to work/<name>/joins/.")
+    parser.add_argument("--interp", default="off", choices=interpolate.INTERP_MODES,
+                        help="Flowframes RIFE slow-mo interpolation: off, auto, or on (default: off).")
+    parser.add_argument("--interp-model", default="auto",
+                        help="Flowframes RIFE-NCNN model name (default: auto -> rife-v3.1).")
+    parser.add_argument("--interp-device", default="auto", choices=interpolate.INTERP_DEVICES,
+                        help="Flowframes device: auto (Vulkan GPU -> CPU), gpu, or cpu.")
+    parser.add_argument("--interp-max-factor", type=int, default=2, choices=(2, 4),
+                        help="Maximum interpolation multiplier: 2 (48fps, default) or 4 (96fps, short clips only).")
     args = parser.parse_args()
     try:
         limits.arm()
@@ -138,24 +146,31 @@ def main():
     beats = heard["beats"]
     length = len(samples) / RATE
     start = args.start if args.start is not None else suggest(beats, length, args.seconds)
+    interp_enabled = args.interp == "on" or (args.interp == "auto" and interpolate.is_available())
     plan, report = direct(tool, clips, beats, args.seconds, start, work,
                           heard.get("kicks"), heard.get("downbeats"), heard.get("bpm"),
                           style=args.style, note=args.note, use_model=not args.no_director,
                           save_joins=args.review_joins, drops=heard.get("drops"),
                           snares=heard.get("snares"), risers=heard.get("risers"),
                           sub_beats=heard.get("sub_beats"), look=args.look,
-                          framing=args.framing, fx_intensity=args.fx_intensity)
+                          framing=args.framing, fx_intensity=args.fx_intensity,
+                          interp_enabled=interp_enabled)
     resolved_look = report.get("adjustment_look") or finishing.resolve_look(
         args.look, style=args.style, brief=report.get("brief"), treatment=report.get("treatment"))
     resolved_framing = report.get("framing") or args.framing
     music = section(tool, song, start, args.seconds, work)
+    interp_report = {}
     try:
         timeline, video, _ = render(work, clips, plan, music, args.seconds,
                                     f"{args.name} • {args.seconds}s", resolved_look,
                                     framing=resolved_framing, phrases=report.get("phrases"),
                                     drops=heard.get("drops"), climax=report.get("climax"),
                                     fx_intensity=args.fx_intensity, tracks=report.get("tracks"),
-                                    start=start)
+                                    start=start, interp_mode=args.interp,
+                                    interp_model=args.interp_model, interp_device=args.interp_device,
+                                    interp_max_factor=args.interp_max_factor,
+                                    interp_cache_dir=paths.INTERP_CACHE,
+                                    interp_report=interp_report)
         review(tool, video, plan, clips, report.get("tracks") or [], args.seconds, work,
                brief=report.get("brief"), phrases=report.get("phrases"),
                treatment=report.get("treatment"), climax=report.get("climax"))
@@ -173,11 +188,14 @@ def main():
             entry["composite"] = item["composite"]
         if item.get("apex_error_ms") is not None:
             entry["apex_error_ms"] = item["apex_error_ms"]
+        if item.get("interp") is not None:
+            entry["interp"] = item["interp"]
         sequence.append(entry)
     notes = {
         "song": song.name, "start": start, "duration": args.seconds, "clips": len(clips),
         "style": args.style, "look": resolved_look, "adjustment_look": resolved_look,
         "framing": resolved_framing, "fx_intensity": args.fx_intensity,
+        "interp": interp_report,
         "note": args.note,
         "climax": report.get("climax"),
         "brief": report.get("brief"),
@@ -200,6 +218,8 @@ def main():
         if "apex_error_ms" in item:
             err = item["apex_error_ms"]
             extras.append(f"apex={err:+.1f}ms" if isinstance(err, (int, float)) else f"apex={err}ms")
+        if isinstance(item.get("interp"), dict) and item["interp"].get("fps"):
+            extras.append(f"interp={round(float(item['interp']['fps']))}fps")
         suffix = ("  " + " ".join(extras)) if extras else ""
         print(f"{item['at']:6.2f}s  in {item['in']:5.2f}  {item['transition']:<14} {item['effect']:<12} {item['speed']:<13} {item['clip']}{suffix}")
 

@@ -411,6 +411,10 @@ def export(path, shots, music, name, look=None, framing="full", phrases=None, ma
         effect_name = getattr(shot, "effect", "none") or "none"
         if effect_name != "none":
             note_parts.append(f"effect: {effect_name}")
+        interp_info = getattr(shot, "interp", None)
+        if isinstance(interp_info, dict) and interp_info.get("fps"):
+            model_lbl = interp_info.get("model") or "rife-ncnn"
+            note_parts.append(f"interp: flowframes {round(float(interp_info['fps']))}fps ({model_lbl})")
         tag(node, "comment", " | ".join(note_parts))
         source = reference(node, known, c.path, c.frames, c.fps)
         if source is not None:

@@ -2,7 +2,7 @@
 from bisect import bisect_left
 
 from . import handles as _handles
-from .audio import phrase_at, segment_phrases
+from .audio import phrase_at, section_cuts, segment_phrases
 from .embed import cosine as vector_cosine, nearest_fg_vector, tag_jaccard
 from .eye import cosine, eoh_cost, fg_grid_cost
 from .handles import highlight_segments, in_dead, live_end
@@ -806,9 +806,50 @@ def _snare_near(when, snare_times, tol=0.14):
     return False
 
 
-def _build_snap_targets(marks, phrases, duration, snares=None, risers=None, sub_beats=None):
+def _force_user_cut(state_t, play, src_dur, remain, duration, user_cuts, phrase_mode=None, min_rate=0.72):
+    """Land the current shot on the next user-marked transition when the clip can reach it."""
+    if not user_cuts:
+        return play, src_dur, None, False
+    min_play = 0.38 if phrase_mode == "flurry" else 0.40
+    nxt = next((stamp for stamp in user_cuts if stamp > state_t + min_play - 1e-6), None)
+    if nxt is None:
+        return play, src_dur, None, False
+    target_play = min(remain, nxt - state_t)
+    if target_play < min_play:
+        return play, src_dur, None, False
+    end_t = state_t + play
+    if abs(end_t - nxt) <= 0.08:
+        return play, src_dur, None, True
+    # Crossing the marker: shorten onto it.
+    if end_t > nxt + 0.08:
+        if src_dur + 0.02 >= target_play:
+            return round(target_play, 4), round(min(src_dur, target_play), 4), 1.0, True
+        rate = src_dur / max(0.05, target_play)
+        if min_rate <= rate <= 1.38:
+            return round(target_play, 4), src_dur, round(rate, 4), True
+        return play, src_dur, None, False
+    # Ending just shy of the marker: stretch onto it when the clip can cover the gap.
+    if nxt - end_t <= 0.32 and target_play <= remain + 0.02:
+        if src_dur + 0.05 >= target_play:
+            return round(target_play, 4), round(min(src_dur, target_play), 4), 1.0, True
+        rate = src_dur / max(0.05, target_play)
+        if min_rate <= rate <= 1.0:
+            return round(target_play, 4), src_dur, round(rate, 4), True
+    return play, src_dur, None, False
+
+
+def _crosses_user_cut(state_t, play, user_cuts):
+    end_t = state_t + play
+    return any(state_t + 0.12 < stamp < end_t - 0.12 for stamp in user_cuts or [])
+
+
+def _build_snap_targets(marks, phrases, duration, snares=None, risers=None, sub_beats=None, cuts=None):
     """Collect musical cut targets (drops, phrase boundaries, breaths, snares, kicks, downbeats, 8ths)."""
     targets = []
+    for stamp in cuts or []:
+        t = float(stamp)
+        if 0.4 < t <= duration + 0.02:
+            targets.append((t, 18.0, True, "user"))
     drop_starts = {round(float(ph["start"]), 3) for ph in (phrases or []) if ph.get("is_drop")}
     for ph in phrases or []:
         end_t = float(ph["end"])
@@ -872,11 +913,14 @@ def _build_snap_targets(marks, phrases, duration, snares=None, risers=None, sub_
     return targets
 
 
-def _elastic_snap(state_t, dur, remain, duration, targets, target_times, allow_elastic, phrase_mode=None):
+def _elastic_snap(state_t, dur, remain, duration, targets, target_times, allow_elastic,
+                  phrase_mode=None, min_elastic_speed=0.85):
     """Snap a segment's natural out-point to a nearby strong kick or phrase drop via gentle speed scaling.
 
     Returns (play, source_dur, planned_speed, snapped_boundary).
     source_dur is ALWAYS <= dur so the clip never overruns its natural visual handles.
+    When Flowframes interpolation is enabled, ``min_elastic_speed`` can widen down to
+    ``0.60`` for short clips (<= 2.5s) so they slow down cleanly to hit a beat.
     """
     min_play = 0.38 if phrase_mode == "flurry" else 0.40
     if dur > remain + 0.05:
@@ -905,9 +949,13 @@ def _elastic_snap(state_t, dur, remain, duration, targets, target_times, allow_e
 
     # In 'ride' phrases, avoid over-compressing hero shots onto intermediate kicks.
     max_speed = 1.25 if (phrase_mode == "ride" and dur >= 3.6) else 1.38
+    # Only allow deep beat-matching slow-downs (< 0.85x) on short clips (<= 2.5s) to protect disk/VRAM caps.
+    min_speed = max(0.55, min(0.85, float(min_elastic_speed)))
+    if dur > 2.5:
+        min_speed = max(min_speed, 0.85)
     floor_play = 0.38 if phrase_mode == "flurry" else 0.55
     lo_t = state_t + max(floor_play, dur / max_speed)
-    hi_t = min(duration, state_t + dur / 0.85)
+    hi_t = min(duration, state_t + dur / min_speed)
     if hi_t < lo_t:
         return dur, dur, 1.0, False
 
@@ -925,7 +973,7 @@ def _elastic_snap(state_t, dur, remain, duration, targets, target_times, allow_e
         if play_cand < floor_play:
             continue
         speed_cand = dur / play_cand
-        if not (0.85 <= speed_cand <= max_speed):
+        if not (min_speed <= speed_cand <= max_speed):
             continue
         # Only retime for meaningful locks (phrase boundary or >= 7% intentional speed pull onto a hard kick).
         dev = abs(speed_cand - 1.0)
@@ -1027,7 +1075,7 @@ def _fit(plan, duration):
 
 
 def search(tracks, beats, duration, start, kicks=None, downbeats=None, note="", width=8, drops=None,
-           brief=None, snares=None, risers=None, sub_beats=None):
+           brief=None, snares=None, risers=None, sub_beats=None, cuts=None, interp_enabled=False):
     """Beam search. A step keeps its action length, including across more than one beat."""
     from . import audio as audio_mod
     from .director import direction_bias, local_brief, phrase_marks
@@ -1035,8 +1083,9 @@ def search(tracks, beats, duration, start, kicks=None, downbeats=None, note="", 
     marks = sorted(phrase_marks(beats, start, duration, kicks, downbeats, drops), key=lambda item: item["t"])
     mark_times = [item["t"] for item in marks]
     phrases = segment_phrases(
-        beats, start, duration, kicks, downbeats, drops, risers=risers, snares=snares,
+        beats, start, duration, kicks, downbeats, drops, risers=risers, snares=snares, cuts=cuts,
     )
+    user_cuts = section_cuts(cuts, start, duration)
     local_snares = []
     for item in snares or []:
         try:
@@ -1100,12 +1149,14 @@ def search(tracks, beats, duration, start, kicks=None, downbeats=None, note="", 
         width = max(width, 10)
     max_steps = max(36, int(duration * 1.6))
 
-    allow_elastic = len(phrases) >= 2
+    allow_elastic = len(phrases) >= 2 or bool(user_cuts)
     drop_boundaries = tuple(float(ph["start"]) for ph in phrases if ph.get("is_drop"))
+    if user_cuts:
+        drop_boundaries = tuple(sorted(set(drop_boundaries) | set(user_cuts)))
     snap_targets = (
         _build_snap_targets(
             marks, phrases, duration,
-            snares=local_snares, risers=local_risers, sub_beats=local_sub_beats,
+            snares=local_snares, risers=local_risers, sub_beats=local_sub_beats, cuts=user_cuts,
         )
         if allow_elastic else []
     )
@@ -1308,10 +1359,21 @@ def search(tracks, beats, duration, start, kicks=None, downbeats=None, note="", 
                     state_t, dur, remain, duration, snap_targets, snap_target_times,
                     allow_elastic and not (is_potential_anchor and pacing == "emotional" and not apex_in_reach),
                     phrase_mode=phrase_mode,
+                    min_elastic_speed=0.60 if interp_enabled else 0.85,
                 )
                 if snapped is None:
                     continue
                 play, src_dur, planned_speed, snapped_boundary = snapped
+                if user_cuts and not is_potential_anchor:
+                    forced_play, forced_src, forced_speed, forced_hit = _force_user_cut(
+                        state_t, play, src_dur, remain, duration, user_cuts, phrase_mode=phrase_mode,
+                        min_rate=0.60 if interp_enabled else 0.72,
+                    )
+                    play, src_dur = forced_play, forced_src
+                    if forced_speed is not None:
+                        planned_speed = forced_speed
+                    if forced_hit:
+                        snapped_boundary = True
                 planned_apex = None
                 apex_bonus = 0.0
                 if is_potential_anchor:
@@ -1483,6 +1545,10 @@ def search(tracks, beats, duration, start, kicks=None, downbeats=None, note="", 
                     state_t, play, quality, cur_phrase, has_heroes, snapped_boundary,
                     drop_times=drop_boundaries, match_score=match_score,
                 )
+                if user_cuts and _crosses_user_cut(state_t, play, user_cuts):
+                    phrase_cost += 36.0
+                elif user_cuts and any(abs((state_t + play) - stamp) <= 0.10 for stamp in user_cuts):
+                    phrase_cost -= 16.0
                 # Preserve rare hero clips during early flurries/builds when short connector clips remain unused.
                 hero_save_cost = 18.0 if (save_heroes and clip_id in hero_clips and play < 2.8) else 0.0
                 speed_reg = abs(planned_speed - 1.0) * 5.0

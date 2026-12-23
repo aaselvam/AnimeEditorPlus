@@ -1202,3 +1202,82 @@ def edge_to_mid_ratio(curve):
     if mid_src <= 1e-9:
         return 1.0
     return edge_src / mid_src
+
+
+def min_speed(curve, window_s=0.15):
+    """Minimum sustained playback speed over any ``window_s`` timeline span."""
+    pts = _curve_points(curve)
+    slot_dur = float(curve.get("slot_dur", pts[-1][0]))
+    if slot_dur <= 1e-6:
+        return float(curve.get("rate", 1.0))
+    if curve.get("kind") == "constant" or len(pts) <= 2:
+        return float(curve.get("rate", pts[-1][1] / slot_dur))
+    win = min(slot_dur, max(0.04, float(window_s)))
+    steps = max(24, int(round(slot_dur * 48)))
+    dt = slot_dur / steps
+    best = float("inf")
+    t = 0.0
+    while t <= slot_dur - win + 1e-6:
+        s0 = eval_src(curve, t)
+        s1 = eval_src(curve, min(slot_dur, t + win))
+        avg = (s1 - s0) / max(1e-6, min(slot_dur, t + win) - t)
+        if avg < best:
+            best = avg
+        t += dt
+    if best == float("inf"):
+        return float(curve.get("rate", 1.0))
+    return round(best, 4)
+
+
+def recommended_interp_factor(curve, max_factor=2, slow_threshold=0.90, deep_threshold=0.48):
+    """Return recommended Flowframes interpolation factor (1, 2, or 4) for a velocity curve."""
+    if not isinstance(curve, dict):
+        return 1
+    low = min_speed(curve)
+    if low >= float(slow_threshold):
+        return 1
+    cap = 4 if int(max_factor or 2) >= 4 else 2
+    if low < float(deep_threshold) and cap >= 4:
+        return 4
+    return 2
+
+
+def slowmo_source_spans(curve, threshold=0.92, pad_s=0.08):
+    """Return merged source-time intervals ``[(s0, s1), ...]`` where speed < ``threshold``."""
+    pts = _curve_points(curve)
+    slot_dur = float(curve.get("slot_dur", pts[-1][0]))
+    src_dur = float(curve.get("src_dur", pts[-1][1]))
+    if slot_dur <= 1e-6 or src_dur <= 1e-6:
+        return []
+    if curve.get("kind") == "constant" or len(pts) <= 2:
+        rate = float(curve.get("rate", src_dur / slot_dur))
+        return [(0.0, round(src_dur, 6))] if rate < float(threshold) else []
+
+    steps = max(48, int(round(slot_dur * 60)))
+    dt = slot_dur / steps
+    thr = float(threshold)
+    pad = max(0.0, float(pad_s))
+    raw = []
+    start_t = None
+    for i in range(steps):
+        t_mid = (i + 0.5) * dt
+        if eval_speed(curve, t_mid) < thr:
+            if start_t is None:
+                start_t = i * dt
+        elif start_t is not None:
+            raw.append((eval_src(curve, start_t), eval_src(curve, i * dt)))
+            start_t = None
+    if start_t is not None:
+        raw.append((eval_src(curve, start_t), src_dur))
+
+    if not raw:
+        return []
+    merged = []
+    for s0, s1 in raw:
+        a = max(0.0, s0 - pad)
+        b = min(src_dur, s1 + pad)
+        if merged and a <= merged[-1][1] + 0.04:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], b))
+        else:
+            merged.append((a, b))
+    return [(round(a, 6), round(b, 6)) for a, b in merged if b - a > 0.02]

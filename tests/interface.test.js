@@ -39,6 +39,8 @@ test("duration, highlight, editable start, footage gate and stereo selection", (
   assert.ok(read("index.html").includes('id="look"'));
   assert.ok(read("index.html").includes('id="framing"'));
   assert.ok(read("index.html").includes('id="fxIntensity"'));
+  assert.ok(read("index.html").includes('id="interp"'));
+  assert.ok(read("index.html").includes('id="markNow"'));
   assert.ok(read("index.html").includes('id="selectAll"'));
   assert.ok(read("index.html").includes('id="selectNone"'));
   assert.ok(read("index.html").includes('id="deleteSelected"'));
@@ -46,6 +48,8 @@ test("duration, highlight, editable start, footage gate and stereo selection", (
   assert.ok(read("index.html").includes('id="lowRes" checked'));
   assert.ok(read("app.js").includes("fx_intensity"));
   assert.ok(read("app.js").includes("/delete"));
+  assert.ok(read("app.js").includes("/songpick"));
+  assert.ok(read("app.js").includes("/songfile"));
   evaluate(`
     track = {length: 50, beats: [[22, 0.4, 0.9]], drops: [[24, 1.0], [42, 0.8]], starts: {15: 20, 30: 10, 45: 5}};
     clips.set("a", {seconds: 20, selected: true});
@@ -55,11 +59,27 @@ test("duration, highlight, editable start, footage gate and stereo selection", (
   assert.equal(get("presets").children[3].disabled, true);
   get("presets").children[0].onclick();
   assert.equal(get("start").value, 20);
+  assert.equal(get("generate").disabled, true);
+  get("confirmLength").onclick();
   assert.equal(get("generate").disabled, false);
+  get("startEarlier").onclick();
+  assert.equal(get("start").value, 19.9);
+  get("endLater").onclick();
+  assert.ok(Math.abs(evaluate("duration") - 15.2) < 1e-6);
+  evaluate("marking = true; toggleMark(24)");
+  assert.deepEqual([...evaluate("userCuts")], [24]);
+  evaluate("playhead = 26");
+  assert.equal(evaluate("playhead"), 26);
+  get("markNow").onclick();
+  assert.deepEqual([...evaluate("userCuts")], [24, 26]);
+  assert.ok(drawnFills.some(item => item.fill === "#7af0ff"), "Expected user cut marker fill");
   // Waveform renders both strong beat ticks (#90efd3) and detected beat drop markers (#ffb86c).
   assert.ok(drawnFills.some(item => item.fill === "#90efd3"), "Expected strong beat marker fill");
   assert.ok(drawnFills.some(item => item.fill === "#ffb86c"), "Expected in-window drop marker fill");
   assert.ok(drawnFills.some(item => item.fill === "#ffb86c66"), "Expected out-of-window drop marker fill");
+  get("changeLength").onclick();
+  get("presets").children[0].onclick();
+  get("confirmLength").onclick();
   get("start").onchange({target: {value: 49}});
   assert.equal(get("start").value, 35);
   get("suggest").onclick();
@@ -72,7 +92,7 @@ test("duration, highlight, editable start, footage gate and stereo selection", (
     buffer = {numberOfChannels: 2, getChannelData: i => i ? right : left};
     pcmSection();
   `);
-  assert.equal(samples.length, 15 * 48000 * 2);
+  assert.equal(samples.length, Math.round(evaluate("duration") * 48000) * 2);
   assert.deepEqual([...samples.slice(0, 4)], [16384, -32767, 0, 0]);
   evaluate(`clips.get("a").selected = false; update()`);
   assert.equal(get("generate").disabled, true);

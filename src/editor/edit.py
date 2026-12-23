@@ -33,3 +33,4 @@ class Shot:
     layer: int = 1
     look: str = "native"
     framing: str = "full"
+    interp: object = None

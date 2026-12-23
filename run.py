@@ -6,6 +6,7 @@ import secrets
 import shutil
 import subprocess
 import threading
+import time
 import wave
 import webbrowser
 from array import array
@@ -15,7 +16,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
-from src.editor import audio, finishing, library, limits, media, paths
+from src.editor import audio, finishing, interpolate, library, limits, media, paths
 from src.editor.director import direct, release_track_samples
 from src.editor.judge import review
 from src.editor.looks import STYLE_LOOK, STYLES
@@ -34,6 +35,56 @@ def uid():
     return secrets.token_hex(10)
 
 
+def focus_dialog(titles, timeout=3):
+    """Bring a native picker in front of the browser. Background Python cannot rely on TopMost alone."""
+    if os.name != "nt":
+        return
+    import ctypes
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    deadline = time.time() + timeout
+    names = (titles,) if isinstance(titles, str) else tuple(titles)
+    while time.time() < deadline:
+        hwnd = 0
+        for title in names:
+            hwnd = user32.FindWindowW(None, title)
+            if hwnd:
+                break
+        if hwnd:
+            foreground = user32.GetForegroundWindow()
+            current = kernel32.GetCurrentThreadId()
+            fg_thread = user32.GetWindowThreadProcessId(foreground, None)
+            target_thread = user32.GetWindowThreadProcessId(hwnd, None)
+            user32.AttachThreadInput(current, fg_thread, True)
+            user32.AttachThreadInput(current, target_thread, True)
+            user32.ShowWindow(hwnd, 9)
+            user32.BringWindowToTop(hwnd)
+            user32.SetWindowPos(hwnd, -1, 120, 120, 0, 0, 0x0001 | 0x0040)
+            user32.SetForegroundWindow(hwnd)
+            user32.AttachThreadInput(current, fg_thread, False)
+            user32.AttachThreadInput(current, target_thread, False)
+            return
+        time.sleep(0.05)
+
+
+def run_dialog(script, titles, error):
+    try:
+        proc = subprocess.Popen(["powershell", "-NoProfile", "-STA", "-Command", script],
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    except OSError as exc:
+        raise ValueError(f"{error} {exc}") from exc
+    focus_dialog(titles)
+    try:
+        stdout, stderr = proc.communicate(timeout=600)
+    except subprocess.TimeoutExpired as exc:
+        proc.kill()
+        raise ValueError(error) from exc
+    if proc.returncode:
+        detail = stderr.decode("utf-8", "replace").strip() or stdout.decode("utf-8", "replace").strip()
+        raise ValueError(detail or error)
+    return stdout.decode("utf-8", "replace").strip()
+
+
 def pick_folder():
     """Native Windows folder dialog, so clips are read in place instead of uploaded."""
     script = ("[Console]::OutputEncoding=[Text.Encoding]::UTF8;"
@@ -42,12 +93,25 @@ def pick_folder():
               "$d.Description='Choose the folder with your clips';"
               "$o=New-Object System.Windows.Forms.Form -Property @{TopMost=$true};"
               "if($d.ShowDialog($o) -eq 'OK'){[Console]::Out.Write($d.SelectedPath)}")
-    try:
-        done = subprocess.run(["powershell", "-NoProfile", "-STA", "-Command", script],
-                              capture_output=True, timeout=600)
-    except (OSError, subprocess.SubprocessError) as exc:
-        raise ValueError("Could not open the folder picker.") from exc
-    return done.stdout.decode("utf-8", "replace").strip()
+    return run_dialog(script, ("Browse For Folder", "Choose the folder with your clips"),
+                      "Could not open the folder picker.")
+
+
+def pick_song():
+    """Native Windows file dialog that starts in the project audio folder."""
+    folder = paths.AUDIO
+    folder.mkdir(parents=True, exist_ok=True)
+    start = str(folder).replace("'", "''")
+    script = ("[Console]::OutputEncoding=[Text.Encoding]::UTF8;"
+              "Add-Type -AssemblyName System.Windows.Forms;"
+              "$d=New-Object System.Windows.Forms.OpenFileDialog;"
+              "$d.Title='Choose a song';"
+              f"$d.InitialDirectory='{start}';"
+              "$d.Filter='Audio files|*.mp3;*.wav;*.m4a;*.flac;*.ogg;*.opus;*.aac;*.wma;*.webm|All files|*.*';"
+              "$d.Multiselect=$false;"
+              "$o=New-Object System.Windows.Forms.Form -Property @{TopMost=$true};"
+              "if($d.ShowDialog($o) -eq 'OK'){[Console]::Out.Write($d.FileName)}")
+    return run_dialog(script, "Choose a song", "Could not open the song picker.")
 
 
 def next_cut(folder, stem="edit"):
@@ -65,6 +129,7 @@ class Project:
         self.clips = {}
         self.thumbs = {}
         self.analysis = None
+        self.song_path = None
         self.last_export = None
         self.last_video = None
         self.lock = threading.Lock()
@@ -264,6 +329,18 @@ class Project:
             if not folder:
                 return {"folder": "", "clips": [], "issues": []}
             return self.scan(folder, bool(data.get("low")))
+        if route == "/songpick":
+            chosen = data.get("path") or pick_song()
+            if not chosen:
+                self.song_path = None
+                return {"name": "", "path": ""}
+            path = Path(chosen)
+            if not path.is_file():
+                raise ValueError("Choose a song file.")
+            if path.stat().st_size > 250 * 1024 ** 2:
+                raise ValueError("Choose a song smaller than 250 MB.")
+            self.song_path = path
+            return {"name": path.name, "path": str(path)}
         if route == "/ready":
             return self.load_ready()
         if route == "/sakuga":
@@ -286,10 +363,24 @@ class Project:
         track = self.analysis
         if not track or options["track"] != track["id"]:
             raise ValueError("Reselect your song to refresh its beat analysis.")
-        seconds, start = int(options["duration"]), float(options["start"])
-        if (not 15 <= seconds <= 60 or not 0 <= start <= track["length"] - seconds + .001
-                or len(pcm) != seconds * 48000 * 4):
+        try:
+            seconds, start = float(options["duration"]), float(options["start"])
+        except (TypeError, ValueError, KeyError) as exc:
+            raise ValueError("Choose a valid song section.") from exc
+        frames = int(round(seconds * 48000))
+        if (not math.isfinite(seconds) or not math.isfinite(start)
+                or not 15 <= seconds <= 60 or not 0 <= start <= track["length"] - seconds + .001
+                or len(pcm) != frames * 4):
             raise ValueError("Choose a valid song section.")
+        markers = []
+        for item in options.get("markers") or []:
+            try:
+                stamp = float(item.get("t") if isinstance(item, dict) else item)
+            except (TypeError, ValueError, AttributeError):
+                raise ValueError("Choose valid transition markers.")
+            if not math.isfinite(stamp) or not start + 0.3 <= stamp <= start + seconds - 0.3:
+                raise ValueError("Place transition markers inside the selected section.")
+            markers.append(round(stamp, 3))
         clips = []
         for code, motion in options["clips"].items():
             if code not in self.clips or not math.isfinite(motion):
@@ -302,6 +393,16 @@ class Project:
         framing = raw_framing if raw_framing in finishing.FRAMINGS else "auto"
         raw_fx = str(options.get("fx_intensity") or "balanced").strip().lower()
         fx_intensity = raw_fx if raw_fx in finishing.FX_INTENSITIES else "balanced"
+        raw_interp = str(options.get("interp") or "off").strip().lower()
+        if raw_interp == "4x":
+            interp_mode, interp_max_factor = "auto", 4
+        elif raw_interp in ("2x", "auto"):
+            interp_mode, interp_max_factor = "auto", 2
+        elif raw_interp == "on":
+            interp_mode, interp_max_factor = "on", 2
+        else:
+            interp_mode, interp_max_factor = "off", 2
+        interp_enabled = interp_mode == "on" or (interp_mode == "auto" and interpolate.is_available())
         note = " ".join(str(options.get("direction") or "").split())[:800]
         if not media.can_render():
             raise ValueError("FFmpeg with libx264 is required to build a timeline.")
@@ -316,17 +417,22 @@ class Project:
                               style=style, note=note, drops=track.get("drops"),
                               snares=track.get("snares"), risers=track.get("risers"),
                               sub_beats=track.get("sub_beats"), look=look,
-                              framing=framing, fx_intensity=fx_intensity)
+                              framing=framing, fx_intensity=fx_intensity, cuts=markers,
+                              interp_enabled=interp_enabled)
         resolved_look = report.get("adjustment_look") or finishing.resolve_look(
             look, style=style, brief=report.get("brief"), treatment=report.get("treatment"))
         resolved_framing = report.get("framing") or framing
+        interp_report = {}
         try:
             timeline, video, shots = render(dest, clips, plan, music, seconds,
                                             f"AnimeEditor+ • {seconds}s • {dest.name}", resolved_look,
                                             framing=resolved_framing, phrases=report.get("phrases"),
                                             drops=track.get("drops"), climax=report.get("climax"),
                                             fx_intensity=fx_intensity, tracks=report.get("tracks"),
-                                            start=start)
+                                            start=start, interp_mode=interp_mode,
+                                            interp_max_factor=interp_max_factor,
+                                            interp_cache_dir=paths.INTERP_CACHE,
+                                            interp_report=interp_report)
             verdict = review(media.ffmpeg(), video, plan, clips, report.get("tracks") or [],
                              seconds, dest, brief=report.get("brief"),
                              phrases=report.get("phrases"), treatment=report.get("treatment"),
@@ -357,6 +463,7 @@ class Project:
             "source": report["source"], "error": report["error"],
             "style": style, "look": resolved_look, "adjustment_look": resolved_look,
             "framing": resolved_framing, "fx_intensity": fx_intensity,
+            "interp": interp_report,
             "direction": note,
             "climax": report.get("climax"),
             "brief": report.get("brief"),
@@ -418,6 +525,12 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(thumb.read_bytes(), "image/jpeg")
         if route == "/preview" and self.server.project.last_video:
             return self.stream(self.server.project.last_video)
+        if route == "/songfile":
+            path = self.server.project.song_path
+            if not path or not Path(path).is_file():
+                return self.send_error(404)
+            data = Path(path).read_bytes()
+            return self.reply(data, "application/octet-stream")
         if route not in STATIC:
             return self.send_error(404)
         file, kind = STATIC[route]
@@ -425,6 +538,7 @@ class Handler(BaseHTTPRequestHandler):
         if route == "/":
             content = content.replace(b"__TOKEN__", self.server.token.encode())
             content = content.replace(b"__TOOLS__", b"yes" if media.converters() else b"no")
+            content = content.replace(b"__INTERP__", b"yes" if interpolate.is_available() else b"no")
         self.reply(content, kind)
 
     def stream(self, path):
