@@ -1,14 +1,15 @@
 """Persistent clip library: one folder per clip, with its description and embedding."""
 import copy
 import json
+import shutil
 import subprocess
 import zlib
 from pathlib import Path
 
 from .edit import Clip
 from .eye import W, H, describe, grab, motion
-from .media import check_size, ffmpeg, ffmpeg_run, ffmpeg_stream_frames, prepare
-from .paths import LIBRARY
+from .media import VIDEO, check_size, ffmpeg, ffmpeg_run, ffmpeg_stream_frames, prepare
+from .paths import FOOTAGE, LIBRARY, ROOT
 
 _INDEX_CACHE = {}
 
@@ -490,3 +491,210 @@ def lookup(path, root=None):
     if path.is_file():
         return find_fingerprint(catalog, fingerprint(path))
     return None
+
+
+def safe_ident(ident):
+    text = str(ident or "")
+    return bool(text) and text not in {".", ".."} and "/" not in text and "\\" not in text and Path(text).name == text
+
+
+def under(path, root):
+    try:
+        Path(path).resolve().relative_to(Path(root).resolve())
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def group_label(entry, footage=None):
+    """Folder name used to group clips in the editor."""
+    footage = Path(footage or FOOTAGE)
+    for path in entry_paths(entry or {}):
+        try:
+            relative = path.resolve().relative_to(footage.resolve())
+        except (OSError, ValueError):
+            continue
+        if relative.parts:
+            return relative.parts[0]
+    label = str((entry or {}).get("set") or "").strip()
+    if label:
+        return label
+    source = Path((entry or {}).get("source") or "")
+    parts = [part.lower() for part in source.parts]
+    if source.parent.name.lower() == "media" or (
+            "media" in parts and ({"work", "_work"} & set(parts))):
+        return "Uploads"
+    return source.parent.name or "Clips"
+
+
+def _owned_roots(owned):
+    roots = []
+    for item in owned or ():
+        if not item:
+            continue
+        path = Path(item)
+        if path not in roots:
+            roots.append(path)
+    return roots
+
+
+def _is_owned(path, roots):
+    return any(under(path, root) for root in roots)
+
+
+def _sidecar(path):
+    path = Path(path)
+    if path.suffix.lower() not in VIDEO:
+        return None
+    sidecar = path.with_suffix(".json")
+    if sidecar.name.lower() == "manifest.json":
+        return None
+    return sidecar
+
+
+def _drop_manifest(folder, names):
+    path = Path(folder) / "manifest.json"
+    if not path.is_file() or not names:
+        return
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return
+    clips = data.get("clips")
+    if not isinstance(clips, list):
+        return
+    kept = [item for item in clips if not (isinstance(item, dict) and item.get("file") in names)]
+    if len(kept) == len(clips):
+        return
+    data["clips"] = kept
+    data["count"] = len(kept)
+    path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+
+
+def _footage_matches(footage, mark):
+    found = []
+    footage = Path(footage) if footage else None
+    if not mark or not footage or not footage.is_dir():
+        return found
+    for path in footage.rglob("*"):
+        if not path.is_file() or path.suffix.lower() not in VIDEO:
+            continue
+        try:
+            if fingerprint(path) == mark:
+                found.append(path)
+        except OSError:
+            continue
+    return found
+
+
+def forget(root, ident, owned=None, footage=None, extra=None):
+    """Remove a clip from the library and delete every owned file that belongs to it.
+
+    Source videos outside the owned roots are left in place. Library caches,
+    converted copies, Sakuga sidecars, and owned footage or upload copies are
+    removed so a later load cannot revive a half-deleted clip.
+    """
+    root = Path(root)
+    ident = str(ident or "")
+    if not safe_ident(ident):
+        raise ValueError("That clip cannot be deleted.")
+    catalog = load(root)
+    entry = catalog["clips"].get(ident)
+    if not entry:
+        raise ValueError("That clip is not in the library.")
+    roots = _owned_roots(owned or (ROOT,))
+    footage = Path(footage) if footage else None
+    if footage and not _is_owned(footage, roots):
+        footage = None
+    deleted, kept = [], []
+    seen = set()
+
+    def remember_path(path):
+        path = Path(path)
+        key = str(path)
+        if key in seen:
+            return None
+        seen.add(key)
+        return path
+
+    candidates = list(entry_paths(entry))
+    for item in extra or ():
+        if item:
+            candidates.append(Path(item))
+    mark = entry.get("fingerprint")
+    if not mark:
+        for path in candidates:
+            if path.is_file():
+                try:
+                    mark = fingerprint(path)
+                    break
+                except OSError:
+                    continue
+    candidates.extend(_footage_matches(footage, mark))
+    thumbs = []
+    thumb = Path(entry.get("thumb") or "")
+    if thumb.name:
+        thumbs.append(thumb)
+
+    manifest_names = {}
+    targets = []
+    for path in candidates:
+        path = remember_path(path)
+        if path is None:
+            continue
+        targets.append(path)
+        sidecar = _sidecar(path)
+        if sidecar:
+            targets.append(sidecar)
+    for target in targets:
+        target = remember_path(target) if str(target) not in seen else target
+        if not target.exists():
+            continue
+        owned_file = _is_owned(target, roots) or (footage and under(target, footage))
+        if owned_file:
+            try:
+                if target.is_file():
+                    target.unlink()
+                    deleted.append(str(target))
+                    if target.suffix.lower() in VIDEO:
+                        manifest_names.setdefault(target.parent, set()).add(target.name)
+            except OSError as exc:
+                raise ValueError(f"Could not delete {target.name}.") from exc
+        elif target.suffix.lower() in VIDEO:
+            kept.append(str(target))
+
+    cache = root / ident
+    if cache.is_dir() and under(cache, root):
+        shutil.rmtree(cache)
+        deleted.append(str(cache))
+
+    remaining = {item.get("id"): item for item in catalog["clips"].values() if item.get("id") != ident}
+    for thumb_path in thumbs:
+        if not thumb_path.is_file() or not under(thumb_path, root):
+            continue
+        claimed = False
+        for other in remaining.values():
+            other_thumb = Path(other.get("thumb") or "")
+            try:
+                if other_thumb.resolve() == thumb_path.resolve():
+                    claimed = True
+                    break
+            except OSError:
+                continue
+        if claimed:
+            continue
+        try:
+            thumb_path.unlink()
+            deleted.append(str(thumb_path))
+        except OSError:
+            pass
+        parent = thumb_path.parent
+        if parent.is_dir() and under(parent, root) and parent.name not in remaining and parent != root:
+            if not any(parent.iterdir()):
+                parent.rmdir()
+
+    catalog["clips"].pop(ident, None)
+    save(root, catalog)
+    for folder, names in manifest_names.items():
+        _drop_manifest(folder, names)
+    return {"id": ident, "name": entry.get("name") or ident, "deleted": deleted, "kept": kept}

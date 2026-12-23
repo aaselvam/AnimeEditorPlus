@@ -9,11 +9,11 @@ Node is optional. The Python tests do not need a browser, Resolve, or a playable
 
 ## `tests/test_pipeline.py`
 
-Contract tests for beat grids, clip assembly, XML, handle cards, flow scoring, director tools, embeddings helpers, and ready-clip loading. MP4 fixtures carry metadata only. They are not playable.
+Contract tests for beat grids, clip assembly, XML, handle cards, flow scoring, director tools, embeddings helpers, ready-clip loading, and clip deletion. MP4 fixtures carry metadata only. They are not playable.
 
 ## `tests/test_companion.py`
 
-In-memory HTTP handler tests: session token, host check, static files, and rejected Sakuga tags. Render is patched off.
+In-memory HTTP handler tests: session token, host check, static files, clip deletion, and rejected Sakuga tags. Render is patched off.
 
 ## `tests/test_limits.py`
 
@@ -21,7 +21,7 @@ Checks that FFmpeg arguments hide the GPU and cap threads, that `ffprobe` argume
 
 ## `tests/interface.test.js`
 
-Browser-side checks for duration, highlight, start time, footage gate, and stereo selection.
+Browser-side checks for duration, highlight, start time, footage gate, clip selection controls, and stereo selection.
 
 ## What the tests do not cover
 

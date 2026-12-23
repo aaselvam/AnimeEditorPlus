@@ -71,6 +71,20 @@ class Project:
         self.library = self.master / "library"
         self.idents = set()
         self.labels = set()
+        self.entries = {}
+
+    def footage_root(self):
+        master = Path(self.master).resolve()
+        if master == paths.ROOT.resolve():
+            return paths.FOOTAGE
+        return master / "footage"
+
+    def rebuild_known(self):
+        self.idents = set()
+        self.labels = set()
+        for code, clip in self.clips.items():
+            entry = self.entries.get(code) or {}
+            self.remember(entry.get("name") or Path(clip.path).name, clip, entry)
 
     def analyze(self, raw):
         samples = array("f", raw)
@@ -110,11 +124,14 @@ class Project:
         if thumb and thumb.is_file():
             self.thumbs[code] = thumb
         self.remember(name, clip, entry)
+        self.entries[code] = entry
         row = {"id": code, "name": name, "width": clip.width, "height": clip.height,
                "seconds": clip.frames / clip.fps, "fps": round(clip.fps, 3),
                "description": entry.get("description", ""),
                "motion": entry.get("motion", 0),
-               "thumb": f"/thumb/{code}" if code in self.thumbs else ""}
+               "thumb": f"/thumb/{code}" if code in self.thumbs else "",
+               "library": entry.get("id") or "",
+               "folder": library.group_label(entry, self.footage_root()) if entry else "Uploads"}
         if entry.get("reused"):
             row["cached"] = True
         return row
@@ -185,6 +202,39 @@ class Project:
             issues.append("No described clips are in the library yet.")
         return {"folder": "library", "clips": found, "issues": issues, "skipped": skipped}
 
+    def delete_clips(self, ids):
+        """Drop loaded clips and erase their owned files, library caches, and sidecars."""
+        if not isinstance(ids, list) or not ids:
+            raise ValueError("Choose clips to delete.")
+        deleted, kept, missing = [], [], []
+        for code in ids:
+            code = str(code)
+            clip = self.clips.get(code)
+            if clip is None:
+                missing.append(code)
+                continue
+            entry = self.entries.get(code) or library.lookup(clip.path, self.library) or {}
+            ident = entry.get("id")
+            self.clips.pop(code, None)
+            self.thumbs.pop(code, None)
+            self.entries.pop(code, None)
+            if ident:
+                result = library.forget(
+                    self.library, ident, owned=(self.master, self.directory),
+                    footage=self.footage_root(), extra=(clip.path,))
+                kept.extend(result.get("kept") or [])
+                deleted.append({"id": code, "name": result.get("name") or Path(clip.path).name,
+                                "library": ident})
+            else:
+                path = Path(clip.path)
+                if path.is_file() and library.under(path, self.master):
+                    path.unlink()
+                deleted.append({"id": code, "name": Path(clip.path).name, "library": ""})
+        self.rebuild_known()
+        if not deleted:
+            raise ValueError("Those clips are not loaded.")
+        return {"deleted": deleted, "kept": kept, "missing": missing}
+
     def action(self, route, data):
         if route == "/folder" and self.last_export:
             os.startfile(str(self.last_video.parent if self.last_video else self.last_export.parent))
@@ -198,6 +248,8 @@ class Project:
             return self.load_ready()
         if route == "/sakuga":
             return self.download_sakuga(data)
+        if route == "/delete":
+            return self.delete_clips(data.get("ids"))
         raise ValueError("Unknown operation.")
 
     def download_sakuga(self, data):

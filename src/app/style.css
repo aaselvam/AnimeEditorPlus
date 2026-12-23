@@ -28,6 +28,8 @@ button:disabled, input:disabled { cursor: not-allowed; opacity: .5 }
 button.ghost { border: 0; background: transparent; padding-inline: 9px; color: #51586f }
 button.primary { background: var(--accent); color: white; border: none; min-height: 44px; padding-inline: 20px }
 button.primary:not(:disabled):hover { color: white; background: #4433bd }
+button.danger { background: #9b2c2c; color: white; border: none }
+button.danger:not(:disabled):hover { color: white; background: #7f1d1d; border-color: #7f1d1d }
 button.soft { background: #f0eeff; color: #4835be; border: none; padding-inline: 20px }
 svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; flex: none }
 .wrap { width: min(1160px, 92%); margin-inline: auto }
@@ -111,12 +113,23 @@ progress::-webkit-progress-value { background: var(--accent); border-radius: 6px
 footer { padding: 18px 0 36px; font-size: 13px }
 #results { margin: 14px 0; padding: 12px; border-radius: 12px; background: #f6f6fd }
 #hits { max-height: 320px; overflow: auto }
+.clip-tools { display: grid; gap: 10px; margin-top: 16px; padding: 12px; border: 1px solid var(--line); border-radius: 12px; background: #fafbfe }
+.clip-tools input[type=search] { width: 100% }
+.clip-tools .inline { justify-content: flex-start; flex-wrap: wrap }
 #clips:not(:empty) { margin-top: 18px }
+.folder { border: 1px solid var(--line); border-radius: 12px; margin-top: 12px; overflow: hidden }
+.folder-head { display: flex; gap: 10px; align-items: center; padding: 10px 12px; background: #f6f7fb; flex-wrap: wrap }
+.folder-head label { display: flex; gap: 8px; align-items: center; flex: 1; min-width: 0; cursor: pointer }
+.folder-head strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+.folder-head small { font-weight: 500 }
+.folder-body { padding: 0 12px }
+.folder.collapsed .folder-body { display: none }
 .clip { gap: 12px; padding: 12px 0; border-top: 1px solid var(--line); font-size: 14px }
 .clip label { flex: 1; cursor: pointer; min-width: 0 }
 .clip img { border-radius: 6px; width: 84px; aspect-ratio: 16/9; object-fit: contain; background: #191c35 }
-.clip input[type=checkbox] { width: 18px; min-height: 18px; height: 18px; margin: 0; flex: none; cursor: pointer }
+.clip input[type=checkbox], .folder-head input[type=checkbox] { width: 18px; min-height: 18px; height: 18px; margin: 0; flex: none; cursor: pointer }
 .clip p { font-size: 13px }
+.clip .danger, .folder-head .danger { min-height: 34px; padding: 6px 10px; font-size: 13px }
 .issues { margin-top: 16px; background: #fff4eb; padding: 12px; border-radius: 10px; color: #8d4015; font-size: 14px; overflow-wrap: anywhere }
 .issues ul { margin: 0; padding: 0 0 0 16px }
 dialog { width: min(460px, 94vw); color: inherit; box-shadow: 0 24px 80px #15153424 }

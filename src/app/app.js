@@ -4,8 +4,10 @@ const $ = id => document.getElementById(id);
 const config = document.documentElement.dataset;
 const tools = config.tools === "yes";
 const clips = new Map();
+const collapsedFolders = new Set();
 let busy = false, track = null, buffer = null, bars = [];
 let duration = 30, start = 0, context, playing, playTime = 0, automaticStart = true;
+let pendingDelete = [];
 
 async function api(route, data, headers = {}) {
   const binary = data instanceof Blob || ArrayBuffer.isView(data);
@@ -58,6 +60,11 @@ function update() {
   const frames = selected.reduce((sum, c) => sum + Math.floor(c.seconds * 24 + 1e-6), 0);
   $("count").textContent = selected.length;
   $("empty").hidden = clips.size > 0;
+  $("clipTools").hidden = clips.size === 0;
+  $("clipSummary").textContent = clips.size ? `${selected.length} of ${clips.size} selected` : "";
+  $("deleteSelected").disabled = selected.length === 0;
+  $("selectAll").disabled = clips.size === 0;
+  $("selectNone").disabled = selected.length === 0;
   $("seconds").textContent = `${duration} s`;
   $("total").textContent = `${Math.floor(frames / 2.4 + 1e-6) / 10} / ${duration} s`;
   $("meter").max = duration;
@@ -325,6 +332,27 @@ $("player").onclose = () => {
   $("video").load();
 };
 
+function clipQuery() {
+  return ($("clipFilter").value || "").trim().toLowerCase();
+}
+
+function clipVisible(clip) {
+  const query = clipQuery();
+  if (!query) return true;
+  return `${clip.name} ${clip.folder || ""} ${clip.description || ""}`.toLowerCase().includes(query);
+}
+
+function groupedClips() {
+  const groups = new Map();
+  for (const clip of clips.values()) {
+    if (!clipVisible(clip)) continue;
+    const folder = clip.folder || "Clips";
+    if (!groups.has(folder)) groups.set(folder, []);
+    groups.get(folder).push(clip);
+  }
+  return [...groups.entries()].sort((a, b) => a[0].localeCompare(b[0]));
+}
+
 function clipRow(clip) {
   const row = element("div"), label = element("label"), info = element("div");
   row.className = "clip";
@@ -332,7 +360,7 @@ function clipRow(clip) {
   check.type = "checkbox";
   check.checked = clip.selected;
   check.value = clip.id;
-  check.onchange = () => { clip.selected = check.checked; update(); };
+  check.onchange = () => { clip.selected = check.checked; update(); renderClips(); };
   label.append(check);
   if (clip.thumbnail || clip.thumb) {
     const img = element("img");
@@ -347,8 +375,78 @@ function clipRow(clip) {
   const play = element("button", "Preview");
   play.disabled = !!clip.unavailable;
   play.onclick = () => preview(clip.name, `/media/${clip.id}`);
-  row.append(label, play);
+  const remove = element("button", "Delete");
+  remove.className = "danger";
+  remove.onclick = () => askDelete([clip.id], `Delete “${clip.name}” and all of its saved data?`);
+  row.append(label, play, remove);
   return row;
+}
+
+function folderBlock(name, items) {
+  const block = element("section"), head = element("div"), body = element("div");
+  const label = element("label"), check = element("input"), title = element("strong", name);
+  const count = element("small");
+  const toggle = element("button", collapsedFolders.has(name) ? "Show" : "Hide");
+  const remove = element("button", "Delete folder");
+  block.className = "folder" + (collapsedFolders.has(name) ? " collapsed" : "");
+  head.className = "folder-head";
+  body.className = "folder-body";
+  check.type = "checkbox";
+  const selected = items.filter(clip => clip.selected).length;
+  check.checked = selected === items.length && items.length > 0;
+  check.indeterminate = selected > 0 && selected < items.length;
+  check.onchange = () => {
+    for (const clip of items) clip.selected = check.checked;
+    update();
+    renderClips();
+  };
+  count.textContent = `${selected}/${items.length}`;
+  toggle.className = "ghost";
+  toggle.onclick = () => {
+    if (collapsedFolders.has(name)) collapsedFolders.delete(name);
+    else collapsedFolders.add(name);
+    renderClips();
+  };
+  remove.className = "danger";
+  remove.onclick = () => askDelete(items.map(clip => clip.id),
+    `Delete ${items.length} clip${items.length === 1 ? "" : "s"} in “${name}” and all of their saved data?`);
+  label.append(check, title, count);
+  head.append(label, toggle, remove);
+  for (const clip of items) body.append(clipRow(clip));
+  block.append(head, body);
+  return block;
+}
+
+function renderClips() {
+  const box = $("clips");
+  box.replaceChildren();
+  for (const [name, items] of groupedClips()) box.append(folderBlock(name, items));
+}
+
+function askDelete(ids, summary) {
+  pendingDelete = ids.filter(id => clips.has(id));
+  if (!pendingDelete.length) return;
+  $("deleteSummary").textContent = summary;
+  $("confirmDelete").showModal();
+}
+
+async function deletePending() {
+  const ids = pendingDelete.slice();
+  pendingDelete = [];
+  $("confirmDelete").close();
+  if (!ids.length) return;
+  let deleted = 0, kept = 0;
+  await task(ids.length === 1 ? "Deleting clip and saved data…" : `Deleting ${ids.length} clips and saved data…`, async () => {
+    const result = await api("/delete", {ids});
+    for (const item of result.deleted || []) clips.delete(item.id);
+    if ($("player").open) $("player").close();
+    renderClips();
+    deleted = (result.deleted || []).length;
+    kept = (result.kept || []).length;
+  });
+  if (!deleted) return;
+  if (kept) notice(`Deleted ${deleted} clip${deleted === 1 ? "" : "s"}. ${kept} original file${kept === 1 ? " was" : "s were"} outside the project and left in place.`);
+  else notice(`Deleted ${deleted} clip${deleted === 1 ? "" : "s"} and saved data.`);
 }
 
 function issue(text) {
@@ -365,8 +463,9 @@ async function addClip(clip, progress) {
   // A readable container alone doesn't guarantee the frames can be decoded.
   // Keep unpreviewable footage opt-in so it cannot silently spoil the edit.
   clip.selected = !clip.unavailable;
+  clip.folder = clip.folder || "Clips";
   clips.set(clip.id, clip);
-  $("clips").append(clipRow(clip));
+  renderClips();
   update();
 }
 
@@ -452,6 +551,23 @@ $("sakugaGo").onclick = () => {
     else if (added) notice(`Added ${added} Sakugabooru clip${added === 1 ? "" : "s"}.`);
   });
 };
+$("selectAll").onclick = () => {
+  for (const clip of clips.values()) if (clipVisible(clip)) clip.selected = true;
+  renderClips();
+  update();
+};
+$("selectNone").onclick = () => {
+  for (const clip of clips.values()) if (clipVisible(clip)) clip.selected = false;
+  renderClips();
+  update();
+};
+$("deleteSelected").onclick = () => {
+  const ids = [...clips.values()].filter(clip => clip.selected).map(clip => clip.id);
+  askDelete(ids, `Delete ${ids.length} selected clip${ids.length === 1 ? "" : "s"} and all of their saved data?`);
+};
+$("clipFilter").oninput = () => renderClips();
+$("deleteCancel").onclick = () => { pendingDelete = []; $("confirmDelete").close(); };
+$("deleteGo").onclick = () => deletePending();
 $("lowRes").onchange = () => {
   $("resNote").textContent = $("lowRes").checked ? "Low-res clips allowed · upscaled to 1080p" :
     "720p minimum · 1080p preferred";

@@ -8,6 +8,8 @@ from types import SimpleNamespace
 
 from unittest.mock import patch
 
+from pathlib import Path
+
 from run import Handler, Project, ROOT
 from src.editor import media
 from test_pipeline import clicks, mp4
@@ -53,6 +55,7 @@ class CompanionTest(unittest.TestCase):
         video = mp4()
         clip = self.request("/clip", video, {"X-Name": "Sample%20clip.mp4"})
         self.assertEqual(clip["name"], "Sample clip.mp4")
+        self.assertEqual(clip["folder"], "Uploads")
         preview = self.request("/media/" + clip["id"], headers={"Range": "bytes=5-30"}, expected=206)
         self.assertEqual(preview, video[5:31])
         options = {"track": analysis["id"], "start": 0, "duration": 15,
@@ -81,6 +84,17 @@ class CompanionTest(unittest.TestCase):
         self.assertEqual(result["shots"], 1)
         self.assertEqual(result["punches"], 0)
         self.assertTrue(self.server.project.last_export.is_file())
+
+    def test_delete_loaded_clip_clears_media_and_library(self):
+        clip = self.request("/clip", mp4(), {"X-Name": "Drop%20me.mp4"})
+        ident = clip["library"]
+        library_dir = Path(self.server.project.library) / ident
+        self.assertTrue(library_dir.is_dir())
+        result = self.request("/delete", json.dumps({"ids": [clip["id"]]}).encode())
+        self.assertEqual(result["deleted"][0]["id"], clip["id"])
+        self.assertFalse(library_dir.exists())
+        self.request("/media/" + clip["id"], expected=404)
+        self.assertEqual(self.server.project.clips, {})
 
     def test_sakuga_tags_are_checked_before_download(self):
         result = self.request("/sakuga", json.dumps({"tags": "../etc", "count": 50}).encode(), expected=400)

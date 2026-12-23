@@ -243,6 +243,67 @@ class ProjectTest(unittest.TestCase):
         self.assertTrue(any("unfinished" in item for item in listed["issues"]))
         self.assertTrue(any("missing file" in item for item in listed["issues"]))
 
+    def test_delete_clip_removes_owned_files_and_library_caches(self):
+        footage = self.folder / "footage" / "sakuga"
+        footage.mkdir(parents=True)
+        source = footage / "12.mp4"
+        source.write_bytes(mp4(1280, 720))
+        sidecar = footage / "12.json"
+        sidecar.write_text(json.dumps({"id": 12, "tags": "animated"}), encoding="utf-8")
+        (footage / "manifest.json").write_text(json.dumps({
+            "query": "sakuga", "count": 1, "clips": [{"id": 12, "file": "12.mp4"}]
+        }), encoding="utf-8")
+        scanned = self.project.scan(footage)
+        self.assertEqual(len(scanned["clips"]), 1)
+        self.assertEqual(scanned["clips"][0]["folder"], "sakuga")
+        code = scanned["clips"][0]["id"]
+        ident = scanned["clips"][0]["library"]
+        cache = self.project.library / ident
+        for name in ("handles.json", "motion.json", "story.json", "embed.json"):
+            (cache / name).write_text("{}", encoding="utf-8")
+        result = self.project.delete_clips([code])
+        self.assertEqual([item["id"] for item in result["deleted"]], [code])
+        self.assertEqual(result["kept"], [])
+        self.assertFalse(source.exists())
+        self.assertFalse(sidecar.exists())
+        self.assertFalse(cache.exists())
+        self.assertNotIn(ident, library.load(self.project.library)["clips"])
+        manifest = json.loads((footage / "manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest["clips"], [])
+        self.assertEqual(self.project.clips, {})
+        ready = self.project.load_ready()
+        self.assertEqual(ready["clips"], [])
+        with self.assertRaisesRegex(ValueError, "No videos"):
+            self.project.scan(footage)
+
+    def test_delete_keeps_original_files_outside_the_project(self):
+        outside = tempfile.TemporaryDirectory()
+        self.addCleanup(outside.cleanup)
+        folder = Path(outside.name)
+        source = folder / "keep.mp4"
+        source.write_bytes(mp4(1280, 720, tag=9))
+        scanned = self.project.scan(folder)
+        code = scanned["clips"][0]["id"]
+        ident = scanned["clips"][0]["library"]
+        result = self.project.delete_clips([code])
+        self.assertTrue(source.is_file())
+        self.assertEqual([Path(item) for item in result["kept"]], [source])
+        self.assertFalse((self.project.library / ident).exists())
+        self.assertNotIn(ident, library.load(self.project.library)["clips"])
+
+    def test_delete_removes_matching_footage_copies(self):
+        footage = self.folder / "footage" / "swords"
+        footage.mkdir(parents=True)
+        copy = footage / "same.mp4"
+        payload = mp4(1280, 720, tag=11)
+        copy.write_bytes(payload)
+        uploaded = self.project.add("same.mp4", lambda path: path.write_bytes(payload))
+        self.assertEqual(uploaded["folder"], "Uploads")
+        result = self.project.delete_clips([uploaded["id"]])
+        self.assertEqual(result["kept"], [])
+        self.assertFalse(copy.exists())
+        self.assertFalse(any(self.folder.rglob("*.mp4")))
+
     def test_action_description(self):
         clip = Clip(self.folder / "a.mp4", 852, 480, 48, 24)
         look = {"r": 80, "g": 70, "b": 60, "y": 72, "cx": 0.5, "cy": 0.5, "contrast": 44}
