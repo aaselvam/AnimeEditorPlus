@@ -43,6 +43,7 @@ test("duration, highlight, editable start, footage gate and stereo selection", (
   assert.ok(read("index.html").includes('id="selectNone"'));
   assert.ok(read("index.html").includes('id="deleteSelected"'));
   assert.ok(read("index.html").includes('id="clipFilter"'));
+  assert.ok(read("index.html").includes('id="lowRes" checked'));
   assert.ok(read("app.js").includes("fx_intensity"));
   assert.ok(read("app.js").includes("/delete"));
   evaluate(`

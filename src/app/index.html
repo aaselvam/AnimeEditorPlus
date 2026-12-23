@@ -55,7 +55,7 @@
             <input type="file" id="local" accept="video/*,.mkv,.mov" multiple hidden>
           </div>
           <div class="row options">
-            <label class="toggle"><input type="checkbox" id="lowRes"> Allow low-res clips <small>(under 720p)</small></label>
+            <label class="toggle"><input type="checkbox" id="lowRes" checked> Allow low-res clips <small>(under 720p)</small></label>
             <small id="folderPath"></small>
           </div>
           <div class="clip-tools" id="clipTools" hidden>
@@ -70,7 +70,7 @@
           <div id="empty"><svg><use href="#film"/></svg><strong>Add footage to your edit</strong>
             <p>Load ready clips to use described clips with a playable file.<br>
               Choose a folder only for new footage, or download a Sakugabooru batch.<br>
-              <span id="resNote">720p minimum · 1080p preferred</span></p></div>
+              <span id="resNote">Low-res clips allowed · upscaled to 1080p</span></p></div>
           <div id="clips"></div>
           <div class="issues" hidden><div class="row"><strong>Skipped files</strong><button class="ghost" id="clearIssues">Dismiss</button></div><ul id="issues"></ul></div>
         </section>

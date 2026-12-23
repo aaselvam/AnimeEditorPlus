@@ -31,7 +31,7 @@ Upload limits: 2 GB per clip, 20 minutes of analysis PCM, 60 seconds of export P
 
 1. Choose a song. The page downmixes to 12 kHz mono and posts `/analyze`.
 2. Pick duration and start, or Find highlight.
-3. Load ready clips, choose a folder, add files, or download Sakuga. The list is grouped by footage folder, with select all, select none, and a filter.
+3. Load ready clips, choose a folder, add files, or download Sakuga. **Allow low-res clips** starts on. The list is grouped by footage folder, with select all, select none, and a filter.
 4. Delete a clip, a folder, or the current selection to erase that clip’s owned files and library caches.
 5. Choose style, look, framing, FX intensity, and an optional director note.
 6. Build timeline. The page posts the selected stereo section and the edit options.

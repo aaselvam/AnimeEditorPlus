@@ -572,6 +572,7 @@ $("lowRes").onchange = () => {
   $("resNote").textContent = $("lowRes").checked ? "Low-res clips allowed · upscaled to 1080p" :
     "720p minimum · 1080p preferred";
 };
+$("lowRes").onchange();
 $("local").onchange = e => { importClips([...e.target.files]); e.target.value = ""; };
 $("clearIssues").onclick = () => {
   $("issues").replaceChildren();
