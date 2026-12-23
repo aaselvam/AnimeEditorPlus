@@ -1,9 +1,10 @@
 """Look at join frames and score whether two shots share motion, color, and framing."""
 import math
+import subprocess
 from operator import sub as _sub
 from pathlib import Path
 
-from .media import ffmpeg_run
+from .media import ffmpeg_run, inspect_mp4
 
 W, H = 32, 18
 SCALE_W, SCALE_H = 64, 36
@@ -604,8 +605,59 @@ def join_score(left, right):
     return color + framing + scale + direction + energy
 
 
+def _clip_seconds(path):
+    try:
+        clip = inspect_mp4(path)
+        if clip.fps:
+            return clip.frames / clip.fps
+    except (OSError, ValueError, TypeError, ZeroDivisionError):
+        return None
+    return None
+
+
+def _still_ready(dest):
+    dest = Path(dest)
+    try:
+        return dest.is_file() and dest.stat().st_size > 0
+    except OSError:
+        return False
+
+
 def still(ffmpeg, path, when, dest):
-    ffmpeg_run(
-        [str(ffmpeg), "-nostdin", "-y", "-v", "error", "-ss", f"{max(0, when):.3f}",
-         "-i", str(path), "-frames:v", "1", "-update", "1", str(dest)],
-        check=True, timeout=30)
+    """Grab one JPEG. Fast input seeks near EOF can exit 0 without writing a file."""
+    dest = Path(dest)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    when = max(0.0, float(when or 0))
+    seconds = _clip_seconds(path)
+    if seconds:
+        when = min(when, max(0.0, seconds - 0.05))
+    attempts = (
+        (when, False),
+        (when, True),
+        (max(0.0, when - 0.08), True),
+        (max(0.0, when - 0.20), True),
+        (0.0, True),
+    )
+    last_error = None
+    seen = set()
+    for stamp, accurate in attempts:
+        key = (round(stamp, 3), accurate)
+        if key in seen:
+            continue
+        seen.add(key)
+        dest.unlink(missing_ok=True)
+        args = [str(ffmpeg), "-nostdin", "-y", "-v", "error"]
+        if accurate:
+            args += ["-i", str(path), "-ss", f"{stamp:.3f}"]
+        else:
+            args += ["-ss", f"{stamp:.3f}", "-i", str(path)]
+        args += ["-frames:v", "1", "-update", "1", str(dest)]
+        try:
+            ffmpeg_run(args, check=True, timeout=30)
+        except (OSError, subprocess.SubprocessError) as exc:
+            last_error = exc
+            continue
+        if _still_ready(dest):
+            return dest
+    dest.unlink(missing_ok=True)
+    raise ValueError(f"Could not grab a still from {Path(path).name}.") from last_error

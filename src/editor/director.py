@@ -2609,14 +2609,20 @@ def _sequence_sheets(ffmpeg, clips, sequences, work):
         plan = sequence["plan"]
         for join in range(min(4, len(plan) - 1)):
             left, right = plan[join], plan[join + 1]
+            left_clip = clips[left["excerpt"]["clip"] - 1]
+            right_clip = clips[right["excerpt"]["clip"] - 1]
+            left_end = left_clip.frames / left_clip.fps if left_clip.fps else 0
             out_t = left["excerpt"]["start"] + float(left["excerpt"].get("dur") or 0) - 0.04
             in_t = right["excerpt"]["start"] + 0.04
+            if left_end:
+                out_t = min(out_t, max(0.0, left_end - 0.05))
             out_path = folder / f"s{index}-j{join}-out.jpg"
             in_path = folder / f"s{index}-j{join}-in.jpg"
             try:
-                still(ffmpeg, clips[left["excerpt"]["clip"] - 1].path, max(0, out_t), out_path)
-                still(ffmpeg, clips[right["excerpt"]["clip"] - 1].path, max(0, in_t), in_path)
-                frames.extend([out_path, in_path])
+                still(ffmpeg, left_clip.path, max(0, out_t), out_path)
+                still(ffmpeg, right_clip.path, max(0, in_t), in_path)
+                if out_path.is_file() and in_path.is_file():
+                    frames.extend([out_path, in_path])
             except Exception:
                 continue
         if not frames:

@@ -9,9 +9,10 @@ from pathlib import Path
 from .edit import Clip
 from .eye import W, H, describe, grab, motion
 from .media import VIDEO, check_size, ffmpeg, ffmpeg_run, ffmpeg_stream_frames, prepare
-from .paths import FOOTAGE, LIBRARY, ROOT
+from .paths import FOOTAGE, LIBRARY, ROOT, UPLOADS
 
 _INDEX_CACHE = {}
+_FOOTAGE_MARKS = {}
 
 DEFAULT = LIBRARY
 SCHEMA = 4
@@ -200,16 +201,52 @@ def ready(root=None):
     return [entry for entry in load(root)["clips"].values() if is_ready(root, entry)]
 
 
-def ready_report(root=None):
+def _entry_rank(entry, footage=None, root=None):
+    source = Path((entry or {}).get("source") or "")
+    footage_hit = 0
+    try:
+        footage_hit = 1 if footage and source.is_file() and under(source, footage) else 0
+    except OSError:
+        footage_hit = 0
+    playable = 1 if media_path(entry) else 0
+    described = 1 if (entry or {}).get("description") else 0
+    caches = 0
+    if root and (entry or {}).get("id"):
+        folder = Path(root) / entry["id"]
+        for name in ("describe.json", "handles.json", "motion.json", "story.json", "embed.json"):
+            if (folder / name).is_file():
+                caches += 1
+    return (footage_hit, playable, described, caches)
+
+
+def ready_report(root=None, footage=None):
     """Playable described clips, plus a reason for each clip that was left out."""
     root = Path(root or DEFAULT)
+    footage = Path(footage) if footage else None
     found, skipped = [], []
+    chosen = {}
+    leftovers = []
     for entry in load(root)["clips"].values():
+        mark = entry.get("fingerprint")
+        if not mark:
+            leftovers.append(entry)
+            continue
+        current = chosen.get(mark)
+        if current is None or _entry_rank(entry, footage, root) > _entry_rank(current, footage, root):
+            if current is not None:
+                leftovers.append(current)
+            chosen[mark] = entry
+        else:
+            leftovers.append(entry)
+    for entry in list(chosen.values()) + leftovers:
         reason = skip_reason(root, entry)
         if reason:
             skipped.append(reason)
-        else:
-            found.append(entry)
+            continue
+        mark = entry.get("fingerprint")
+        if mark and chosen.get(mark) is not entry:
+            continue
+        found.append(entry)
     return found, skipped
 
 
@@ -506,6 +543,234 @@ def under(path, root):
         return False
 
 
+def _footage_stamp(footage):
+    latest = 0
+    count = 0
+    total = 0
+    footage = Path(footage)
+    if not footage.is_dir():
+        return (0, 0, 0)
+    for path in footage.rglob("*"):
+        if not path.is_file() or path.suffix.lower() not in VIDEO:
+            continue
+        try:
+            info = path.stat()
+        except OSError:
+            continue
+        latest = max(latest, info.st_mtime_ns)
+        count += 1
+        total += info.st_size
+    return (count, total, latest)
+
+
+def footage_marks(footage=None):
+    """Fingerprint every clip under footage/, preferring original names over hashed copies."""
+    footage = Path(footage or FOOTAGE)
+    key = str(footage.resolve()) if footage.exists() else str(footage)
+    stamp = _footage_stamp(footage)
+    cached = _FOOTAGE_MARKS.get(key)
+    if cached and cached[0] == stamp:
+        return cached[1]
+    found = {}
+    if footage.is_dir():
+        for path in footage.rglob("*"):
+            if not path.is_file() or path.suffix.lower() not in VIDEO:
+                continue
+            try:
+                mark = fingerprint(path)
+            except OSError:
+                continue
+            current = found.get(mark)
+            if current is None or (hashed_name(current.name) and not hashed_name(path.name)):
+                found[mark] = path
+    _FOOTAGE_MARKS[key] = (stamp, found)
+    return found
+
+
+def find_footage(path, footage=None):
+    path = Path(path)
+    if not path.is_file():
+        return None
+    try:
+        mark = fingerprint(path)
+    except OSError:
+        return None
+    match = footage_marks(footage).get(mark)
+    return match if match and match.is_file() else None
+
+
+def footage_match_entry(entry, footage=None):
+    footage = Path(footage or FOOTAGE)
+    marks = footage_marks(footage)
+    stored = (entry or {}).get("fingerprint")
+    if stored and stored in marks and marks[stored].is_file():
+        return marks[stored]
+    for path in entry_paths(entry or {}):
+        if not path.is_file():
+            continue
+        try:
+            match = marks.get(fingerprint(path))
+        except OSError:
+            continue
+        if match and match.is_file():
+            return match
+    return None
+
+
+def _retarget(entry, new_path):
+    new_path = Path(new_path).resolve()
+    old_source = Path(entry.get("source") or "")
+    old_prepared = Path(entry.get("prepared") or "")
+    aliases = [str(Path(item).resolve()) for item in entry.get("aliases") or [] if item]
+    for item in (old_source, old_prepared, new_path):
+        try:
+            resolved = str(Path(item).resolve())
+        except OSError:
+            continue
+        if resolved and resolved not in aliases:
+            aliases.append(resolved)
+    entry["aliases"] = aliases
+    entry["source"] = str(new_path)
+    try:
+        same_prepared = old_prepared and old_source and old_prepared.resolve() == old_source.resolve()
+    except OSError:
+        same_prepared = False
+    if same_prepared or not old_prepared.is_file():
+        entry["prepared"] = str(new_path)
+    try:
+        entry.update(stamp(new_path))
+        entry["fingerprint"] = fingerprint(new_path)
+    except OSError:
+        pass
+    return entry
+
+
+def attach_footage(root, entry, footage=None):
+    """Point a library record at the matching footage file when one exists."""
+    if not entry or not entry.get("id"):
+        return entry
+    match = footage_match_entry(entry, footage)
+    if not match:
+        return entry
+    root = Path(root or DEFAULT)
+    catalog = load(root)
+    stored = catalog["clips"].get(entry["id"]) or entry
+    before = dict(stored)
+    remember(stored, match, stored.get("name") or match.name, stored.get("fingerprint") or fingerprint(match))
+    source = Path(stored.get("source") or "")
+    if not source.is_file() or not under(source, footage or FOOTAGE):
+        _retarget(stored, match)
+    stored["set"] = match.parent.name
+    if stored != before:
+        catalog["clips"][stored["id"]] = stored
+        save(root, catalog)
+    entry.update(stored)
+    return stored
+
+
+def keep_upload(path, name, uploads=None):
+    """Copy an upload into the durable uploads folder."""
+    path = Path(path)
+    uploads = Path(uploads or UPLOADS)
+    uploads.mkdir(parents=True, exist_ok=True)
+    mark = fingerprint(path)
+    label = Path(name or path.name).name
+    cleaned = "".join(ch if ch.isalnum() or ch in "._- []()" else "_" for ch in label).strip() or "clip.mp4"
+    dest = uploads / f"{mark}-{cleaned}"
+    if dest.is_file():
+        try:
+            if fingerprint(dest) == mark:
+                return dest
+        except OSError:
+            pass
+    if path.resolve() != dest.resolve():
+        shutil.copy2(path, dest)
+    return dest
+
+
+def _scratch_source(path):
+    parts = [part.lower() for part in Path(path).parts]
+    return "media" in parts and ({"work", "_work"} & set(parts))
+
+
+def bind_source(path, name, footage=None, uploads=None):
+    """Use a footage original when the bytes match; otherwise keep a durable upload copy."""
+    path = Path(path)
+    match = find_footage(path, footage)
+    if match:
+        return match
+    return keep_upload(path, name, uploads)
+
+
+def stabilize(root, footage=None, uploads=None):
+    """Relink library sources to footage sets, and move scratch copies into uploads/."""
+    root = Path(root or DEFAULT)
+    footage = Path(footage or FOOTAGE)
+    uploads = Path(uploads or UPLOADS)
+    catalog = load(root)
+    changed = False
+    for entry in catalog["clips"].values():
+        before = json.dumps(entry, sort_keys=True)
+        match = footage_match_entry(entry, footage)
+        if match:
+            remember(entry, match, entry.get("name") or match.name,
+                     entry.get("fingerprint") or fingerprint(match))
+            source = Path(entry.get("source") or "")
+            if not source.is_file() or not under(source, footage):
+                _retarget(entry, match)
+            entry["set"] = match.parent.name
+        else:
+            source = Path(entry.get("source") or "")
+            if source.is_file() and _scratch_source(source):
+                kept = keep_upload(source, entry.get("name") or source.name, uploads)
+                _retarget(entry, kept)
+            elif not source.is_file():
+                prepared = Path(entry.get("prepared") or "")
+                if prepared.is_file() and _scratch_source(prepared):
+                    kept = keep_upload(prepared, entry.get("name") or prepared.name, uploads)
+                    _retarget(entry, kept)
+        if json.dumps(entry, sort_keys=True) != before:
+            catalog["clips"][entry["id"]] = entry
+            changed = True
+    best = {}
+    for ident, entry in catalog["clips"].items():
+        mark = entry.get("fingerprint")
+        if not mark:
+            continue
+        current = best.get(mark)
+        if current is None or _entry_rank(entry, footage, root) > _entry_rank(catalog["clips"][current], footage, root):
+            best[mark] = ident
+    for ident, entry in list(catalog["clips"].items()):
+        mark = entry.get("fingerprint")
+        if not mark or best.get(mark) == ident:
+            continue
+        catalog["clips"].pop(ident, None)
+        cache = root / ident
+        if cache.is_dir() and under(cache, root):
+            shutil.rmtree(cache)
+        changed = True
+    live_sizes = {}
+    for entry in catalog["clips"].values():
+        if media_path(entry) is None:
+            continue
+        size = entry.get("size")
+        if size:
+            live_sizes.setdefault(size, []).append(entry)
+    for ident, entry in list(catalog["clips"].items()):
+        if media_path(entry) is not None:
+            continue
+        size = entry.get("size")
+        if size and live_sizes.get(size):
+            catalog["clips"].pop(ident, None)
+            cache = root / ident
+            if cache.is_dir() and under(cache, root):
+                shutil.rmtree(cache)
+            changed = True
+    if changed:
+        save(root, catalog)
+    return catalog
+
+
 def group_label(entry, footage=None):
     """Folder name used to group clips in the editor."""
     footage = Path(footage or FOOTAGE)
@@ -516,13 +781,17 @@ def group_label(entry, footage=None):
             continue
         if relative.parts:
             return relative.parts[0]
+    match = footage_match_entry(entry, footage)
+    if match:
+        return match.parent.name
     label = str((entry or {}).get("set") or "").strip()
     if label:
         return label
     source = Path((entry or {}).get("source") or "")
     parts = [part.lower() for part in source.parts]
-    if source.parent.name.lower() == "media" or (
-            "media" in parts and ({"work", "_work"} & set(parts))):
+    if (source.parent.name.lower() in {"media", "uploads"}
+            or ("media" in parts and ({"work", "_work"} & set(parts)))
+            or "uploads" in parts):
         return "Uploads"
     return source.parent.name or "Clips"
 

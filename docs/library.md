@@ -8,7 +8,7 @@ The library is the durable memory of each clip. A later build should reuse it.
 
 `is_ready` is true when the clip has a description and a playable file. Embeddings are optional. The UI copy matches that loader rule.
 
-`load_ready` in `run.py` adds every ready library entry. It does not describe or encode.
+`load_ready` in `run.py` adds every ready library entry. It does not describe or encode. Before listing, it relinks records whose bytes match a `footage/<set>/` file, so a clip first seen as an upload still groups with that set.
 
 `take` reuses a ready unchanged source. Otherwise `admit` inspects, converts if needed, and writes `describe.json`.
 

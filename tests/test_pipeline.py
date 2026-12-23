@@ -298,11 +298,102 @@ class ProjectTest(unittest.TestCase):
         payload = mp4(1280, 720, tag=11)
         copy.write_bytes(payload)
         uploaded = self.project.add("same.mp4", lambda path: path.write_bytes(payload))
-        self.assertEqual(uploaded["folder"], "Uploads")
+        self.assertEqual(uploaded["folder"], "swords")
         result = self.project.delete_clips([uploaded["id"]])
         self.assertEqual(result["kept"], [])
         self.assertFalse(copy.exists())
         self.assertFalse(any(self.folder.rglob("*.mp4")))
+
+    def test_upload_matching_footage_keeps_the_set_folder(self):
+        footage = self.folder / "footage" / "flcl"
+        footage.mkdir(parents=True)
+        source = footage / "clip.mp4"
+        payload = mp4(1280, 720, tag=21)
+        source.write_bytes(payload)
+        uploaded = self.project.add("clip.mp4", lambda path: path.write_bytes(payload))
+        self.assertEqual(uploaded["folder"], "flcl")
+        self.assertEqual(Path(self.project.clips[uploaded["id"]].path).resolve(), source.resolve())
+        self.assertFalse((self.folder / "uploads").exists() and any((self.folder / "uploads").glob("*.mp4")))
+
+    def test_ready_upload_copies_regroup_under_footage_sets(self):
+        footage = self.folder / "footage" / "cyberpunk_edgerunners"
+        footage.mkdir(parents=True)
+        source = footage / "edgerunners.mp4"
+        payload = mp4(854, 480, frames=48, tag=22)
+        source.write_bytes(payload)
+        copied = self.folder / "work" / "session" / "media" / "copied.mp4"
+        copied.parent.mkdir(parents=True)
+        copied.write_bytes(payload)
+        root = self.folder / "library"
+        ident = "cyber01"
+        (root / ident).mkdir(parents=True)
+        library.save(root, {"clips": {ident: {
+            "id": ident, "schema": 4, "source": str(copied.resolve()),
+            "name": "edgerunners.mp4", "prepared": str(copied.resolve()),
+            "description": "a neon street",
+            "width": 854, "height": 480, "frames": 48, "fps": 24, "motion": 4,
+            "size": copied.stat().st_size, "fingerprint": library.fingerprint(copied),
+        }}})
+        self.project.library = root
+        with patch.object(library, "describe_clip", side_effect=AssertionError("regenerated")):
+            result = self.project.load_ready()
+        self.assertEqual(len(result["clips"]), 1)
+        self.assertEqual(result["clips"][0]["folder"], "cyberpunk_edgerunners")
+        stored = library.load(root)["clips"][ident]
+        self.assertEqual(Path(stored["source"]).resolve(), source.resolve())
+
+    def test_missing_upload_duplicates_are_dropped(self):
+        footage = self.folder / "footage" / "yutapon_cubes"
+        footage.mkdir(parents=True)
+        source = footage / "250758.mp4"
+        payload = mp4(854, 480, frames=48, tag=24)
+        source.write_bytes(payload)
+        root = self.folder / "library"
+        live = "live01"
+        ghost = "ghost01"
+        (root / live).mkdir(parents=True)
+        (root / ghost).mkdir(parents=True)
+        missing = self.folder / "work" / "old" / "media" / "gone.mp4"
+        library.save(root, {"clips": {
+            live: {
+                "id": live, "schema": 4, "source": str(source.resolve()),
+                "name": "250758.mp4", "prepared": str(source.resolve()),
+                "description": "cubes", "width": 854, "height": 480,
+                "frames": 48, "fps": 24, "motion": 4,
+                "size": source.stat().st_size, "fingerprint": library.fingerprint(source),
+            },
+            ghost: {
+                "id": ghost, "schema": 4, "source": str(missing),
+                "name": "gone.mp4", "prepared": str(missing),
+                "description": "cubes", "width": 854, "height": 480,
+                "frames": 48, "fps": 24, "motion": 4,
+                "size": source.stat().st_size,
+            },
+        }})
+        self.project.library = root
+        result = self.project.load_ready()
+        self.assertEqual(len(result["clips"]), 1)
+        self.assertEqual(result["clips"][0]["folder"], "yutapon_cubes")
+        self.assertNotIn(ghost, library.load(root)["clips"])
+        self.assertFalse(any("missing file" in item for item in result["issues"]))
+
+    def test_still_retries_when_ffmpeg_writes_nothing(self):
+        from src.editor import eye
+        source = self.folder / "clip.mp4"
+        source.write_bytes(mp4(1280, 720, tag=23))
+        dest = self.folder / "still.jpg"
+        calls = {"n": 0}
+
+        def fake_run(argv, **_kwargs):
+            calls["n"] += 1
+            if calls["n"] > 1:
+                Path(argv[-1]).write_bytes(b"jpeg-bytes")
+
+        with patch.object(eye, "ffmpeg_run", side_effect=fake_run), \
+                patch.object(eye, "inspect_mp4", side_effect=ValueError("no")):
+            eye.still("ffmpeg", source, 1.05, dest)
+        self.assertTrue(dest.is_file())
+        self.assertGreater(calls["n"], 1)
 
     def test_action_description(self):
         clip = Clip(self.folder / "a.mp4", 852, 480, 48, 24)

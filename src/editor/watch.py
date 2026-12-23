@@ -742,7 +742,14 @@ def grab_jpeg(tool, source, when, dest):
 def tile(tool, frames, dest):
     """Tile up to 16 frames in a clean grid (<=4 cols, up to 4 rows) with 2px white borders."""
     dest = Path(dest)
-    frames = list(frames or [])
+    frames = []
+    for frame in frames or []:
+        path = Path(frame)
+        try:
+            if path.is_file() and path.stat().st_size > 0:
+                frames.append(path)
+        except OSError:
+            continue
     if not frames:
         raise ValueError("Cannot build a contact sheet with zero frames.")
     if len(frames) == 1:

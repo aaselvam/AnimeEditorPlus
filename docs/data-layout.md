@@ -6,6 +6,7 @@ Project media lives outside the git repo, in `Documents/animeeditorplus_projects
 Documents/animeeditorplus_projects/
   audio/                  songs
   footage/<set>/          source clips and optional Sakuga JSON sidecars
+  uploads/                clips added from the browser, kept outside work scratch
   library/
     index.json            one record per clip
     <id>/
@@ -41,7 +42,7 @@ A handles cache is reused only when `features_ready` is also true. That forces a
 
 ## Work folders
 
-A build writes `cuts.json`, join stills, shot MP4s, `song.wav`, XML, and `edit.mp4` under `work/<name>/`. Scratch is safe to delete. Finished cuts are copied to `edits/`.
+A build writes `cuts.json`, join stills, shot MP4s, `song.wav`, XML, and `edit.mp4` under `work/<name>/`. Scratch is safe to delete. Finished cuts are copied to `edits/`. Browser uploads live in `uploads/`. If an upload matches a file under `footage/<set>/`, the library keeps the footage original and groups the clip with that set.
 
 ## Secrets
 

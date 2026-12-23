@@ -79,6 +79,12 @@ class Project:
             return paths.FOOTAGE
         return master / "footage"
 
+    def uploads_root(self):
+        master = Path(self.master).resolve()
+        if master == paths.ROOT.resolve():
+            return paths.UPLOADS
+        return master / "uploads"
+
     def rebuild_known(self):
         self.idents = set()
         self.labels = set()
@@ -141,18 +147,25 @@ class Project:
         folder = self.directory / "media"
         folder.mkdir(exist_ok=True, parents=True)
         path = folder / f"{code}.mp4"
+        stored = None
         try:
             write(path)
             if self.known_clip(path, name):
-                path.unlink(missing_ok=True)
                 raise ValueError("This clip is already added.")
-            clip, entry = library.admit(path, allow_low, self.library, name)
+            stored = library.bind_source(path, name, self.footage_root(), self.uploads_root())
+            clip, entry = library.admit(stored, allow_low, self.library, name)
+            entry = library.attach_footage(self.library, entry, self.footage_root())
+            if Path(entry.get("prepared") or "").is_file():
+                clip, entry = library.reuse(entry, allow_low)
             if self.known_clip(clip.path, entry.get("name") or name, entry):
-                path.unlink(missing_ok=True)
                 raise ValueError("This clip is already added.")
         except Exception:
             path.unlink(missing_ok=True)
+            if stored and library.under(stored, self.uploads_root()) and Path(stored).is_file():
+                if not library.lookup(stored, self.library):
+                    Path(stored).unlink(missing_ok=True)
             raise
+        path.unlink(missing_ok=True)
         return self.register(name, clip, entry)
 
     def scan(self, folder, allow_low=False):
@@ -168,9 +181,15 @@ class Project:
         for path in files:
             try:
                 if self.known_clip(path, path.name):
+                    entry = library.lookup(path, self.library)
+                    if entry:
+                        library.attach_footage(self.library, entry, self.footage_root())
                     skipped += 1
                     continue
                 clip, entry = library.admit(path, allow_low, self.library, path.name)
+                entry = library.attach_footage(self.library, entry, self.footage_root())
+                if Path(entry.get("prepared") or "").is_file():
+                    clip, entry = library.reuse(entry, allow_low)
                 if self.known_clip(path, path.name, entry) or self.known_clip(clip.path, entry.get("name"), entry):
                     skipped += 1
                     continue
@@ -182,7 +201,8 @@ class Project:
     def load_ready(self):
         """Add clips that already have a description and a playable file. Do not describe or encode them."""
         found, skipped, issues = [], 0, []
-        entries, reasons = library.ready_report(self.library)
+        library.stabilize(self.library, self.footage_root(), self.uploads_root())
+        entries, reasons = library.ready_report(self.library, self.footage_root())
         issues.extend(reasons)
         for entry in entries:
             label = entry.get("name") or Path(entry.get("source") or "clip").name
