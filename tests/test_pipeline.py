@@ -889,6 +889,56 @@ class OptimizationTest(unittest.TestCase):
             self.assertIn("concat", calls[1])
             self.assertIn("copy", calls[1])
 
+    def test_complete_shot_body_skips_reencode(self):
+        from src.editor import render as render_mod
+
+        self.assertTrue(render_mod._slice_is_complete(0, 48, 48))
+        self.assertFalse(render_mod._slice_is_complete(2, 46, 48))
+        self.assertFalse(render_mod._slice_is_complete(0, 40, 48))
+
+        calls = []
+
+        def fake_run(args, timeout=600):
+            calls.append(list(args))
+
+        with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
+            folder = Path(tmp)
+            shots = [folder / "shot-000.mp4", folder / "shot-001.mp4"]
+            for path in shots:
+                path.write_bytes(b"mp4")
+            cuts = [
+                {"kind": "cut", "name": "cut", "take_r": 0, "take_l": 0, "out_frames": 0},
+                {"kind": "cut", "name": "cut", "take_r": 0, "take_l": 0, "out_frames": 0},
+            ]
+            with patch.object(render_mod, "run", side_effect=fake_run):
+                segments, temps, frames = render_mod._stitch_timeline(
+                    shots, cuts, [24, 24], [0, 0], [24, 24], folder)
+            self.assertEqual(segments, shots)
+            self.assertEqual(temps, [])
+            self.assertEqual(frames, [24, 24])
+            self.assertEqual(calls, [])
+
+            cuts[1] = {"kind": "overlap", "name": "whip_left", "take_r": 2, "take_l": 2, "out_frames": 4}
+            with patch.object(render_mod, "run", side_effect=fake_run), \
+                 patch.object(render_mod.transitions, "render_bridge", return_value=None):
+                segments, temps, frames = render_mod._stitch_timeline(
+                    shots, cuts, [24, 24], [0, 0], [24, 24], folder)
+            self.assertEqual(len(temps), 3)
+            self.assertTrue(all(path.name.startswith("_body_") or path.name.startswith("_bridge_")
+                                for path in temps))
+            self.assertGreaterEqual(len(calls), 2)
+            self.assertTrue(all("trim=start_frame=" in " ".join(call) for call in calls))
+
+    def test_release_track_samples_drops_motion_arrays(self):
+        from src.editor.director import release_track_samples
+
+        tracks = [{"clip": 1, "samples": [{"t": 0.0}], "card": {"handles": []}},
+                  {"clip": 2, "motion": [{"t": 0.1}]}]
+        release_track_samples(tracks)
+        self.assertNotIn("samples", tracks[0])
+        self.assertNotIn("motion", tracks[1])
+        self.assertEqual(tracks[0]["card"]["handles"], [])
+
 
 class HighlightTrimTest(unittest.TestCase):
     def test_dark_impact_frames_are_not_marked_dead(self):
@@ -2012,8 +2062,27 @@ class VelocityEngineTest(unittest.TestCase):
 
         curve = vel.whip_u_curve(2.4, target_avg=1.15, depth=0.45)
         expr = vel.compile_setpts(curve, slot_seconds=2.4)
-        self.assertTrue(expr.startswith("setpts='(") and expr.endswith(")/TB'"))
-        self.assertIn("if(lt((PTS-STARTPTS)*TB,", expr)
+        self.assertTrue(expr.startswith("setpts='((") and expr.endswith(")/TB)'"))
+        self.assertIn("if(gte((PTS-STARTPTS)*TB,", expr)
+        self.assertNotIn("if(lt((PTS-STARTPTS)*TB,", expr)
+        long_curve = vel.whip_u_curve(5.0, target_avg=1.15, depth=0.45)
+        long_expr = vel.compile_setpts(long_curve, slot_seconds=5.0)
+        self.assertGreater(long_expr.count("if("), 96)
+        self.assertEqual(long_expr.count("if(gte("), long_expr.count("if("))
+        dense = vel._dense_hermite_points(curve, slot_seconds=2.4)
+        prev_t = -1.0
+        for frame in range(0, 59):
+            src_t = vel.eval_src(curve, min(2.4, frame / 24.0))
+            mapped = None
+            for (t0, s0), (t1, s1) in zip(dense, dense[1:]):
+                if src_t < s1 or (t1 == dense[-1][0] and src_t <= s1 + 1e-9):
+                    rate = (s1 - s0) / max(1e-9, t1 - t0)
+                    mapped = t0 + (src_t - s0) / rate
+                    break
+            if mapped is None:
+                mapped = dense[-1][0] + (src_t - dense[-1][1])
+            self.assertGreaterEqual(mapped + 1e-6, prev_t)
+            prev_t = mapped
 
         kfs = vel.resolve_keyframes(curve, slot_frames=58, source_in=10, clip_fps=24, timeline_fps=24)
         self.assertGreater(len(kfs), 2)

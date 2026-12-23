@@ -41,7 +41,7 @@ A clip is **ready** when it has a description and a playable file. Embeddings re
 
 The app listens only on loopback. The launcher does not install software, open Resolve, or modify a Resolve project.
 
-The process is capped at 2 GB of RAM, 25% of the CPU, two worker threads, and no GPU memory. FFmpeg runs one job at a time, with software decode only. CLIP encoding is capped at 3 GB of RAM and stays on the CPU. A second copy of the app will not start while one copy is already running. If less than 1.5 GB of system RAM or 2 GB of commit is free, the next FFmpeg step stops and reports that the machine is too low on memory.
+The process is capped at 2 GB of RAM, 25% of the CPU, two worker threads, and no GPU memory. FFmpeg runs one job at a time, with software decode only. CLIP encoding is capped at 3 GB of RAM and stays on the CPU. A second copy of the app will not start while one copy is already running. If less than 1.5 GB of system RAM or 2 GB of commit is free, the next FFmpeg step waits 2 seconds, checks again, and then stops if the machine is still low. The error names free RAM, free commit, and the processes holding the most commit. GPU memory is not used as extra system RAM.
 
 ## Make an edit
 

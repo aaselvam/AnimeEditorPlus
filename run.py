@@ -16,7 +16,7 @@ from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 from src.editor import audio, finishing, library, limits, media, paths
-from src.editor.director import direct
+from src.editor.director import direct, release_track_samples
 from src.editor.judge import review
 from src.editor.looks import STYLE_LOOK, STYLES
 from src.editor.render import render
@@ -300,16 +300,19 @@ class Project:
         resolved_look = report.get("adjustment_look") or finishing.resolve_look(
             look, style=style, brief=report.get("brief"), treatment=report.get("treatment"))
         resolved_framing = report.get("framing") or framing
-        timeline, video, shots = render(dest, clips, plan, music, seconds,
-                                        f"AnimeEditor+ • {seconds}s • {dest.name}", resolved_look,
-                                        framing=resolved_framing, phrases=report.get("phrases"),
-                                        drops=track.get("drops"), climax=report.get("climax"),
-                                        fx_intensity=fx_intensity, tracks=report.get("tracks"),
-                                        start=start)
-        verdict = review(media.ffmpeg(), video, plan, clips, report.get("tracks") or [],
-                         seconds, dest, brief=report.get("brief"),
-                         phrases=report.get("phrases"), treatment=report.get("treatment"),
-                         climax=report.get("climax"))
+        try:
+            timeline, video, shots = render(dest, clips, plan, music, seconds,
+                                            f"AnimeEditor+ • {seconds}s • {dest.name}", resolved_look,
+                                            framing=resolved_framing, phrases=report.get("phrases"),
+                                            drops=track.get("drops"), climax=report.get("climax"),
+                                            fx_intensity=fx_intensity, tracks=report.get("tracks"),
+                                            start=start)
+            verdict = review(media.ffmpeg(), video, plan, clips, report.get("tracks") or [],
+                             seconds, dest, brief=report.get("brief"),
+                             phrases=report.get("phrases"), treatment=report.get("treatment"),
+                             climax=report.get("climax"))
+        finally:
+            release_track_samples(report.get("tracks"))
         finished = next_cut(self.master / "edits")
         shutil.copy2(video, finished)
         scorecard = report.get("aesthetic_scorecard")

@@ -179,6 +179,14 @@ def catalog(ffmpeg, clips, probe, preloaded=None):
             for index, clip in enumerate(clips, 1)]
 
 
+def release_track_samples(tracks):
+    """Drop motion sample arrays once planning, render, and judging are done."""
+    for track in tracks or ():
+        if isinstance(track, dict):
+            track.pop("samples", None)
+            track.pop("motion", None)
+
+
 def excerpt_join(prev, item, tracks):
     left = tracks[prev["clip"] - 1] if tracks else None
     right = tracks[item["clip"] - 1] if tracks else None
@@ -2639,8 +2647,10 @@ def direct(ffmpeg, clips, beats, duration=60, start=0, work=None, kicks=None, do
         if samples:
             preloaded[index] = samples
     tracks = catalog(ffmpeg, clips, probe, preloaded=preloaded)
+    preloaded.clear()
     for track, card in zip(tracks, cards):
         track["card"] = card
+    cards.clear()
     attach_embeddings(clips, tracks, load_vectors=(flow_mod.USE_CLIP is not False))
     see = see_clips if use_model and api_key() else None
     stories = watch_clips(ffmpeg, clips, tracks, work / "watch", see)

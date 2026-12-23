@@ -13,7 +13,7 @@ import sys
 from build_project import next_cut, resolve_clips, resolve_song, section
 from src.editor import library, limits, media, paths
 from src.editor.audio import analyze
-from src.editor.director import direct
+from src.editor.director import direct, release_track_samples
 from src.editor.embed import read_sidecar_tags
 from src.editor.looks import STYLE_LOOK
 from src.editor.render import render
@@ -89,12 +89,15 @@ def main():
         sub_beats=heard.get("sub_beats"),
     )
     look = report.get("adjustment_look") or STYLE_LOOK["flow"]
-    _timeline, video, _shots = render(
-        work, clips, plan, music, SECONDS, f"{name} • {SECONDS}s", look,
-        framing=report.get("framing") or "full", phrases=report.get("phrases"),
-        drops=heard.get("drops"), climax=report.get("climax"),
-        tracks=report.get("tracks"), start=start_at,
-    )
+    try:
+        _timeline, video, _shots = render(
+            work, clips, plan, music, SECONDS, f"{name} • {SECONDS}s", look,
+            framing=report.get("framing") or "full", phrases=report.get("phrases"),
+            drops=heard.get("drops"), climax=report.get("climax"),
+            tracks=report.get("tracks"), start=start_at,
+        )
+    finally:
+        release_track_samples(report.get("tracks"))
     final = next_cut(paths.EDITS, name)
     shutil.copy2(video, final)
     cuts = json.loads((work / "cuts.json").read_text(encoding="utf-8"))
