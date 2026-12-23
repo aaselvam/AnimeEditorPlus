@@ -85,6 +85,10 @@ class CompanionTest(unittest.TestCase):
         self.assertEqual(result["punches"], 0)
         self.assertTrue(self.server.project.last_export.is_file())
 
+        bad = dict(options, markers=[0.1])
+        err = self.request("/export", bytes(15 * 48000 * 4), {"X-Edit": json.dumps(bad)}, expected=400)
+        self.assertIn("marker", err["error"].lower())
+
     def test_delete_loaded_clip_clears_media_and_library(self):
         clip = self.request("/clip", mp4(), {"X-Name": "Drop%20me.mp4"})
         ident = clip["library"]
@@ -95,6 +99,13 @@ class CompanionTest(unittest.TestCase):
         self.assertFalse(library_dir.exists())
         self.request("/media/" + clip["id"], expected=404)
         self.assertEqual(self.server.project.clips, {})
+
+    def test_song_picker_serves_the_chosen_file(self):
+        song = Path(self.server.project.directory) / "theme.wav"
+        song.write_bytes(b"RIFF....WAVEfmt ")
+        picked = self.request("/songpick", json.dumps({"path": str(song)}).encode())
+        self.assertEqual(picked["name"], "theme.wav")
+        self.assertEqual(self.request("/songfile"), b"RIFF....WAVEfmt ")
 
     def test_sakuga_tags_are_checked_before_download(self):
         result = self.request("/sakuga", json.dumps({"tags": "../etc", "count": 50}).encode(), expected=400)

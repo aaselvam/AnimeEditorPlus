@@ -1726,7 +1726,7 @@ def _source_headroom(shot, tracks):
     return max(0.0, limit - float(excerpt.get("start") or 0))
 
 
-def _solve_apex_curve_for_shot(shot, slot, headroom, emotional):
+def _solve_apex_curve_for_shot(shot, slot, headroom, emotional, interp_enabled=False):
     """Solve velocity.apex_lock_ramp for a shot carrying planned_apex, recording error ms."""
     pa = shot.get("planned_apex")
     if not isinstance(pa, dict):
@@ -1750,7 +1750,10 @@ def _solve_apex_curve_for_shot(shot, slot, headroom, emotional):
     if src_dur < min_ok:
         return None
     src_apex = max(0.02, min(max(0.03, src_dur - 0.02), src_apex))
-    hold_speed = 0.58 if emotional else 0.65
+    if interp_enabled:
+        hold_speed = 0.48 if emotional else 0.55
+    else:
+        hold_speed = 0.58 if emotional else 0.65
     curve = velocity_mod.apex_lock_ramp(
         slot_dur=slot, src_dur=src_dur, src_apex=src_apex, tl_apex=tl_apex, hold_speed=hold_speed,
     )
@@ -1766,7 +1769,8 @@ def _solve_apex_curve_for_shot(shot, slot, headroom, emotional):
     return curve, round(src_err_ms + beat_err_ms, 1), round(tl_apex, 3)
 
 
-def assign_speed(plan, tracks, marks, style="flow", phrases=None, brief=None, treatment=None):
+def assign_speed(plan, tracks, marks, style="flow", phrases=None, brief=None, treatment=None,
+                 interp_enabled=False):
     """Assign continuous C1 velocity splines, apex-lock ramps, and headroom-safe scaling."""
     if not plan:
         return
@@ -1780,7 +1784,7 @@ def assign_speed(plan, tracks, marks, style="flow", phrases=None, brief=None, tr
         for shot in plan:
             slot = max(0.1, float(shot.get("end", 0)) - float(shot.get("start", 0)))
             if shot.get("planned_apex"):
-                solved = _solve_apex_curve_for_shot(shot, slot, max(slot * 1.5, float((shot.get("excerpt") or {}).get("dur") or slot)), emotional)
+                solved = _solve_apex_curve_for_shot(shot, slot, max(slot * 1.5, float((shot.get("excerpt") or {}).get("dur") or slot)), emotional, interp_enabled=interp_enabled)
                 if solved:
                     curve, err_ms, tl_apex = solved
                     shot["speed"] = curve
@@ -1810,7 +1814,7 @@ def assign_speed(plan, tracks, marks, style="flow", phrases=None, brief=None, tr
 
         # 1. Honor planned_apex FIRST (including emotional climax anchors like a kiss!).
         if shot.get("planned_apex"):
-            solved = _solve_apex_curve_for_shot(shot, slot, headroom, emotional)
+            solved = _solve_apex_curve_for_shot(shot, slot, headroom, emotional, interp_enabled=interp_enabled)
             if solved:
                 curve, err_ms, tl_apex = solved
                 shot["speed"] = curve
@@ -2126,7 +2130,8 @@ def _pick_composite_for_join(left_shot, right_shot, tracks, treatment, emotional
 
 
 def dress(plan, beats, start, duration, flow=None, kicks=None, downbeats=None, style="flow",
-          tracks=None, drops=None, brief=None, snares=None, risers=None, treatment=None):
+          tracks=None, drops=None, brief=None, snares=None, risers=None, treatment=None, cuts=None,
+          interp_enabled=False):
     """Keep true visual matches hard-cut; choreograph physics transitions, V2 composites, and continuous speed curves."""
     if style not in STYLE_LOOK:
         style = "flow"
@@ -2135,14 +2140,16 @@ def dress(plan, beats, start, duration, flow=None, kicks=None, downbeats=None, s
     for shot in plan:
         shot["look"] = look
     marks = phrase_marks(beats, start, duration, kicks, downbeats, drops, snares=snares, risers=risers)
-    phrases = segment_phrases(beats, start, duration, kicks, downbeats, drops, risers=risers, snares=snares)
+    phrases = segment_phrases(beats, start, duration, kicks, downbeats, drops, risers=risers, snares=snares,
+                              cuts=cuts)
     multi_phrase = len(phrases) >= 2
     if plan and multi_phrase:
         ph0 = phrase_at(phrases, plan[0].get("start", 0))
         if ph0:
             plan[0].setdefault("phrase_mode", ph0["mode"])
     if len(plan) < 2 or not marks:
-        assign_speed(plan, tracks, marks, style, phrases=phrases, brief=brief, treatment=treatment)
+        assign_speed(plan, tracks, marks, style, phrases=phrases, brief=brief, treatment=treatment,
+                     interp_enabled=interp_enabled)
         _label_presets(plan)
         accent_shots(plan, style, marks, brief=brief, tracks=tracks, treatment=treatment)
         return plan
@@ -2320,7 +2327,8 @@ def dress(plan, beats, start, duration, flow=None, kicks=None, downbeats=None, s
         if pull:
             shot["correct"] = pull
             shot["reason"] = (shot.get("reason") or "") + "; color correction, background differs"
-    assign_speed(plan, tracks, marks, style, phrases=phrases, brief=brief, treatment=treatment)
+    assign_speed(plan, tracks, marks, style, phrases=phrases, brief=brief, treatment=treatment,
+                 interp_enabled=interp_enabled)
     _label_presets(plan)
     accent_shots(plan, style, marks, brief=brief, tracks=tracks, treatment=treatment)
     return plan
@@ -2520,7 +2528,8 @@ def polish_plan(plan, tracks, marks, phrases, brief=None, treatment=None, climax
 
 
 def settle(plan, tracks, beats, start, duration, kicks=None, downbeats=None, style="flow", note="",
-          flow=None, drops=None, brief=None, snares=None, risers=None, treatment=None):
+          flow=None, drops=None, brief=None, snares=None, risers=None, treatment=None, cuts=None,
+          interp_enabled=False):
     """Keep beam out-points, clamp start/end, and dress joins."""
     plan = merge_runs(plan, tracks)
     if plan:
@@ -2529,7 +2538,8 @@ def settle(plan, tracks, beats, start, duration, kicks=None, downbeats=None, sty
     plan = dress(
         plan, beats, duration=duration, start=start, flow=flow,
         kicks=kicks, downbeats=downbeats, style=style, tracks=tracks,
-        drops=drops, brief=brief, snares=snares, risers=risers, treatment=treatment,
+        drops=drops, brief=brief, snares=snares, risers=risers, treatment=treatment, cuts=cuts,
+        interp_enabled=interp_enabled,
     )
     return merge_runs(plan, tracks)
 
@@ -2637,7 +2647,8 @@ def _sequence_sheets(ffmpeg, clips, sequences, work):
 
 def direct(ffmpeg, clips, beats, duration=60, start=0, work=None, kicks=None, downbeats=None, bpm=None,
            style="flow", note="", use_model=True, save_joins=False, drops=None,
-           snares=None, risers=None, sub_beats=None, look="auto", framing="auto", fx_intensity="balanced"):
+           snares=None, risers=None, sub_beats=None, look="auto", framing="auto", fx_intensity="balanced",
+           cuts=None, interp_enabled=False):
     from . import flow as flow_mod
     from .flow import search as beam_search
 
@@ -2673,7 +2684,8 @@ def direct(ffmpeg, clips, beats, duration=60, start=0, work=None, kicks=None, do
     if style not in STYLE_LOOK:
         style = "flow"
     source, error = "beam", ""
-    phrases = segment_phrases(beats, start, duration, kicks, downbeats, drops, risers=risers, snares=snares)
+    phrases = segment_phrases(beats, start, duration, kicks, downbeats, drops, risers=risers, snares=snares,
+                              cuts=cuts)
     climax = _detect_climax(phrases, beats, start, duration, drops=drops)
     audio_info = {
         "start": start,
@@ -2744,7 +2756,8 @@ def direct(ffmpeg, clips, beats, duration=60, start=0, work=None, kicks=None, do
     )
     sequences = beam_search(
         tracks, beats, duration, start, kicks, downbeats, note,
-        drops=drops, brief=brief, snares=snares, risers=risers, sub_beats=sub_beats,
+        drops=drops, brief=brief, snares=snares, risers=risers, sub_beats=sub_beats, cuts=cuts,
+        interp_enabled=interp_enabled,
     )
     if not sequences:
         raise ValueError("Could not build a flow sequence from these clips.")
@@ -2770,7 +2783,8 @@ def direct(ffmpeg, clips, beats, duration=60, start=0, work=None, kicks=None, do
         plan[0]["reason"] = f"{plan[0].get('reason', '')}; director sequence {chosen}: {why}".strip("; ")
     plan = settle(
         plan, tracks, beats, start, duration, kicks, downbeats, style, note,
-        drops=drops, brief=brief, snares=snares, risers=risers, treatment=treatment,
+        drops=drops, brief=brief, snares=snares, risers=risers, treatment=treatment, cuts=cuts,
+        interp_enabled=interp_enabled,
     )
     marks = phrase_marks(beats, start, duration, kicks, downbeats, drops, snares=snares, risers=risers)
     plan, score_before, score_after = polish_plan(

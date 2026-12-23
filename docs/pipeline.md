@@ -6,7 +6,7 @@ This is the order of a directed build, which is the path used by the UI, `build_
 
 1. Decode the song to 12 kHz mono float PCM.
 2. `audio.analyze` finds beats, kicks, downbeats, and BPM.
-3. The UI or CLI picks a 15–60 second window. `audio.suggest` can choose a highlight.
+3. The UI or CLI picks a 15–60 second window. `audio.suggest` can choose a highlight. In the UI, the user confirms that length, may nudge the edges by up to 2 seconds, and may mark transition spots that the planner should cut on.
 4. FFmpeg writes that window as 48 kHz stereo WAV for the MP4.
 
 ## 2. Clips

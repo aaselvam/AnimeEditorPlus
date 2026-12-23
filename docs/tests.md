@@ -21,7 +21,7 @@ Checks that FFmpeg arguments hide the GPU and cap threads, that `ffprobe` argume
 
 ## `tests/interface.test.js`
 
-Browser-side checks for duration, highlight, start time, footage gate, clip selection controls, and stereo selection.
+Browser-side checks for duration, length confirm, highlight, start time, section margins, cut marks, footage gate, clip selection controls, and stereo selection.
 
 ## What the tests do not cover
 

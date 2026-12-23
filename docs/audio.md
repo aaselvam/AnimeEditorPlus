@@ -25,7 +25,7 @@ A song shorter than 15 seconds, or a song without enough distinct beats, is reje
 
 ## Musical phrase segmentation
 
-`segment_phrases(beats, start, duration, kicks, downbeats, drops)` anchors phrase boundaries directly onto detected macro drops first (falling back to beat-level energy jumps if `drops` is omitted), then subdivides each inter-drop span along bar downbeats into contrasting ~3.5–6.8s musical phrases:
+`segment_phrases(beats, start, duration, kicks, downbeats, drops)` anchors phrase boundaries directly onto detected macro drops first (falling back to beat-level energy jumps if `drops` is omitted), then subdivides each inter-drop span along bar downbeats into contrasting ~3.5–6.8s musical phrases. When the UI sends user transition marks, those times become the phrase boundaries instead:
 
 - `build`: rising or lower-energy lead-in into a drop (target `2.0–4.4s`)
 - `flurry`: post-drop (`is_drop=True`) or dense-kick attack favoring quick transitional cuts (`0.75–1.95s`)
@@ -36,7 +36,7 @@ An anti-monotony contrast pass guarantees both `flurry` and `ride` phrases (and 
 
 ## Waveform markers
 
-The UI draws two distinct markers on the waveform canvas directly from `/analyze`: mint ticks (`#90efd3`) for strong beats (`accent > 0.7`) inside the selected window, and amber markers (`#ffb86c`) for detected macro beat drops (`track.drops`) inside and outside the selection.
+The UI draws markers on the waveform canvas directly from `/analyze`: mint ticks (`#90efd3`) for strong beats (`accent > 0.7`) inside the selected window, amber markers (`#ffb86c`) for detected macro beat drops (`track.drops`) inside and outside the selection, and cyan lines (`#7af0ff`) for transition spots the user marked after confirming length.
 
 ## Cost
 

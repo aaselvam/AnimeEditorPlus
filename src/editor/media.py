@@ -13,7 +13,8 @@ from . import limits
 TOOLS = Path(__file__).resolve().parents[2] / "tools"
 FFMPEG = TOOLS / "ffmpeg.exe"
 VIDEO = {".mp4", ".m4v", ".mov", ".mkv", ".webm", ".avi"}
-RATES = (24, 25, 30, 48, 50, 60, 24000 / 1001, 30000 / 1001, 60000 / 1001)
+RATES = (24, 25, 30, 48, 50, 60, 96, 120,
+         24000 / 1001, 30000 / 1001, 48000 / 1001, 60000 / 1001, 96000 / 1001)
 
 
 def ffmpeg():

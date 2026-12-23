@@ -888,7 +888,36 @@ def _subdivide_span(a, b, bar_edges, target_phrase):
     return pts
 
 
-def segment_phrases(beats, start, duration, kicks=None, downbeats=None, drops=None, risers=None, snares=None):
+def section_cuts(cuts, start, duration, min_gap=0.4, edge=0.35):
+    """Return sorted section-relative cut times the user marked inside the window."""
+    duration = float(duration or 0)
+    start = float(start or 0)
+    found = []
+    for item in cuts or []:
+        try:
+            if isinstance(item, dict):
+                raw = float(item.get("t", item.get("time", 0.0)))
+            elif isinstance(item, (list, tuple)):
+                raw = float(item[0])
+            else:
+                raw = float(item)
+        except (TypeError, ValueError, IndexError):
+            continue
+        local = raw - start
+        if local < -0.05 and 0.0 <= raw <= duration + 0.05:
+            local = raw
+        if edge <= local <= duration - edge:
+            found.append(round(local, 3))
+    found.sort()
+    kept = []
+    for stamp in found:
+        if not kept or stamp - kept[-1] >= min_gap:
+            kept.append(stamp)
+    return kept
+
+
+def segment_phrases(beats, start, duration, kicks=None, downbeats=None, drops=None, risers=None, snares=None,
+                    cuts=None):
     """Segment the selected audio window into contrasting musical phrases.
 
     Anchors phrase boundaries directly on detected macro drops first, then subdivides
@@ -898,6 +927,9 @@ def segment_phrases(beats, start, duration, kicks=None, downbeats=None, drops=No
       - 'ride'     : sustained high-energy section favoring 4-7s hero sakuga ride-outs
       - 'breather' : local energy valley favoring steady 2.0-3.8s holds
       - 'action'   : neutral fallback for very short windows (< 8s)
+
+    When `cuts` is given, those user-marked transition times become the phrase
+    boundaries instead of the automatic drop/bar split.
     """
     duration = float(duration or 0)
     start = float(start or 0)
@@ -923,8 +955,9 @@ def segment_phrases(beats, start, duration, kicks=None, downbeats=None, drops=No
         for t, s in (drops or [])
         if start + 1.5 <= float(t) <= start + duration - 1.5
     )
+    local_cuts = section_cuts(cuts, start, duration)
 
-    if duration < 8.0 or len(local_beats) < 6:
+    if (duration < 8.0 or len(local_beats) < 6) and not local_cuts:
         avg_e = sum(b[1] for b in local_beats) / len(local_beats) if local_beats else 0.0
         lo, hi = PHRASE_TARGETS["action"]
         return [{
@@ -937,63 +970,75 @@ def segment_phrases(beats, start, duration, kicks=None, downbeats=None, drops=No
             "strongest_hit": round(local_beats[0][0], 3) if local_beats else 0.0,
         }]
 
-    # Build bar anchors from detected downbeats (or every 4th beat).
-    bars = [t for t in local_downs if 0.25 <= t <= duration - 0.25]
-    if len(bars) < 2:
-        bars = [local_beats[i][0] for i in range(0, len(local_beats), 4)
-                if 0.25 <= local_beats[i][0] <= duration - 0.25]
-    bar_edges = [0.0]
-    for t in bars:
-        if t - bar_edges[-1] >= 0.6:
-            bar_edges.append(t)
-    if duration - bar_edges[-1] < 0.8 and len(bar_edges) > 1:
-        bar_edges[-1] = duration
+    drop_times = set()
+    if local_cuts:
+        bounds = [0.0]
+        for stamp in local_cuts:
+            if stamp - bounds[-1] >= 0.4:
+                bounds.append(stamp)
+        if duration - bounds[-1] < 0.4 and len(bounds) > 1:
+            bounds[-1] = round(duration, 3)
+        elif abs(bounds[-1] - duration) > 0.01:
+            bounds.append(round(duration, 3))
+        drop_times = {round(dt, 3) for dt, ds in local_drops if ds >= 0.45}
     else:
-        bar_edges.append(duration)
+        # Build bar anchors from detected downbeats (or every 4th beat).
+        bars = [t for t in local_downs if 0.25 <= t <= duration - 0.25]
+        if len(bars) < 2:
+            bars = [local_beats[i][0] for i in range(0, len(local_beats), 4)
+                    if 0.25 <= local_beats[i][0] <= duration - 0.25]
+        bar_edges = [0.0]
+        for t in bars:
+            if t - bar_edges[-1] >= 0.6:
+                bar_edges.append(t)
+        if duration - bar_edges[-1] < 0.8 and len(bar_edges) > 1:
+            bar_edges[-1] = duration
+        else:
+            bar_edges.append(duration)
 
-    bar_durs = [b - a for a, b in zip(bar_edges, bar_edges[1:]) if b - a >= 0.5]
-    med_bar = median(bar_durs) if bar_durs else 2.0
-    target_phrase = max(3.6, min(6.6, round(4.8 / max(0.6, med_bar)) * med_bar))
-    if duration >= 15.0:
-        target_phrase = min(target_phrase, max(4.2, duration / 4.2))
+        bar_durs = [b - a for a, b in zip(bar_edges, bar_edges[1:]) if b - a >= 0.5]
+        med_bar = median(bar_durs) if bar_durs else 2.0
+        target_phrase = max(3.6, min(6.6, round(4.8 / max(0.6, med_bar)) * med_bar))
+        if duration >= 15.0:
+            target_phrase = min(target_phrase, max(4.2, duration / 4.2))
 
-    # Step 1: Anchor phrase boundaries directly onto detected macro drops first!
-    anchor_drops = []
-    if local_drops:
-        for dt, ds in sorted(local_drops, key=lambda x: -x[1]):
-            if ds >= 0.45 and all(abs(dt - a) >= 2.6 for a, _ in anchor_drops):
-                anchor_drops.append((round(dt, 3), ds))
-    else:
-        # Fallback when `drops` wasn't passed: detect sharp beat-level macro energy jumps.
-        beat_es = [b[1] for b in local_beats]
-        med_be = median(beat_es) if beat_es else 0.0
-        cands = []
-        for idx in range(3, len(local_beats) - 2):
-            bt = local_beats[idx][0]
-            if not (1.8 <= bt <= duration - 1.8):
+        # Step 1: Anchor phrase boundaries directly onto detected macro drops first!
+        anchor_drops = []
+        if local_drops:
+            for dt, ds in sorted(local_drops, key=lambda x: -x[1]):
+                if ds >= 0.45 and all(abs(dt - a) >= 2.6 for a, _ in anchor_drops):
+                    anchor_drops.append((round(dt, 3), ds))
+        else:
+            # Fallback when `drops` wasn't passed: detect sharp beat-level macro energy jumps.
+            beat_es = [b[1] for b in local_beats]
+            med_be = median(beat_es) if beat_es else 0.0
+            cands = []
+            for idx in range(3, len(local_beats) - 2):
+                bt = local_beats[idx][0]
+                if not (1.8 <= bt <= duration - 1.8):
+                    continue
+                pre = sum(beat_es[max(0, idx - 3):idx]) / min(3, idx)
+                post = sum(beat_es[idx:min(len(beat_es), idx + 3)]) / min(3, len(beat_es) - idx)
+                if pre > 1e-5 and post >= pre * 1.35 and (post - pre) >= med_be * 0.22:
+                    cands.append(((post - pre) * (post / pre), bt))
+            cands.sort(reverse=True)
+            for _, bt in cands:
+                if all(abs(bt - a) >= 3.0 for a, _ in anchor_drops):
+                    anchor_drops.append((round(bt, 3), 0.75))
+        anchor_drops.sort(key=lambda x: x[0])
+        drop_times = {t for t, _ in anchor_drops}
+
+        # Step 2: Subdivide each inter-drop span along bar edges so no drop is ever straddled.
+        anchors = [0.0] + [t for t, _ in anchor_drops] + [round(duration, 3)]
+        bounds = [0.0]
+        for a, b in zip(anchors, anchors[1:]):
+            if b - a < 0.5:
                 continue
-            pre = sum(beat_es[max(0, idx - 3):idx]) / min(3, idx)
-            post = sum(beat_es[idx:min(len(beat_es), idx + 3)]) / min(3, len(beat_es) - idx)
-            if pre > 1e-5 and post >= pre * 1.35 and (post - pre) >= med_be * 0.22:
-                cands.append(((post - pre) * (post / pre), bt))
-        cands.sort(reverse=True)
-        for _, bt in cands:
-            if all(abs(bt - a) >= 3.0 for a, _ in anchor_drops):
-                anchor_drops.append((round(bt, 3), 0.75))
-    anchor_drops.sort(key=lambda x: x[0])
-    drop_times = {t for t, _ in anchor_drops}
-
-    # Step 2: Subdivide each inter-drop span along bar edges so no drop is ever straddled.
-    anchors = [0.0] + [t for t, _ in anchor_drops] + [round(duration, 3)]
-    bounds = [0.0]
-    for a, b in zip(anchors, anchors[1:]):
-        if b - a < 0.5:
-            continue
-        for pt in _subdivide_span(a, b, bar_edges, target_phrase):
-            if pt > bounds[-1] + 0.4:
-                bounds.append(pt)
-    if abs(bounds[-1] - duration) > 0.01:
-        bounds[-1] = round(duration, 3)
+            for pt in _subdivide_span(a, b, bar_edges, target_phrase):
+                if pt > bounds[-1] + 0.4:
+                    bounds.append(pt)
+        if abs(bounds[-1] - duration) > 0.01:
+            bounds[-1] = round(duration, 3)
 
     # Step 3: Compute per-phrase metrics.
     phrases = []

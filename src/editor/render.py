@@ -1,7 +1,7 @@
 """Render a directed plan to a 1080p24 MP4 and an editable XML timeline."""
 from pathlib import Path
 
-from . import compositor, finishing, limits, transitions, velocity
+from . import compositor, finishing, interpolate, limits, transitions, velocity
 from .edit import FPS, Shot
 from .looks import (LOOKS, shot_filter, speed_is_active, speed_keyframes,
                     speed_source_seconds, speed_spec, transition_spec)
@@ -57,25 +57,38 @@ def _build_norm_map(tracks):
     return norm_map
 
 
-def _make_shot(*args, composite=None, look=None, framing=None, **kwargs):
+def _make_shot(*args, composite=None, look=None, framing=None, interp=None, **kwargs):
     try:
-        return Shot(*args, composite=composite, look=look, framing=framing, **kwargs)
+        return Shot(*args, composite=composite, look=look, framing=framing, interp=interp, **kwargs)
     except TypeError:
         return Shot(*args, **kwargs)
 
 
-def render_shot(clips, item, dest, preroll=0, handle=0, blur_in=None, blur_out=None,
-                tint_in=False, tint_out=False, look="native", edge_in=None, edge_out=None,
-                normalize=None):
+def _track_cuts_map(tracks):
+    """Map 1-based clip index -> cached cut timestamps from handles card."""
+    cuts_map = {}
+    if not tracks:
+        return cuts_map
+    for idx, track in enumerate(tracks, 1):
+        if not isinstance(track, dict):
+            continue
+        clip_id = track.get("clip", idx)
+        card = track.get("card") or {}
+        cuts = card.get("cuts")
+        if cuts:
+            cuts_map[clip_id] = tuple(cuts)
+    return cuts_map
+
+
+def _shot_source_window(clip, item, preroll=0, handle=0):
+    """Compute exact (start, source_len, slot, lead, is_spline, active_speed, spd, source_body, visible)."""
     excerpt = item["excerpt"]
-    clip = clips[excerpt["clip"] - 1]
     slot = max(1, round((item["end"] - item["start"]) * FPS))
     slot_seconds = slot / FPS
     legal = max(1, round(float(excerpt.get("dur") or slot_seconds) * FPS))
     visible = min(slot, legal)
     lead = min(preroll, max(0, round(excerpt["start"] * FPS)))
     lead_seconds = lead / FPS
-    total = lead + slot + handle
     start = max(0.0, excerpt["start"] - lead_seconds)
     available = clip.frames / clip.fps if clip.fps else 0
 
@@ -86,7 +99,6 @@ def render_shot(clips, item, dest, preroll=0, handle=0, blur_in=None, blur_out=N
         active_speed = spd
         needed_body = velocity.source_seconds(active_speed, slot_seconds)
         if available and start + lead_seconds + needed_body > available + 0.04:
-            # Never overrun source media; fall back safely to 1.0x when headroom is short.
             active_speed = None
             is_spline = False
             spd = speed_spec("normal")
@@ -96,7 +108,6 @@ def render_shot(clips, item, dest, preroll=0, handle=0, blur_in=None, blur_out=N
         if active_speed:
             needed_body = speed_source_seconds(active_speed, slot_seconds)
             if available and start + lead_seconds + needed_body > available + 0.04:
-                # Never overrun source media; fall back safely to 1.0x when headroom is short.
                 active_speed = None
                 spd = speed_spec("normal")
 
@@ -114,15 +125,29 @@ def render_shot(clips, item, dest, preroll=0, handle=0, blur_in=None, blur_out=N
 
     if available and start + source_len > available:
         if start + needed_no_handle <= available:
-            # Keep start anchored; tpad supplies any missing tail handle frames.
             source_len = available - start
         else:
             start = max(0.0, available - needed_no_handle)
             source_len = needed_no_handle
 
+    return start, source_len, slot, lead, is_spline, active_speed, spd, source_body, visible
+
+
+def render_shot(clips, item, dest, preroll=0, handle=0, blur_in=None, blur_out=None,
+                tint_in=False, tint_out=False, look="native", edge_in=None, edge_out=None,
+                normalize=None, interp_proxy=None):
+    excerpt = item["excerpt"]
+    clip = clips[excerpt["clip"] - 1]
+    start, source_len, slot, lead, is_spline, active_speed, spd, source_body, visible = (
+        _shot_source_window(clip, item, preroll=preroll, handle=handle)
+    )
+    slot_seconds = slot / FPS
+    lead_seconds = lead / FPS
+    total = lead + slot + handle
+
     norm_filter = normalize if normalize is not None else (item.get("normalize") or "")
-    # Pass spline specs through so shot_filter can add minterpolate/tmix.
-    # compile_setpts owns the actual remap; shot_filter must not emit a second setpts.
+    # When backed by a Flowframes high-FPS proxy, disable FFmpeg frame-blending ghosting.
+    use_proxy = bool(interp_proxy and interp_proxy.get("path"))
     filter_speed = active_speed
     try:
         vf = shot_filter(
@@ -130,7 +155,7 @@ def render_shot(clips, item, dest, preroll=0, handle=0, blur_in=None, blur_out=N
             correct=item.get("correct"), look=look,
             speed=filter_speed, slot_seconds=slot_seconds, lead_seconds=lead_seconds,
             edge_in=edge_in, edge_out=edge_out,
-            normalize=norm_filter, skip_setpts=is_spline,
+            normalize=norm_filter, slowmo_blend=not use_proxy, skip_setpts=is_spline,
             slot_frames=slot, preroll_frames=lead,
         )
     except TypeError:
@@ -151,7 +176,15 @@ def render_shot(clips, item, dest, preroll=0, handle=0, blur_in=None, blur_out=N
     if (not active_speed and slot > visible) or handle > 0:
         pad = max(0.4, (max(0, slot - visible) + handle) / FPS + 0.5)
         vf += f",tpad=stop_mode=clone:stop_duration={pad:.3f}"
-    run(["-ss", f"{start:.3f}", "-t", f"{source_len:.3f}", "-i", str(clip.path), "-an",
+
+    if use_proxy:
+        input_path = interp_proxy["path"]
+        input_start = max(0.0, start - float(interp_proxy.get("trim_start", 0.0)))
+    else:
+        input_path = clip.path
+        input_start = start
+
+    run(["-ss", f"{input_start:.3f}", "-t", f"{source_len:.3f}", "-i", str(input_path), "-an",
          "-vf", vf, "-frames:v", str(total), *_ENC_ARGS, str(dest)])
     return clip, slot, lead, spd, source_body
 
@@ -471,7 +504,10 @@ def _stitch_timeline(shot_files, cuts, lengths, leads, totals, folder):
 
 def render(dest, clips, plan, music, duration, title, look=None, keep_shots=False,
            framing="full", phrases=None, drops=None, climax=None,
-           fx_intensity="balanced", tracks=None, start=0.0):
+           fx_intensity="balanced", tracks=None, start=0.0,
+           interp_mode="off", interp_model="auto", interp_device="auto",
+           interp_max_factor=2, interp_img_ext="jpg", interp_cache_dir=None,
+           flowframes_base=None, interp_report=None):
     limits.ensure_headroom()
     dest = Path(dest)
     parts = dest / "shots"
@@ -495,6 +531,32 @@ def render(dest, clips, plan, music, duration, title, look=None, keep_shots=Fals
 
     cuts, preroll, tail = _plan_cuts(plan, lengths)
     norm_map = _build_norm_map(tracks)
+    cuts_map = _track_cuts_map(tracks)
+
+    # Optional Flowframes optical-flow interpolation for budgeted slow-mo/speed-ramp shots.
+    mode_key = str(interp_mode or "off").strip().lower()
+    if mode_key not in interpolate.INTERP_MODES:
+        mode_key = "off"
+    interp_candidates = {}
+    interp_stats = {
+        "enabled": False, "mode": mode_key, "engine": "rife-ncnn",
+        "model": str(interp_model or "auto"), "max_factor": int(interp_max_factor or 2),
+        "shots_interpolated": 0, "total_source_s": 0.0, "peak_temp_mb": 0.0,
+        "proxy_total_mb": 0.0, "elapsed_s": 0.0, "shots": [], "fallbacks": [],
+    }
+    if mode_key in ("auto", "on"):
+        caps = interpolate.capabilities(flowframes_base)
+        if not caps["available"]:
+            if mode_key == "on":
+                raise ValueError(caps["reason"])
+            interp_stats["fallbacks"].append(caps["reason"])
+        else:
+            interp_stats["enabled"] = True
+            interp_candidates = interpolate.select_candidates(
+                plan, clips, duration, max_factor=interp_max_factor
+            )
+
+    interp_dir = dest / "interp"
     look = look or next((item.get("look") for item in plan if item.get("look")), "native")
     look_key = str(look or "native").strip().lower() or "native"
     framing_key = str(framing or "full").strip().lower() or "full"
@@ -516,25 +578,98 @@ def render(dest, clips, plan, music, duration, title, look=None, keep_shots=Fals
             norm_filter = item.get("normalize")
             if norm_filter is None:
                 norm_filter = norm_map.get(item["excerpt"]["clip"], "")
+
+            interp_proxy = None
+            cand = interp_candidates.get(i)
+            if cand:
+                raw_clip = clips[item["excerpt"]["clip"] - 1]
+                win_start, win_len, _s, _l, _isp, _act, _spd, _sb, _vis = _shot_source_window(
+                    raw_clip, item, preroll=preroll[i], handle=tail[i]
+                )
+                clip_s = raw_clip.frames / raw_clip.fps if raw_clip.fps else 0.0
+                proxy_dest = interp_dir / f"shot-{i:03d}-{cand['factor']}x.mp4"
+                try:
+                    interp_proxy = interpolate.interpolate_window(
+                        clip_path=raw_clip.path,
+                        clip_seconds=clip_s,
+                        src_start=win_start,
+                        src_dur=win_len,
+                        dest_mp4=proxy_dest,
+                        src_fps=raw_clip.fps or FPS,
+                        factor=cand["factor"],
+                        max_factor=interp_max_factor,
+                        model=interp_model,
+                        device=interp_device,
+                        img_ext=interp_img_ext,
+                        cut_times=cuts_map.get(item["excerpt"]["clip"], ()),
+                        base_dir=flowframes_base,
+                        cache_dir=interp_cache_dir,
+                        scratch_root=parts,
+                    )
+                    interp_stats["shots_interpolated"] += 1
+                    interp_stats["total_source_s"] = round(
+                        interp_stats["total_source_s"] + (interp_proxy["trim_end"] - interp_proxy["trim_start"]), 3
+                    )
+                    interp_stats["peak_temp_mb"] = max(interp_stats["peak_temp_mb"], interp_proxy["peak_temp_mb"])
+                    interp_stats["proxy_total_mb"] = round(
+                        interp_stats["proxy_total_mb"] + interp_proxy["proxy_mb"], 2
+                    )
+                    interp_stats["elapsed_s"] = round(
+                        interp_stats["elapsed_s"] + interp_proxy["elapsed_s"], 2
+                    )
+                    interp_stats["model"] = interp_proxy["model"]
+                    interp_stats["shots"].append({
+                        "shot": i, "factor": interp_proxy["factor"], "fps": interp_proxy["fps"],
+                        "reason": cand["reason"], "min_speed": cand["min_speed"],
+                        "proxy_mb": interp_proxy["proxy_mb"], "cached": interp_proxy["cached"],
+                    })
+                    item["interp"] = {
+                        "factor": interp_proxy["factor"], "fps": interp_proxy["fps"],
+                        "model": interp_proxy["model"], "reason": cand["reason"],
+                    }
+                except ValueError as exc:
+                    if mode_key == "on":
+                        raise
+                    interp_stats["fallbacks"].append(f"shot {i}: {exc}")
+                    interp_proxy = None
+
             clip, frames, lead, spd, source_body = render_shot(
                 clips, item, shot, preroll[i], tail[i],
                 look=shot_look,
                 normalize=norm_filter,
+                interp_proxy=interp_proxy,
             )
             files.append(shot)
             leads.append(lead)
             totals.append(lead + frames + tail[i])
 
-            source_in = round(item["excerpt"]["start"] * clip.fps)
+            # Prefer the compact trimmed interpolated proxy Clip for DaVinci Resolve XML
+            # to keep Resolve RAM low and preserve smooth interpolated slow-mo.
+            xml_clip = clip
+            interp_meta = None
+            if interp_proxy and interp_proxy.get("clip") is not None:
+                p_clip = interp_proxy["clip"]
+                xml_clip = p_clip
+                local_in_s = max(0.0, float(item["excerpt"]["start"]) - float(interp_proxy["trim_start"]))
+                source_in = min(max(0, p_clip.frames - 1), round(local_in_s * p_clip.fps))
+                interp_meta = {
+                    "factor": interp_proxy["factor"],
+                    "fps": p_clip.fps,
+                    "model": interp_proxy["model"],
+                    "proxy": str(interp_proxy["path"]),
+                }
+            else:
+                source_in = round(item["excerpt"]["start"] * clip.fps)
+
             spd_is_spline = _is_spline_speed(spd)
             spd_active = spd_is_spline or speed_is_active(spd)
-            source_span = round(source_body * clip.fps) if spd_active else round(frames * clip.fps / FPS)
-            source_out = min(clip.frames, max(source_in + 1, source_in + source_span))
+            source_span = round(source_body * xml_clip.fps) if spd_active else round(frames * xml_clip.fps / FPS)
+            source_out = min(xml_clip.frames, max(source_in + 1, source_in + source_span))
             effect_name = item.get("effect") or "none"
             if spd_is_spline:
-                kfs = velocity.resolve_keyframes(spd, frames, source_in, clip.fps, FPS)
+                kfs = velocity.resolve_keyframes(spd, frames, source_in, xml_clip.fps, FPS)
             elif spd_active:
-                kfs = speed_keyframes(spd, frames, source_in, clip.fps, FPS)
+                kfs = speed_keyframes(spd, frames, source_in, xml_clip.fps, FPS)
             else:
                 kfs = ()
             executed = cuts[i] if i else {"kind": "cut", "out_frames": 0}
@@ -551,7 +686,7 @@ def render(dest, clips, plan, music, duration, title, look=None, keep_shots=Fals
             elif item.get("composite"):
                 xml_transition = item["transition"] if i else "cut"
             xml_shots.append(_make_shot(
-                clip, cursor, cursor + frames, source_in, source_out,
+                xml_clip, cursor, cursor + frames, source_in, source_out,
                 effect_name in ("punch_in", "punch_out", "zoom_settle", "zoom_punch"),
                 xml_transition,
                 xml_fade,
@@ -562,6 +697,7 @@ def render(dest, clips, plan, music, duration, title, look=None, keep_shots=Fals
                 composite=executed_comp,
                 look=look_key,
                 framing=framing_key,
+                interp=interp_meta,
             ))
             cursor += frames
 
@@ -610,6 +746,10 @@ def render(dest, clips, plan, music, duration, title, look=None, keep_shots=Fals
                 parts.rmdir()
             except OSError:
                 pass
+
+    if isinstance(interp_report, dict):
+        interp_report.clear()
+        interp_report.update(interp_stats)
 
     timeline = dest / "AnimeEditorPlus.xml"
     try:

@@ -64,11 +64,25 @@ canvas { display: block; width: 100%; height: 100%; touch-action: pan-y }
 .wave.active canvas { cursor: ew-resize; touch-action: none }
 .transport, output { font-variant-numeric: tabular-nums }
 .transport { font-size: 14px }
-.wave-legend { display: inline-flex; align-items: center; gap: 6px; margin-left: 10px; font-size: 12px; color: #b7bad8 }
-.wave-legend i { display: inline-block; width: 8px; height: 8px; border-radius: 2px }
+.wave-legend { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 6px; margin-left: 10px; font-size: 12px; color: #b7bad8 }
+.wave-legend i { display: inline-block; width: 8px; height: 8px; border-radius: 2px; flex: none }
+.transport .inline { flex-wrap: wrap }
 .wave-legend .sw-beat { background: #90efd3 }
 .wave-legend .sw-drop { background: #ffb86c; margin-left: 6px }
 .wave-legend .sw-riser { background: #b388ff; margin-left: 6px }
+.wave-legend .sw-cut { background: #7af0ff; margin-left: 6px }
+.section-tools { margin-top: 14px; padding-top: 12px; border-top: 1px solid #ffffff18 }
+.section-tools p, .section-tools span, .section-tools output, .section-tools li { color: #c0c4df; font-size: 13px }
+.section-actions, .margin-row { margin-top: 10px; flex-wrap: wrap }
+.margin-row { display: flex; gap: 16px; align-items: center; justify-content: space-between }
+.section-tools button { color: white; background: #ffffff10; border-color: #ffffff45; min-height: 34px; padding: 5px 10px }
+.section-tools button:hover:not(:disabled) { background: #ffffff25; color: white }
+.section-tools button[aria-pressed=true] { background: #7af0ff22; border-color: #7af0ff; color: #d9fbff }
+.section-tools .ghost { background: transparent }
+#markList { margin: 8px 0 0; padding: 0; list-style: none; display: flex; flex-wrap: wrap; gap: 6px }
+#markList li { background: #7af0ff18; border: 1px solid #7af0ff55; border-radius: 999px; padding: 2px 8px }
+.length-actions { margin-top: 12px }
+#confirmLength { width: 100% }
 #listen { color: #242342; border: 0; width: 36px; min-height: 36px; padding: 0; border-radius: 100% }
 #listen svg { width: 16px }
 #suggest { color: #dfdcff; padding-right: 4px }

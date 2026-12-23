@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en" data-session="__TOKEN__" data-tools="__TOOLS__">
+<html lang="en" data-session="__TOKEN__" data-tools="__TOOLS__" data-interp="__INTERP__">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -40,8 +40,30 @@
           <div class="row transport">
             <div class="inline"><button id="listen" disabled aria-label="Play selected section"><svg><use href="#play"/></svg></button>
               <output id="interval">0:00 – 0:30</output>
-              <span class="wave-legend" id="waveLegend" hidden><i class="sw-beat"></i>Strong beat<i class="sw-drop"></i>Beat drop<i class="sw-riser"></i>Riser/breath</span></div>
+              <span class="wave-legend" id="waveLegend" hidden><i class="sw-beat"></i>Strong beat<i class="sw-drop"></i>Beat drop<i class="sw-riser"></i>Riser/breath<i class="sw-cut"></i>Your cut</span></div>
             <button class="ghost" id="suggest" disabled><svg><use href="#spark"/></svg>Find highlight</button>
+          </div>
+          <div class="section-tools" id="sectionTools" hidden>
+            <p id="sectionNote">Confirm the AMV length, then place the section, jump through it, mark cuts, and nudge the edges.</p>
+            <div class="inline section-actions">
+              <button type="button" id="markCuts" disabled aria-pressed="false">Mark transitions</button>
+              <button type="button" id="markNow" disabled title="Drop a beat-snapped transition mark at the playhead (M)">Mark at playhead (M)</button>
+              <button type="button" class="ghost" id="clearMarks" disabled>Clear marks</button>
+            </div>
+            <div class="margin-row" id="marginRow">
+              <div class="inline">
+                <span>Start</span>
+                <button type="button" id="startEarlier" disabled aria-label="Include a little more before the section">−</button>
+                <button type="button" id="startLater" disabled aria-label="Start a little later">+</button>
+              </div>
+              <div class="inline">
+                <span>End</span>
+                <button type="button" id="endEarlier" disabled aria-label="End a little earlier">−</button>
+                <button type="button" id="endLater" disabled aria-label="Include a little more after the section">+</button>
+              </div>
+              <output id="marginInfo">Edges locked until length is confirmed</output>
+            </div>
+            <ul id="markList"></ul>
           </div>
         </section>
         <section class="panel library">
@@ -82,6 +104,10 @@
         <div class="presets" id="presets">
           <button>15s</button><button>30s</button><button>45s</button><button>60s</button>
         </div>
+        <div class="inline length-actions">
+          <button type="button" id="confirmLength" disabled>Confirm length</button>
+          <button type="button" class="ghost" id="changeLength" hidden>Change length</button>
+        </div>
         <div class="field row"><label for="start">Start <small>in seconds</small></label><input type="number" id="start" value="0" min="0" step="0.01" disabled></div>
         <div class="field"><label for="style">Flow style</label>
           <select id="style">
@@ -121,6 +147,13 @@
             <option value="subtle">Subtle</option>
             <option value="balanced" selected>Balanced</option>
             <option value="bold">Bold</option>
+          </select>
+        </div>
+        <div class="field"><label for="interp">Slow-mo interp</label>
+          <select id="interp">
+            <option value="off" selected>Off (FFmpeg blend)</option>
+            <option value="2x">Flowframes 2× (48 fps)</option>
+            <option value="4x">Flowframes 4× (short clips)</option>
           </select>
         </div>
         <div class="field"><label for="direction">Director note <small>this is the cut</small></label>

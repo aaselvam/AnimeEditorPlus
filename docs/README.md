@@ -15,6 +15,8 @@ The root [README.md](../README.md) is the user guide: install, make an edit, imp
 | [agent-guide.md](agent-guide.md) | You are an agent working in this repo |
 | [data-layout.md](data-layout.md) | You touch songs, footage, library caches, or scratch |
 | [creative-xfactor-plan.md](creative-xfactor-plan.md) | You are implementing the phased Creative "X-Factor" roadmap |
+| [flowframes-integration-plan.md](flowframes-integration-plan.md) | Flowframes RIFE speed-ramp interpolation plan & guardrails |
+| [flowframes-progress.md](flowframes-progress.md) | Phase-by-phase Flowframes implementation status & benchmarks |
 
 ## Parts of the application
 
