@@ -14,7 +14,7 @@ from pathlib import Path
 
 from src.editor import finishing, library, limits, media, paths
 from src.editor.audio import RATE, analyze, suggest
-from src.editor.director import direct
+from src.editor.director import direct, release_track_samples
 from src.editor.judge import review
 from src.editor.embed import read_sidecar_tags
 from src.editor.looks import STYLE_LOOK, STYLES
@@ -149,15 +149,18 @@ def main():
         args.look, style=args.style, brief=report.get("brief"), treatment=report.get("treatment"))
     resolved_framing = report.get("framing") or args.framing
     music = section(tool, song, start, args.seconds, work)
-    timeline, video, _ = render(work, clips, plan, music, args.seconds,
-                                f"{args.name} • {args.seconds}s", resolved_look,
-                                framing=resolved_framing, phrases=report.get("phrases"),
-                                drops=heard.get("drops"), climax=report.get("climax"),
-                                fx_intensity=args.fx_intensity, tracks=report.get("tracks"),
-                                start=start)
-    review(tool, video, plan, clips, report.get("tracks") or [], args.seconds, work,
-           brief=report.get("brief"), phrases=report.get("phrases"),
-           treatment=report.get("treatment"), climax=report.get("climax"))
+    try:
+        timeline, video, _ = render(work, clips, plan, music, args.seconds,
+                                    f"{args.name} • {args.seconds}s", resolved_look,
+                                    framing=resolved_framing, phrases=report.get("phrases"),
+                                    drops=heard.get("drops"), climax=report.get("climax"),
+                                    fx_intensity=args.fx_intensity, tracks=report.get("tracks"),
+                                    start=start)
+        review(tool, video, plan, clips, report.get("tracks") or [], args.seconds, work,
+               brief=report.get("brief"), phrases=report.get("phrases"),
+               treatment=report.get("treatment"), climax=report.get("climax"))
+    finally:
+        release_track_samples(report.get("tracks"))
     final = next_cut(paths.EDITS, args.name)
     shutil.copy2(video, final)
     sequence = []

@@ -126,3 +126,43 @@ The application caps exist so FFmpeg and the editor cannot push the machine thro
    - Cleaned up temporary cluster files and `shots/shot-*.mp4` after `edit.mp4` finishes (`keep_shots=False`).
 
 Those measurements used `handles.json` schema 3 and `motion.json` schema 9. Current writers use schema 4 and schema 10; a live build rescans older caches when FFmpeg is available.
+
+## Commit headroom (22 Dec 2026)
+
+The `2044 MB of commit is free` failure is the 2 GB commit gate in `limits.ensure_headroom()`, not the 2 GB job RAM cap. On this 16 GB machine, free physical RAM can still be several gigabytes while free commit sits near 2 GB. A leaked `RuntimeBroker.exe` was measured at about 24 GB of commit and 81 MB of working set, which Task Manager's default Memory column does not show. Cursor was about 1.9 GB of commit. The companion itself was about 45 MB while idle.
+
+VRAM on the RTX 4070 does not extend Windows commit. The caps still hide the GPU. After planning, the director now drops the extra `preloaded` sample map, and the companion drops track sample arrays after the judge. Hard-cut shot bodies that already match the encoded file stay `-c copy`; a trim still re-encodes for frame accuracy.
+
+## Capped measurements (22 Dec 2026 evening)
+
+Caps armed. Pool: 23 ready `yutapon_cubes` clips, 9,090 cached motion samples. Song window: 15 s Polaris from 28.22. Model off. `USE_CLIP` off.
+
+| Stage | Result |
+|---|---|
+| Warm `direct()` | 1.80–2.07 s |
+| 20× warm `direct()` after sample release | commit 46 → 57 MB, then oscillated 55–57 MB; handles stayed 152; no leftover `ffmpeg.exe` |
+| Isolated scan of `306329.mp4` (1,486 frames) | 9.3 s wall, 16.4 s under profiler |
+| `action_motion` on 399 real 64×36 pairs | 2.1 ms/pair |
+| 15 s render after the setpts fix | 78.3 s, twice, identical 23,706,589-byte MP4 |
+| Python peak commit during render | 53–57 MB |
+| FFmpeg peak commit during render | 803 MB, one child at a time |
+| Shot encodes | 5 calls, 23–25 s |
+| Body trims | 4 calls, 10.7 s |
+| Whip bridge | 1 call, 0.6 s |
+| Finishing pass | 42–44 s |
+
+FFmpeg 7.0.1 accepts nested `if()` through 96 levels and rejects 97. The 15 s plan emitted 121–127 nested levels on the long spline shots, so those encodes failed before the compiler change. A flat sum of the same per-frame pieces encoded a 135-piece curve. On a 2.4 s `whip_u_curve`, nested and flat expressions produced identical decoded RGB hashes (`7e7706b8…`).
+
+Finishing subsets on the kept 15 s master, each including a CRF 16 re-encode:
+
+| Graph | Time |
+|---|---|
+| `null` re-encode | 14.7 s |
+| bloom only | 15.8 s |
+| unsharp only | 15.2 s |
+| grain only | 19.2 s |
+| vignette only | 17.4 s |
+| full ember, no bars | 44.5 s |
+| full ember, dynamic bars | 44.2 s |
+
+The finishing look is the remaining render cost. Dropping grain, bloom, vignette, or the CRF 16 re-encode would change the picture, so those filters stayed.

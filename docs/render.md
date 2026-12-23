@@ -14,7 +14,7 @@ Transitions are quick (2–6 frames, `0.08–0.25s`) and include hard cut, match
 
 Clip-entry accents use cubic/quadratic easing (`zoom_settle`, `zoom_punch`, `impact_shake`, `exposure_pop`, `slow_push`, `punch_in`, `punch_out`).
 
-`velocity.py` provides C1-smooth cubic Hermite time-remapping splines (`whip_u_curve`, `apex_lock_ramp`, `beat_pulse_ramp`, `riser_accel`, `dramatic_slowmo_drop`) with exact integral conservation between `[min_rate, max_rate]`. Speed scaling presets (`SPEED_PRESETS`) also remain supported for backward compatibility. `shot_filter` applies a single-pass monotonic `setpts` expression before `fps=24`, uses `minterpolate` motion blending on slow-mo ranges and `tmix` shutter blur on fast whip spans, then scales/crops to 1920×1080 and applies entry accents, directional blur, or edge treatments (`warm`, `bright`, `glitch`).
+`velocity.py` provides C1-smooth cubic Hermite time-remapping splines (`whip_u_curve`, `apex_lock_ramp`, `beat_pulse_ramp`, `riser_accel`, `dramatic_slowmo_drop`) with exact integral conservation between `[min_rate, max_rate]`. Speed scaling presets (`SPEED_PRESETS`) also remain supported for backward compatibility. `compile_setpts` writes the per-frame Hermite pieces as a flat sum of exclusive `if()` terms, because FFmpeg rejects nested `if()` deeper than 96 levels. `shot_filter` applies that single-pass monotonic `setpts` expression before `fps=24`, uses `minterpolate` motion blending on slow-mo ranges and `tmix` shutter blur on fast whip spans, then scales/crops to 1920×1080 and applies entry accents, directional blur, or edge treatments (`warm`, `bright`, `glitch`).
 
 ## Localized micro-bridges & V2 compositor
 
@@ -32,7 +32,7 @@ Clip-entry accents use cubic/quadratic easing (`zoom_settle`, `zoom_punch`, `imp
 
 ## Join
 
-`render` plans hard cuts, physics bridges, and V2 composites with `_plan_cuts`, then stitches them with `_stitch_timeline`. Hard-cut shots stay untouched (`-c copy`) when they have no preroll or tail. Bridges and composites render only the touching overlap frames. All resulting segments are concatenated in linear time with FFmpeg's concat demuxer (`-f concat -safe 0 -c copy`), followed by the single-pass `finishing.py` Adjustment Clip pass when enabled.
+`render` plans hard cuts, physics bridges, and V2 composites with `_plan_cuts`, then stitches them with `_stitch_timeline`. A shot body stays untouched when the concat slice is already the entire encoded file. Any other body trim still re-encodes so the cut stays frame-accurate. Bridges and composites render only the touching overlap frames. All resulting segments are concatenated in linear time with FFmpeg's concat demuxer (`-f concat -safe 0 -c copy`), followed by the single-pass `finishing.py` Adjustment Clip pass when enabled.
 
 Intermediate cluster files and `shots/shot-*.mp4` are removed once `edit.mp4` is written (`keep_shots=False` by default). For direct callers passing ungraded shots (`already_graded=False`), `join` still supports a single final linear grade pass.
 

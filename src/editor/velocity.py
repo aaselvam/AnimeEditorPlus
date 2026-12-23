@@ -1033,10 +1033,11 @@ def _dense_hermite_points(curve, slot_seconds=None, sample_dt=None):
 def compile_setpts(curve, slot_seconds=None, lead_seconds=0.0):
     """Compile adaptive piecewise breakpoints into a single-pass FFmpeg ``setpts`` filter.
 
-    Follows the exact nesting convention of ``looks.speed_setpts_filter``, continuing
-    at 1.0x past ``slot_seconds`` so overlap handles remain crisp. Spline curves are
-    densified by sampling ``eval_src`` every frame at 24 fps so the piecewise-linear
-    remap tracks the C1 Hermite path.
+    Writes exclusive piecewise terms as a flat sum, continuing at 1.0x past
+    ``slot_seconds`` so overlap handles remain crisp. Spline curves are densified
+    by sampling ``eval_src`` every frame at 24 fps so the piecewise-linear remap
+    tracks the C1 Hermite path. Nested ``if()`` is not used: FFmpeg rejects that
+    form at 97 levels, and a 4 s spline needs about 120 pieces.
     """
     pts = _curve_points(curve)
     base_dur = float(curve.get("slot_dur", pts[-1][0]))
@@ -1081,17 +1082,19 @@ def compile_setpts(curve, slot_seconds=None, lead_seconds=0.0):
     if not pieces:
         return ""
 
-    # Nest right-to-left: if(lt(X, s_end), t_start + (X - s_start)/rate, next_branch)
-    # where X = (PTS-STARTPTS)*TB (zero-based source seconds).
+    # Flat sum of exclusive pieces. Nested if() fails FFmpeg's expression parser
+    # at 97 levels; a 4 s spline sampled every frame needs about 120 pieces.
+    # X = (PTS-STARTPTS)*TB is zero-based source seconds.
     x = "(PTS-STARTPTS)*TB"
     last_s_end = pieces[-1][1]
     last_t_end = t_cur
-    # Tail handle frames past slot end continue at 1.0x so overlap handles stay crisp.
-    expr = f"{last_t_end:.5f}+({x}-{last_s_end:.5f})"
-    for s_start, s_end, t_start, p_rate in reversed(pieces):
+    terms = []
+    for s_start, s_end, t_start, p_rate in pieces:
         branch = f"{t_start:.5f}+({x}-{s_start:.5f})/{p_rate:.5f}"
-        expr = f"if(lt({x},{s_end:.5f}),{branch},{expr})"
-    return f"setpts='({expr})/TB'"
+        terms.append(f"if(gte({x},{s_start:.5f})*lt({x},{s_end:.5f}),{branch},0)")
+    # Tail handle frames past slot end continue at 1.0x so overlap handles stay crisp.
+    terms.append(f"if(gte({x},{last_s_end:.5f}),{last_t_end:.5f}+({x}-{last_s_end:.5f}),0)")
+    return f"setpts='(({'+'.join(terms)})/TB)'"
 
 
 def resolve_keyframes(curve, slot_frames, source_in, clip_fps, timeline_fps=24):

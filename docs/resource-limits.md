@@ -18,7 +18,9 @@ The process also runs at below-normal priority. CUDA, HIP, and OpenCL are hidden
 
 ## Headroom
 
-The next FFmpeg step stops when free physical RAM is under 1.5 GB or free commit is under 2 GB. The error names the missing headroom.
+The next FFmpeg step stops when free physical RAM is under 1.5 GB or free commit is under 2 GB. If the first reading is short, AnimeEditor+ waits 2 seconds and checks again, so a brief dip of a few megabytes can recover. If the machine is still short, the error names free RAM, free commit, the job RAM cap, and the largest commit consumers on the machine.
+
+Windows commit is physical RAM plus the pagefile. GPU memory is a separate pool and is not used as overflow RAM. `limits.banner()` prints the same free-RAM and free-commit snapshot at startup.
 
 ## One job at a time
 

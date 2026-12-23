@@ -370,6 +370,11 @@ def _plan_cuts(plan, lengths):
     return cuts, preroll, tail
 
 
+def _slice_is_complete(start_frame, frame_count, total_frames):
+    """True when the concat body is already the entire encoded shot file."""
+    return int(start_frame) <= 0 and int(frame_count) == int(total_frames) and int(frame_count) > 0
+
+
 def _trim_shot_slice(src_path, start_frame, frame_count, dest):
     """Trim a frame-exact contiguous body slice from a pre-rendered shot clip."""
     start = max(0, int(start_frame))
@@ -405,7 +410,7 @@ def _stitch_timeline(shot_files, cuts, lengths, leads, totals, folder):
         body_start = leads[i] + take_left[i]
         body_frames = lengths[i] - take_left[i] - take_right[i]
         if body_frames > 0:
-            if body_start == 0 and body_frames == totals[i]:
+            if _slice_is_complete(body_start, body_frames, totals[i]):
                 segments.append(Path(shot_files[i]))
             else:
                 body_path = folder / f"_body_{i:03d}.mp4"

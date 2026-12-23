@@ -7,6 +7,7 @@ the rest of the machine with it.
 import os
 import sys
 import threading
+import time
 from contextlib import contextmanager
 
 # Companion, preview, and project builds. CLIP encoding gets a little more room.
@@ -21,6 +22,8 @@ MIN_FREE_RAM = 1536 * 1024 ** 2
 MIN_FREE_COMMIT = 2 * 1024 ** 3
 MAX_CAPTURE = 64 * 1024 ** 2
 VRAM_BYTES = 0
+HEADROOM_RECHECK_SECONDS = 2.0
+TOP_COMMIT_COUNT = 5
 MUTEX_NAME = "Local\\AnimeEditorPlus.Instance"
 
 _armed = False
@@ -40,8 +43,15 @@ def _exe_name(value):
 def banner():
     memory = ENCODE_MEMORY if _encode else JOB_MEMORY
     note = f" ({_job_note})" if _job_note else ""
+    free, commit = available_ram(), available_commit()
+    snapshot = (
+        f" Headroom: {free // (1024 ** 2)} MB RAM free, "
+        f"{commit // (1024 ** 2)} MB commit free."
+        f"{_commit_consumer_note()}"
+    )
     return (f"Resource caps: {memory // (1024 ** 3)} GB RAM, {CPU_PERCENT}% CPU, "
-            f"{THREADS} threads, {VRAM_BYTES} bytes of GPU memory, one job at a time.{note}")
+            f"{THREADS} threads, {VRAM_BYTES} bytes of GPU memory, one job at a time.{note}"
+            f"{snapshot}")
 
 
 def available_ram():
@@ -61,17 +71,46 @@ def available_commit():
     return available_ram()
 
 
+def top_commit_processes(limit=TOP_COMMIT_COUNT):
+    """Return the largest Windows commit consumers as (name, pid, commit_bytes)."""
+    if sys.platform != "win32" or limit <= 0:
+        return []
+    try:
+        return _windows_top_commit(int(limit))
+    except (AttributeError, OSError, ValueError, TypeError):
+        return []
+
+
 def ensure_headroom():
-    free = available_ram()
-    commit = available_commit()
+    free, commit = available_ram(), available_commit()
+    if free < MIN_FREE_RAM or commit < MIN_FREE_COMMIT:
+        time.sleep(HEADROOM_RECHECK_SECONDS)
+        free, commit = available_ram(), available_commit()
+    job = ENCODE_MEMORY if _encode else JOB_MEMORY
+    detail = (
+        f" Free RAM is {free // (1024 ** 2)} MB; free commit is {commit // (1024 ** 2)} MB. "
+        f"AnimeEditor+ job cap is {job // (1024 ** 3)} GB."
+        f"{_commit_consumer_note()}"
+    )
     if free < MIN_FREE_RAM:
         raise ValueError(
             f"Only {free // (1024 ** 2)} MB of RAM is free. "
-            f"AnimeEditor+ needs {MIN_FREE_RAM // (1024 ** 2)} MB free before it starts FFmpeg.")
+            f"AnimeEditor+ needs {MIN_FREE_RAM // (1024 ** 2)} MB free before it starts FFmpeg."
+            f"{detail}")
     if commit < MIN_FREE_COMMIT:
         raise ValueError(
             f"Only {commit // (1024 ** 2)} MB of commit is free. "
-            f"AnimeEditor+ needs {MIN_FREE_COMMIT // (1024 ** 2)} MB of commit before it starts FFmpeg.")
+            f"AnimeEditor+ needs {MIN_FREE_COMMIT // (1024 ** 2)} MB of commit before it starts FFmpeg."
+            f"{detail}")
+
+
+def _commit_consumer_note():
+    rows = top_commit_processes()
+    if not rows:
+        return ""
+    listed = "; ".join(
+        f"{name} (PID {pid}) {commit // (1024 ** 2)} MB" for name, pid, commit in rows)
+    return f" Top commit: {listed}."
 
 
 def ffmpeg_args(argv):
@@ -242,6 +281,83 @@ def _windows_memory():
     if not ctypes.WinDLL("kernel32", use_last_error=True).GlobalMemoryStatusEx(ctypes.byref(status)):
         return MIN_FREE_RAM, MIN_FREE_COMMIT
     return int(status.ullAvailPhys), int(status.ullAvailPageFile)
+
+
+def _windows_top_commit(limit):
+    import ctypes
+    from ctypes import wintypes
+
+    class PROCESSENTRY32W(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", wintypes.DWORD),
+            ("cntUsage", wintypes.DWORD),
+            ("th32ProcessID", wintypes.DWORD),
+            ("th32DefaultHeapID", ctypes.c_size_t),
+            ("th32ModuleID", wintypes.DWORD),
+            ("cntThreads", wintypes.DWORD),
+            ("th32ParentProcessID", wintypes.DWORD),
+            ("pcPriClassBase", ctypes.c_long),
+            ("dwFlags", wintypes.DWORD),
+            ("szExeFile", wintypes.WCHAR * 260),
+        ]
+
+    class PROCESS_MEMORY_COUNTERS(ctypes.Structure):
+        _fields_ = [
+            ("cb", wintypes.DWORD),
+            ("PageFaultCount", wintypes.DWORD),
+            ("PeakWorkingSetSize", ctypes.c_size_t),
+            ("WorkingSetSize", ctypes.c_size_t),
+            ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+            ("PagefileUsage", ctypes.c_size_t),
+            ("PeakPagefileUsage", ctypes.c_size_t),
+        ]
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    psapi = ctypes.WinDLL("psapi", use_last_error=True)
+    kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    kernel32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+    kernel32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+    kernel32.Process32FirstW.restype = wintypes.BOOL
+    kernel32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+    kernel32.Process32NextW.restype = wintypes.BOOL
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    psapi.GetProcessMemoryInfo.argtypes = [
+        wintypes.HANDLE, ctypes.POINTER(PROCESS_MEMORY_COUNTERS), wintypes.DWORD]
+    psapi.GetProcessMemoryInfo.restype = wintypes.BOOL
+
+    TH32CS_SNAPPROCESS = 0x00000002
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    snapshot = kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+    if not snapshot or snapshot == wintypes.HANDLE(-1).value:
+        return []
+    rows = []
+    try:
+        entry = PROCESSENTRY32W()
+        entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+        if not kernel32.Process32FirstW(snapshot, ctypes.byref(entry)):
+            return []
+        while True:
+            pid = int(entry.th32ProcessID)
+            name = str(entry.szExeFile or "")
+            if pid > 0 and name:
+                handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+                if handle:
+                    counters = PROCESS_MEMORY_COUNTERS()
+                    counters.cb = ctypes.sizeof(PROCESS_MEMORY_COUNTERS)
+                    if psapi.GetProcessMemoryInfo(handle, ctypes.byref(counters), counters.cb):
+                        rows.append((name, pid, int(counters.PagefileUsage)))
+                    kernel32.CloseHandle(handle)
+            if not kernel32.Process32NextW(snapshot, ctypes.byref(entry)):
+                break
+    finally:
+        kernel32.CloseHandle(snapshot)
+    rows.sort(key=lambda item: item[2], reverse=True)
+    return rows[:limit]
 
 
 def _arm_windows(encode):
