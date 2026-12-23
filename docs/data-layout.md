@@ -25,7 +25,7 @@ Documents/animeeditorplus_projects/
 
 ## Library identity
 
-`library.clip_id` is a CRC of the resolved source path. `fingerprint` uses file size plus the first and last 256 KB. A renamed file with the same bytes can still be recognized.
+`library.clip_id` is a CRC of the resolved source path. `fingerprint` uses file size plus the first and last 256 KB. A renamed file with the same bytes can still be recognized. Deleting a clip in the editor removes that library folder, the index record, owned source copies, and any Sakuga sidecar.
 
 ## Cache validity
 

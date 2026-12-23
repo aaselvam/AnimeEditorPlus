@@ -39,7 +39,13 @@ test("duration, highlight, editable start, footage gate and stereo selection", (
   assert.ok(read("index.html").includes('id="look"'));
   assert.ok(read("index.html").includes('id="framing"'));
   assert.ok(read("index.html").includes('id="fxIntensity"'));
+  assert.ok(read("index.html").includes('id="selectAll"'));
+  assert.ok(read("index.html").includes('id="selectNone"'));
+  assert.ok(read("index.html").includes('id="deleteSelected"'));
+  assert.ok(read("index.html").includes('id="clipFilter"'));
+  assert.ok(read("index.html").includes('id="lowRes" checked'));
   assert.ok(read("app.js").includes("fx_intensity"));
+  assert.ok(read("app.js").includes("/delete"));
   evaluate(`
     track = {length: 50, beats: [[22, 0.4, 0.9]], drops: [[24, 1.0], [42, 0.8]], starts: {15: 20, 30: 10, 45: 5}};
     clips.set("a", {seconds: 20, selected: true});

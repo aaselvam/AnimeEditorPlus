@@ -55,13 +55,22 @@
             <input type="file" id="local" accept="video/*,.mkv,.mov" multiple hidden>
           </div>
           <div class="row options">
-            <label class="toggle"><input type="checkbox" id="lowRes"> Allow low-res clips <small>(under 720p)</small></label>
+            <label class="toggle"><input type="checkbox" id="lowRes" checked> Allow low-res clips <small>(under 720p)</small></label>
             <small id="folderPath"></small>
+          </div>
+          <div class="clip-tools" id="clipTools" hidden>
+            <input id="clipFilter" type="search" placeholder="Filter clips or folders" autocomplete="off">
+            <div class="inline">
+              <button type="button" class="ghost" id="selectAll">Select all</button>
+              <button type="button" class="ghost" id="selectNone">Select none</button>
+              <button type="button" class="danger" id="deleteSelected">Delete selected</button>
+            </div>
+            <small id="clipSummary"></small>
           </div>
           <div id="empty"><svg><use href="#film"/></svg><strong>Add footage to your edit</strong>
             <p>Load ready clips to use described clips with a playable file.<br>
               Choose a folder only for new footage, or download a Sakugabooru batch.<br>
-              <span id="resNote">720p minimum · 1080p preferred</span></p></div>
+              <span id="resNote">Low-res clips allowed · upscaled to 1080p</span></p></div>
           <div id="clips"></div>
           <div class="issues" hidden><div class="row"><strong>Skipped files</strong><button class="ghost" id="clearIssues">Dismiss</button></div><ul id="issues"></ul></div>
         </section>
@@ -155,6 +164,15 @@
     <div class="actions">
       <button type="button" id="sakugaCancel">Cancel</button>
       <button type="button" class="primary" id="sakugaGo">Download</button>
+    </div>
+  </dialog>
+  <dialog id="confirmDelete">
+    <h2>Delete clips</h2>
+    <p id="deleteSummary"></p>
+    <p>This removes the app’s copies of those videos, plus descriptions, motion scans, stories, embeddings, thumbnails, and Sakuga sidecars. Original files outside the project folder are left in place.</p>
+    <div class="actions">
+      <button type="button" id="deleteCancel">Cancel</button>
+      <button type="button" class="danger" id="deleteGo">Delete</button>
     </div>
   </dialog>
   <dialog id="player"><div class="row"><h2 id="videoTitle"></h2><form method="dialog"><button>Close</button></form></div>

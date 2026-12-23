@@ -48,8 +48,8 @@ The process is capped at 2 GB of RAM, 25% of the CPU, two worker threads, and no
 1. **Choose song** or drop a file onto the soundtrack panel. Use MP3 or WAV for best compatibility (15 seconds to 20 minutes, up to 250 MB). Analysis runs on your computer. Cuts and transitions lock to detected beats and kicks.
 2. Pick a duration, starting at 30 seconds by default. **Find highlight** selects a high-energy section. Drag the highlighted region or enter the start time in seconds to override it.
 3. Click **Load ready clips** to add every clip that already has a description and a playable file. This does not scan source files or write new descriptions. The yutapon cubes set is the ready set, and it is under 720p; loading it does not require the low-res toggle.
-4. **Choose folder** only for footage that is not ready yet. Turn on **Allow low-res clips** for sources under 720p. A clip is described once, then reused until the source file size changes. **Add files** and dropping videos still work.
-5. Pick a **Flow style** and check the clips you want to use.
+4. **Choose folder** only for footage that is not ready yet. **Allow low-res clips** is on by default, so sources under 720p are kept. Turn it off to require 1280×720. A clip is described once, then reused until the source file size changes. **Add files** and dropping videos still work.
+5. Pick a **Flow style** and check the clips you want to use. Clips are grouped by footage folder. **Select all**, **Select none**, and the folder checkbox make a short list without scrolling through every row. **Delete** removes a loaded clip and its saved data: the app’s video copies, library description, scans, story, embeddings, thumbnail, and Sakuga sidecar.
 6. Write a **director note** when you know the cut. That note is the edit: logo, then the computer guy, then the fight. The director follows that order and uses a hard cut when the picture continues. When two shots do not match, a directional blur sells the speed, including a left-to-right smear into a body moving the other way. The note is a short assignment. The model can look up handles and how two frames join, instead of receiving every clip in one dump.
 7. Click **Build timeline**. The finished cut is saved in `edits/` as `edit_1.mp4`, `edit_2.mp4`, and so on. Scratch stays in `work/`. The song is the only timeline audio.
 
@@ -107,7 +107,7 @@ Use music and footage you have permission to edit and publish. Do not put API ke
 
 ## Video compatibility
 
-- Minimum source size for a new import: 1280×720, unless low-res clips are allowed. The app prefers 1080p, rejects clips under 0.35 seconds, and limits individual files to 2 GB.
+- **Allow low-res clips** is on by default. Turn it off to require 1280×720 for a new import. The app prefers 1080p, rejects clips under 0.35 seconds, and limits individual files to 2 GB. Even with low-res allowed, 320×240 is the floor.
 - Without extra tools, use constant-rate H.264 MP4 at 23.976, 24, 25, 29.97, 30, 48, 50, 59.94 or 60 fps.
 - For other formats, variable frame rates, or rendered effects, FFmpeg with `libx264` is needed. The app looks in `tools/ffmpeg.exe`, then PATH, then `Documents/twitchdownloader/ffmpeg.exe`. Conversion keeps the native size at 24 fps; the render scales and crops to 1920×1080. A converted file is stored in that clip's library folder and reused.
 
