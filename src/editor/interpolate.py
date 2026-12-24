@@ -16,6 +16,7 @@ Hard safety guarantees:
   5. Never fails an edit build in ``auto`` mode: cleanly falls back to FFmpeg
      ``minterpolate=mi_mode=blend`` if Flowframes, models, or disk space are unavailable.
 """
+from collections import namedtuple
 import hashlib
 import os
 import shutil
@@ -25,7 +26,7 @@ import threading
 import time
 from pathlib import Path
 
-from . import limits, media, paths, velocity
+from . import eye, limits, media, paths, velocity
 
 # Hard per-shot guardrails (prevent file-size / scratch-disk / RAM explosion).
 MAX_SOURCE_SECONDS = {2: 3.5, 4: 1.5}
@@ -36,10 +37,14 @@ MAX_INTERP_HEIGHT = 1080
 DEFAULT_IMG_EXT = "jpg"
 DEFAULT_MAX_FACTOR = 2
 DEFAULT_DEVICE = "auto"  # "auto" (Vulkan GPU 0, CPU fallback), "gpu" (0), or "cpu" (-1)
+DEFAULT_DEDUP_THRESHOLD = 2.2
+DEFAULT_MAX_INTERP_RUN = 6
 MODEL_PREFERENCE = ("rife-v3.1", "rife-anime", "rife-v3.0", "rife-v2.4")
 INTERP_MODES = ("off", "auto", "on")
 INTERP_DEVICES = ("auto", "gpu", "cpu")
 _STDERR_CAP = 64 * 1024
+
+DedupCel = namedtuple("DedupCel", ("frame", "run", "is_hold"))
 
 
 def _read_env_key(key):
@@ -299,6 +304,94 @@ def split_frame_segments(frame_paths, cut_indices=()):
     return segments
 
 
+def dedup_segment_frames(seg_frames, luma_frames, threshold=DEFAULT_DEDUP_THRESHOLD, max_interp_run=DEFAULT_MAX_INTERP_RUN):
+    """Collapse consecutive duplicate anime cels into ``[(frame_path, run_length, is_hold), ...]``.
+
+    Compares each frame's 64x36 luma buffer against the active unique cel via
+    ``eye.held_luma`` so anime 2s/3s/4s/5s/6s cels are deduped cleanly while
+    preserving exact total frame count (``sum(run) == len(seg_frames)``). Runs
+    exceeding ``max_interp_run`` are marked ``is_hold=True`` so static pauses
+    stay crisp instead of smearing.
+    """
+    frames = list(seg_frames or ())
+    if not frames:
+        return []
+    lumas = list(luma_frames or ())
+    if len(lumas) != len(frames):
+        return [DedupCel(frame, 1, False) for frame in frames]
+
+    max_run = max(1, int(max_interp_run))
+    groups = []
+    cur_frame = frames[0]
+    cur_luma = lumas[0]
+    cur_run = 1
+    for frame, lum in zip(frames[1:], lumas[1:]):
+        if eye.held_luma(cur_luma, lum, limit=threshold):
+            cur_run += 1
+        else:
+            groups.append(DedupCel(cur_frame, cur_run, cur_run > max_run))
+            cur_frame = frame
+            cur_luma = lum
+            cur_run = 1
+    groups.append(DedupCel(cur_frame, cur_run, cur_run > max_run))
+    return groups
+
+
+def _extract_luma_stream(ffmpeg, clip_path, trim_start, trim_dur, expected_count):
+    """Extract a compact 64x36 gray luma byte buffer per frame for the trimmed window."""
+    if not ffmpeg or not expected_count or int(expected_count) <= 0:
+        return None
+    expected = int(expected_count)
+    frame_size = eye.SCALE_W * eye.SCALE_H
+    argv = [
+        str(ffmpeg), "-nostdin", "-v", "error",
+        "-ss", f"{float(trim_start):.6f}", "-t", f"{float(trim_dur):.6f}",
+        "-i", str(clip_path), "-an",
+        "-vf", f"scale={eye.SCALE_W}:{eye.SCALE_H},setsar=1",
+        "-f", "rawvideo", "-pix_fmt", "gray", "-",
+    ]
+    try:
+        luma_frames = list(media.ffmpeg_stream_frames(
+            argv,
+            frame_size,
+            timeout=60,
+            max_frames=expected + 2,
+        ))
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    if len(luma_frames) != expected:
+        return None
+    return luma_frames
+
+
+def reconstruct_dedup_frames(dense_frames, runs, factor, passes, max_interp_run=DEFAULT_MAX_INTERP_RUN):
+    """Reconstruct exact-duration output frames from power-of-2 RIFE output on unique cels."""
+    dense = list(dense_frames or ())
+    run_list = [int(r) for r in (runs or ())]
+    if not dense or not run_list:
+        return []
+    fac = max(1, int(factor))
+    p_sub = max(1, 2 ** max(0, int(passes)))
+    max_run = max(1, int(max_interp_run))
+    k_cels = len(run_list)
+    n_dense = len(dense)
+    out = []
+    for i, r_i in enumerate(run_list):
+        if r_i <= 0:
+            continue
+        m_i = r_i * fac
+        base = i * p_sub
+        u_idx = min(n_dense - 1, base)
+        if r_i > max_run or i == k_cels - 1:
+            out.extend([dense[u_idx]] * m_i)
+        else:
+            for k in range(m_i):
+                offset = min(p_sub - 1, int(round(k * p_sub / m_i)))
+                idx = min(n_dense - 1, base + offset)
+                out.append(dense[idx])
+    return out
+
+
 def check_disk_headroom(folder, estimated_bytes=0, min_free=MIN_FREE_DISK_BYTES):
     """Ensure sufficient free disk space before extracting temporary frames."""
     target = Path(folder)
@@ -491,6 +584,13 @@ def _interpolate_segment_pass(
     return produced
 
 
+def _link_or_copy(src, dst):
+    try:
+        os.link(src, dst)
+    except OSError:
+        shutil.copy2(src, dst)
+
+
 def _run_passes_on_segments(
     exe,
     segments,
@@ -500,49 +600,90 @@ def _run_passes_on_segments(
     img_ext,
     gpu_id,
     uhd,
+    luma_segments=None,
+    dedup=True,
+    dedup_threshold=DEFAULT_DEDUP_THRESHOLD,
+    max_interp_run=DEFAULT_MAX_INTERP_RUN,
+    stats_out=None,
 ):
-    """Run 1 pass (2x) or 2 sequential passes (4x) across cut-free segments.
+    """Run bounded 2x RIFE passes across cut-free segments, deduping held anime cels.
 
-    Returns ordered list of final interpolated frame paths inside ``pass_root / 'final'``.
+    Returns ``(final_dir, ordered_frame_paths)`` inside ``pass_root / 'final'``.
     """
-    passes = 2 if int(factor) >= 4 else 1
-    current_segments = segments
-    for p_idx in range(1, passes + 1):
-        next_segments = []
-        stage_dir = pass_root / f"pass_{p_idx}"
-        stage_dir.mkdir(parents=True, exist_ok=True)
-        for s_idx, seg in enumerate(current_segments):
-            seg_tmp = stage_dir / f"seg_{s_idx:03d}"
-            timeout = max(35, int(len(seg) * 3.0))
-            out_frames = _interpolate_segment_pass(
-                exe=exe,
-                seg_frames=seg,
-                seg_tmp=seg_tmp,
-                model_dir=model_dir,
-                img_ext=img_ext,
-                gpu_id=gpu_id,
-                uhd=uhd,
-                timeout=timeout,
-            )
-            next_segments.append(out_frames)
-        # Immediately delete prior pass frames before starting pass 2 to minimize peak disk!
-        if p_idx > 1:
-            shutil.rmtree(pass_root / f"pass_{p_idx - 1}", ignore_errors=True)
-        current_segments = next_segments
-
+    fac = max(1, int(factor))
+    max_run = max(1, int(max_interp_run))
     final_dir = pass_root / "final"
     final_dir.mkdir(parents=True, exist_ok=True)
     ordered = []
     seq = 1
-    for seg in current_segments:
-        for frame in seg:
+    total_unique = 0
+    any_dedup = False
+
+    for s_idx, seg in enumerate(segments):
+        seg_luma = luma_segments[s_idx] if luma_segments and s_idx < len(luma_segments) else None
+        if dedup and seg_luma is not None and len(seg_luma) == len(seg):
+            cel_groups = dedup_segment_frames(
+                seg, seg_luma, threshold=dedup_threshold, max_interp_run=max_run
+            )
+            unique_cels = [c.frame for c in cel_groups]
+            runs = [c.run for c in cel_groups]
+        else:
+            unique_cels = list(seg)
+            runs = [1] * len(seg)
+
+        total_unique += len(unique_cels)
+        use_dedup = bool(dedup and seg_luma is not None and len(unique_cels) < len(seg))
+        if use_dedup:
+            any_dedup = True
+
+        seg_root = pass_root / f"seg_{s_idx:03d}"
+        if use_dedup and len(unique_cels) == 1:
+            # Entire cut-free segment is one cel: emit exact hold count with zero RIFE smear.
+            seg_out = [unique_cels[0]] * (runs[0] * fac)
+        else:
+            if use_dedup:
+                max_active_run = max((r for r in runs if r <= max_run), default=1)
+                needed_sub = max_active_run * fac
+                passes = 1 if needed_sub <= 2 else (2 if needed_sub <= 4 else 3)
+                cur_frames = unique_cels
+            else:
+                passes = 2 if fac >= 4 else 1
+                cur_frames = list(seg)
+
+            for p_idx in range(1, passes + 1):
+                seg_tmp = seg_root / f"pass_{p_idx}"
+                timeout = max(35, int(len(cur_frames) * 3.0))
+                cur_frames = _interpolate_segment_pass(
+                    exe=exe,
+                    seg_frames=cur_frames,
+                    seg_tmp=seg_tmp,
+                    model_dir=model_dir,
+                    img_ext=img_ext,
+                    gpu_id=gpu_id,
+                    uhd=uhd,
+                    timeout=timeout,
+                )
+                # Immediately delete prior pass frames before next pass to minimize peak disk.
+                if p_idx > 1:
+                    shutil.rmtree(seg_root / f"pass_{p_idx - 1}", ignore_errors=True)
+
+            if use_dedup:
+                seg_out = reconstruct_dedup_frames(
+                    cur_frames, runs, fac, passes, max_interp_run=max_run
+                )
+            else:
+                seg_out = cur_frames
+
+        for frame in seg_out:
             dst = final_dir / f"{seq:08d}.{img_ext}"
-            try:
-                os.link(frame, dst)
-            except OSError:
-                shutil.copy2(frame, dst)
+            _link_or_copy(frame, dst)
             ordered.append(dst)
             seq += 1
+        shutil.rmtree(seg_root, ignore_errors=True)
+
+    if stats_out is not None:
+        stats_out["dedup"] = any_dedup
+        stats_out["unique_cels"] = total_unique
     return final_dir, ordered
 
 
@@ -565,6 +706,7 @@ def interpolate_window(
     cache_max_bytes=DEFAULT_CACHE_MAX_BYTES,
     uhd=True,
     scratch_root=None,
+    dedup=True,
 ):
     """Interpolate a tightly trimmed source window into a compact H.264 proxy MP4.
 
@@ -605,7 +747,7 @@ def interpolate_window(
     dest.parent.mkdir(parents=True, exist_ok=True)
 
     # Check bounded LRU cache first.
-    key = cache_key(clip_path, trim_start, trim_end, eff_factor, model_dir.name)
+    key = cache_key(clip_path, trim_start, trim_end, eff_factor, model_dir.name, dedup=dedup)
     cached_path = Path(cache_dir) / f"{key}.mp4" if cache_dir else None
     if cached_path and cached_path.is_file() and cached_path.stat().st_size > 1024:
         try:
@@ -631,6 +773,7 @@ def interpolate_window(
                 "device": str(device),
                 "cached": True,
                 "cache_file": str(cached_path) if cached_path else "",
+                "dedup": bool(dedup),
             }
         except (ValueError, OSError):
             cached_path.unlink(missing_ok=True)
@@ -667,11 +810,17 @@ def interpolate_window(
         if len(extracted) < 2:
             raise ValueError(f"Extracted only {len(extracted)} frame(s); cannot interpolate.")
 
+        luma_frames = (
+            _extract_luma_stream(ff, clip_path, trim_start, trim_dur, len(extracted))
+            if dedup else None
+        )
         cut_idx = detect_internal_cuts(cut_times, trim_start, trim_end, src_fps=src_fps)
         segments = split_frame_segments(extracted, cut_idx)
+        luma_segments = split_frame_segments(luma_frames, cut_idx) if luma_frames is not None else None
 
         gpu_id = -1 if str(device).lower() == "cpu" else 0
         pass_root = tmp_dir / "work"
+        dedup_stats = {}
         try:
             final_dir, out_frames = _run_passes_on_segments(
                 exe=caps["exe"],
@@ -682,6 +831,9 @@ def interpolate_window(
                 img_ext=ext,
                 gpu_id=gpu_id,
                 uhd=uhd,
+                luma_segments=luma_segments,
+                dedup=dedup,
+                stats_out=dedup_stats,
             )
         except ValueError:
             if str(device).lower() != "auto" or gpu_id == -1:
@@ -689,6 +841,7 @@ def interpolate_window(
             # Automatic CPU fallback when Vulkan GPU fails in auto mode.
             shutil.rmtree(pass_root, ignore_errors=True)
             used_device = "cpu"
+            dedup_stats = {}
             final_dir, out_frames = _run_passes_on_segments(
                 exe=caps["exe"],
                 segments=segments,
@@ -698,6 +851,9 @@ def interpolate_window(
                 img_ext=ext,
                 gpu_id=-1,
                 uhd=uhd,
+                luma_segments=luma_segments,
+                dedup=dedup,
+                stats_out=dedup_stats,
             )
 
         peak_temp_bytes = _dir_size_bytes(tmp_dir)
@@ -723,6 +879,8 @@ def interpolate_window(
                 shutil.copy2(dest, cached_path)
             enforce_cache_cap(cached_path.parent, max_bytes=cache_max_bytes, keep_paths=(cached_path,))
 
+        total_unique = dedup_stats.get("unique_cels", len(extracted))
+        dedup_applied = bool(dedup_stats.get("dedup", False))
         return {
             "path": dest,
             "clip": proxy_clip,
@@ -740,6 +898,9 @@ def interpolate_window(
             "device": used_device,
             "cached": False,
             "cache_file": str(cached_path) if cached_path and cached_path.is_file() else "",
+            "dedup": dedup_applied,
+            "unique_cels": total_unique,
+            "dedup_ratio": round(1.0 - total_unique / len(extracted), 3),
         }
     finally:
         # Unconditionally wipe raw frame temp directories before returning.
@@ -757,7 +918,7 @@ def _shot_speed_metrics(item, max_factor=DEFAULT_MAX_FACTOR):
     else:
         segs = spd.get("segments") or ((1.0, float(spd.get("rate", 1.0))),)
         low = min(float(r) for _f, r in segs)
-        if low >= 0.90:
+        if low > 0.80:
             fac = 1
         elif low < 0.48 and int(max_factor or 2) >= 4:
             fac = 4
@@ -791,8 +952,8 @@ def select_candidates(
     if not plan or not clips:
         return {}
     dur = max(5.0, float(duration or 30.0))
-    shot_cap = int(max_shots) if max_shots is not None else max(2, round(6 * dur / 30.0))
-    sec_cap = float(max_total_source_s) if max_total_source_s is not None else round(12.0 * dur / 30.0, 2)
+    shot_cap = int(max_shots) if max_shots is not None else max(4, round(16 * dur / 30.0))
+    sec_cap = float(max_total_source_s) if max_total_source_s is not None else round(28.0 * dur / 30.0, 2)
 
     ranked = []
     for idx, item in enumerate(plan):
@@ -828,17 +989,35 @@ def select_candidates(
             prio += 20.0
         elif reason == "beat_stretch":
             prio += 12.0
-        if item.get("anchor"):
-            prio += 6.0
-        ranked.append((prio, idx, win["factor"], low, reason, win["trim_dur"]))
+        ranked_hero = bool(
+            item.get("planned_apex")
+            or item.get("anchor")
+            or item.get("is_drop_cut")
+            or str(item.get("phrase_mode") or "") in {"flurry", "ride", "drop"}
+        )
+        true_hero = bool(
+            item.get("planned_apex")
+            or item.get("anchor")
+            or item.get("is_drop_cut")
+        )
+        if ranked_hero:
+            prio += 8.0
+        if low <= 0.80 and str((item.get("speed") or {}).get("preset") or "") == "whip_u_curve":
+            prio += 5.0
+            if not reason:
+                reason = "speedramp_slowmo"
+        ranked.append((prio, idx, win["factor"], low, reason, win["trim_dur"], true_hero))
 
     ranked.sort(key=lambda row: (-row[0], row[1]))
     chosen = {}
     used_s = 0.0
-    for _prio, idx, fac, low, reason, trim_dur in ranked:
-        if len(chosen) >= shot_cap:
-            break
-        if used_s + trim_dur > sec_cap + 1e-6 and chosen:
+    deferred_heroes = []
+    for _prio, idx, fac, low, reason, trim_dur, hero in ranked:
+        over_shots = len(chosen) >= shot_cap
+        over_secs = used_s + trim_dur > sec_cap + 1e-6 and chosen
+        if over_shots or over_secs:
+            if hero and low <= 0.80:
+                deferred_heroes.append((idx, fac, low, reason, trim_dur))
             continue
         chosen[idx] = {
             "factor": fac,
@@ -847,4 +1026,16 @@ def select_candidates(
             "source_s": round(trim_dur, 4),
         }
         used_s += trim_dur
+    # Default budget: guarantee hero/drop U-curve troughs <= 0.80 still get 48 fps.
+    # Explicit caller caps (tests / tight jobs) stay hard.
+    if max_shots is None and max_total_source_s is None:
+        for idx, fac, low, reason, trim_dur in deferred_heroes:
+            if idx in chosen:
+                continue
+            chosen[idx] = {
+                "factor": fac,
+                "min_speed": round(low, 4),
+                "reason": reason or "hero_slowmo",
+                "source_s": round(trim_dur, 4),
+            }
     return chosen

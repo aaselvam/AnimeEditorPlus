@@ -1,0 +1,57 @@
+{
+	Tools = ordered() {
+		AEP_ImpactFrameManga = GroupOperator {
+			Inputs = ordered() {
+				MainInput1 = InstanceInput { SourceOp = "Outgoing", Source = "Input", },
+				MainInput2 = InstanceInput { SourceOp = "Incoming", Source = "Input", },
+			},
+			Outputs = { MainOutput1 = InstanceOutput { SourceOp = "MangaHit", Source = "Output", } },
+			ViewInfo = GroupInfo { Pos = { 0, 0 } },
+			Tools = ordered() {
+				Progress = LUTLookup { Inputs = { Source = Input { Value = FuID { "Duration" }, }, Curve = Input { Value = FuID { "Easing" }, }, EaseIn = Input { Value = FuID { "Expo" }, }, EaseOut = Input { Value = FuID { "Expo" }, }, Scale = Input { Value = 1, }, Offset = Input { Value = 0, }, }, },
+				Outgoing = Transform { Inputs = { Center = Input { SourceOp = "OutgoingPath", Source = "Value", }, Size = Input { Value = 1, }, Edges = Input { Value = 3, }, }, ViewInfo = OperatorInfo { Pos = { 0, 0 } }, },
+				OutgoingPath = XYPath { ShowKeyPoints = false, DrawMode = "ModifyOnly", Inputs = {
+					X = Input { Value = 0.5, },
+					Y = Input { Value = 0.5, },
+				}, },
+				Incoming = Transform { Inputs = { Center = Input { SourceOp = "IncomingPath", Source = "Value", }, Size = Input { Value = 1, }, Edges = Input { Value = 3, }, }, ViewInfo = OperatorInfo { Pos = { 0, 0 } }, },
+				IncomingPath = XYPath { ShowKeyPoints = false, DrawMode = "ModifyOnly", Inputs = {
+					X = Input { Value = 0.5, },
+					Y = Input { Value = 0.5, },
+				}, },
+				Mix = Dissolve { Inputs = {
+					Background = Input { SourceOp = "Outgoing", Source = "Output", },
+					Foreground = Input { SourceOp = "Incoming", Source = "Output", },
+					Mix = Input { SourceOp = "Progress", Source = "Value", },
+				}, ViewInfo = OperatorInfo { Pos = { 220, 20 } }, },
+				MangaGrade = BrightnessContrast { Inputs = {
+					Input = Input { SourceOp = "Mix", Source = "Output", },
+					Contrast = Input { Value = 0, Expression = "0.85*sin(pi*Progress.Value)", },
+					Saturation = Input { Value = 1, Expression = "1-sin(pi*Progress.Value)", },
+					Gain = Input { Value = 1, Expression = "1+0.55*sin(pi*Progress.Value)", },
+				}, ViewInfo = OperatorInfo { Pos = { 330, 20 } }, },
+				MangaInvert = ColorGain { Inputs = {
+					Input = Input { SourceOp = "MangaGrade", Source = "Output", },
+					GainRed = Input { Value = 1, Expression = "1-2*math.max(0, sin(pi*Progress.Value)-0.55)/0.45", },
+					GainGreen = Input { Value = 1, Expression = "1-2*math.max(0, sin(pi*Progress.Value)-0.55)/0.45", },
+					GainBlue = Input { Value = 1, Expression = "1-2*math.max(0, sin(pi*Progress.Value)-0.55)/0.45", },
+				}, ViewInfo = OperatorInfo { Pos = { 440, 20 } }, },
+				MangaWhite = Background { Inputs = {
+					UseFrameFormatSettings = Input { Value = 1, },
+					TopLeftRed = Input { Value = 1, },
+					TopLeftGreen = Input { Value = 1, },
+					TopLeftBlue = Input { Value = 1, },
+					TopLeftAlpha = Input { Value = 1, },
+				}, ViewInfo = OperatorInfo { Pos = { 220, 80 } }, },
+				MangaHit = Merge { Inputs = {
+					Background = Input { SourceOp = "MangaInvert", Source = "Output", },
+					Foreground = Input { SourceOp = "MangaWhite", Source = "Output", },
+					ApplyMode = Input { Value = FuID { "Screen" }, },
+					Blend = Input { Value = 0, Expression = "0.55*sin(pi*Progress.Value)", },
+					PerformDepthMerge = Input { Value = 0, },
+				}, ViewInfo = OperatorInfo { Pos = { 330, 20 } }, },
+			},
+		}
+	},
+	ActiveTool = "AEP_ImpactFrameManga"
+}

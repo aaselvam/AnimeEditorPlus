@@ -54,9 +54,8 @@ def _read_capped(stream, cap):
     return b"".join(chunks)
 
 
-def ffmpeg_run(argv, timeout=120, capture=False, check=True, text=False, max_capture=None):
-    """Run FFmpeg inside the RAM, CPU, and GPU caps. Only one encode runs at a time."""
-    args = limits.ffmpeg_args(argv)
+def _ffmpeg_exec(args, timeout=120, capture=False, text=False, max_capture=None):
+    """Execute a prepared FFmpeg command inside the RAM, CPU, and GPU caps."""
     cap = limits.MAX_CAPTURE if max_capture is None else max_capture
     with limits.exclusive():
         proc = subprocess.Popen(
@@ -115,9 +114,19 @@ def ffmpeg_run(argv, timeout=120, capture=False, check=True, text=False, max_cap
     if text:
         stdout = None if stdout is None else stdout.decode("utf-8", "replace")
         stderr = None if stderr is None else stderr.decode("utf-8", "replace")
-    done = subprocess.CompletedProcess(args, returncode, stdout, stderr)
-    if check and returncode:
-        raise subprocess.CalledProcessError(returncode, args, stdout, stderr)
+    return subprocess.CompletedProcess(args, returncode, stdout, stderr)
+
+
+def ffmpeg_run(argv, timeout=120, capture=False, check=True, text=False, max_capture=None):
+    """Run FFmpeg inside the RAM, CPU, and GPU caps. Only one encode runs at a time."""
+    args = limits.ffmpeg_args(argv)
+    done = _ffmpeg_exec(args, timeout=timeout, capture=capture, text=text, max_capture=max_capture)
+    if done.returncode and limits.hwaccel_mode() == "nvenc" and "h264_nvenc" in args:
+        cpu_args = limits.ffmpeg_args(argv, hwaccel="cpu")
+        if cpu_args != args:
+            done = _ffmpeg_exec(cpu_args, timeout=timeout, capture=capture, text=text, max_capture=max_capture)
+    if check and done.returncode:
+        raise subprocess.CalledProcessError(done.returncode, done.args, done.stdout, done.stderr)
     return done
 
 

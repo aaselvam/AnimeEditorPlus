@@ -12,10 +12,9 @@ Documents/animeeditorplus_projects/
     <id>/
       describe.json       framing, motion, description
       handles.json        cut handles and shot phases
-      motion.json         10 fps feature samples
-      motion.rgb          legacy raw proxies, schema 1 only
+      motion.json         10 fps feature samples (schema 11)
       story.json          what happens in the clip
-      embed.json          CLIP vectors for handle frames
+      embed.json          CLIP vectors (`fg_vector` + `fg_vector_hflip`, schema 3)
       thumb.jpg
       *-24.mp4            converted constant-rate copy, when needed
   edits/                  finished MP4s
@@ -34,11 +33,11 @@ Documents/animeeditorplus_projects/
 |---|---|
 | `describe.json` | schema matches and source size matches |
 | `handles.json` | `schema == 4` and source size matches (schema 3 accepted read-only for legacy fallback) |
-| `motion.json` | `schema == 10` and the first sample look contains `blob` and `fg_grid` (schema 9 accepted read-only for legacy fallback) |
-| `story.json` | `schema == 3` and source size matches (schemas 1–2 accepted read-only for offline legacy fallback) |
-| `embed.json` | schema 2, model is `clip-vit-b-32`, source size matches, and every handle has `fg_vector` |
+| `motion.json` | `schema == 11` (schema 10 backfilled on read; schema 9 accepted read-only) with `blob`, `fg_grid`, `rel_mag`, `coherence`, and `br_cx`/`br_cy`/`br_area`/`br_hue` |
+| `story.json` | `schema == 3` and source size matches (schemas 1–2 accepted read-only for offline legacy fallback; `local` stories auto-upgrade when Vision is available) |
+| `embed.json` | `schema == 3`, model is `clip-vit-b-32`, source size matches, and every handle has `fg_vector` and `fg_vector_hflip` (schemas 1–2 accepted read-only for fallback) |
 
-A handles cache is reused only when `features_ready` is also true. That forces a rescan after a motion-schema change.
+`scan_card` validates schemas and sample feature presence (`blob` and `fg_grid`) directly, forcing a rescan when caches are stale or incomplete.
 
 ## Work folders
 

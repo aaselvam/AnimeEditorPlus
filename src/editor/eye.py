@@ -28,6 +28,94 @@ def luma(raw):
     return [0.3 * raw[i] + 0.6 * raw[i + 1] + 0.1 * raw[i + 2] for i in range(0, len(raw), 3)]
 
 
+def _edge_mean_luma(raw, width, height, axis, index):
+    """Mean luma of one row (`axis='y'`) or column (`axis='x'`) in an RGB24 frame."""
+    if not raw or width <= 0 or height <= 0:
+        return 255.0
+    total = 0.0
+    count = 0
+    if axis == "y":
+        if not (0 <= index < height):
+            return 255.0
+        base = index * width * 3
+        for x in range(width):
+            i = base + x * 3
+            if i + 2 >= len(raw):
+                break
+            total += 0.3 * raw[i] + 0.6 * raw[i + 1] + 0.1 * raw[i + 2]
+            count += 1
+    else:
+        if not (0 <= index < width):
+            return 255.0
+        for y in range(height):
+            i = (y * width + index) * 3
+            if i + 2 >= len(raw):
+                break
+            total += 0.3 * raw[i] + 0.6 * raw[i + 1] + 0.1 * raw[i + 2]
+            count += 1
+    return (total / count) if count else 255.0
+
+
+def frame_bar_insets(raw, width=SCALE_W, height=SCALE_H, luma_max=10.0, min_thick=2):
+    """Return (top, bottom, left, right) black-bar thickness in pixels for one frame."""
+    top = 0
+    while top < height // 3 and _edge_mean_luma(raw, width, height, "y", top) < luma_max:
+        top += 1
+    bottom = 0
+    while bottom < height // 3 and _edge_mean_luma(raw, width, height, "y", height - 1 - bottom) < luma_max:
+        bottom += 1
+    left = 0
+    while left < width // 3 and _edge_mean_luma(raw, width, height, "x", left) < luma_max:
+        left += 1
+    right = 0
+    while right < width // 3 and _edge_mean_luma(raw, width, height, "x", width - 1 - right) < luma_max:
+        right += 1
+    if top < min_thick:
+        top = 0
+    if bottom < min_thick:
+        bottom = 0
+    if left < min_thick:
+        left = 0
+    if right < min_thick:
+        right = 0
+    return top, bottom, left, right
+
+
+def aggregate_crop_rect(insets, width=SCALE_W, height=SCALE_H, persist=0.85):
+    """Collapse per-frame bar insets into a normalized crop_rect [x, y, w, h]."""
+    if not insets:
+        return [0.0, 0.0, 1.0, 1.0]
+    n = len(insets)
+    need = max(1, int(math.ceil(persist * n)))
+
+    def _persist_median(values):
+        hits = [v for v in values if v > 0]
+        if len(hits) < need:
+            return 0
+        hits.sort()
+        return hits[len(hits) // 2]
+
+    top = _persist_median([item[0] for item in insets])
+    bottom = _persist_median([item[1] for item in insets])
+    left = _persist_median([item[2] for item in insets])
+    right = _persist_median([item[3] for item in insets])
+    x = left / float(width)
+    y = top / float(height)
+    w = max(0.20, 1.0 - (left + right) / float(width))
+    h = max(0.20, 1.0 - (top + bottom) / float(height))
+    if x + w > 1.0:
+        w = max(0.20, 1.0 - x)
+    if y + h > 1.0:
+        h = max(0.20, 1.0 - y)
+    return [round(x, 4), round(y, 4), round(w, 4), round(h, 4)]
+
+
+def detect_crop_rect_from_frames(frames, width=SCALE_W, height=SCALE_H):
+    """Detect persistent baked letterbox/pillarbox from already-sampled RGB frames."""
+    insets = [frame_bar_insets(raw, width, height) for raw in (frames or ()) if raw]
+    return aggregate_crop_rect(insets, width, height)
+
+
 def luma_bytes(raw):
     """Compact integer luma (0..255) for C-accelerated SAD and hold checks."""
     return bytes(
@@ -205,6 +293,192 @@ def _rgb_to_hsv_bins(r, g, b):
         h = (r - g) / d + 4.0
     hue_bin = int(h * 2.0) % 12
     return hue_bin, sat_bin, luma_bin
+
+
+KEY_CLASSES = ("dark_moody", "warm_fire", "cool_cyan", "vibrant_day", "monochrome")
+
+
+def _hsv_from_rgb(r, g, b):
+    """Return hue in 0..6, saturation 0..1, and value 0..1 from 0..255 RGB."""
+    mx = r if r >= g and r >= b else (g if g >= b else b)
+    mn = r if r <= g and r <= b else (g if g <= b else b)
+    d = mx - mn
+    val = mx / 255.0
+    if mx <= 1e-6 or d <= 1e-6:
+        return 0.0, 0.0, val
+    sat = d / mx
+    if mx == r:
+        hue = ((g - b) / d) % 6.0
+    elif mx == g:
+        hue = (b - r) / d + 2.0
+    else:
+        hue = (r - g) / d + 4.0
+    return hue, sat, val
+
+
+def classify_key_class(dom_hue_12, dom_sat, dom_val, warmth, overall_val=None):
+    """Map a compact palette signature onto a Phase-2 key_class label.
+
+    ``overall_val`` is the frame-wide mean HSV value. Dark frames are classified
+    from that overall brightness before monochrome / vibrant checks, so a
+    pitch-black shot with a tiny bright accent stays ``dark_moody``.
+    """
+    hue = int(dom_hue_12) % 12
+    sat = float(dom_sat)
+    val = float(dom_val)
+    warm = float(warmth)
+    frame_val = float(val if overall_val is None else overall_val)
+    if frame_val < 0.28:
+        return "dark_moody"
+    if sat < 0.14:
+        return "monochrome"
+    if val < 0.30:
+        return "dark_moody"
+    if warm >= 0.06 and hue in (0, 1, 2, 11) and sat >= 0.18:
+        return "warm_fire"
+    if hue in (6, 7, 8, 9) and sat >= 0.14:
+        return "cool_cyan"
+    if val >= 0.46 and sat >= 0.16 and frame_val >= 0.40:
+        return "vibrant_day"
+    if warm >= 0.05:
+        return "warm_fire"
+    if hue >= 6:
+        return "cool_cyan"
+    if frame_val >= 0.40:
+        return "vibrant_day"
+    return "cool_cyan"
+
+
+def palette_signature(raw, width=SCALE_W, height=SCALE_H):
+    """Dominant palette on a sampled RGB frame: hue bin, sat/val, warmth, key_class."""
+    total = width * height
+    empty = {
+        "dom_hue_12": 0, "dom_sat": 0.0, "dom_val": 0.0,
+        "warmth": 0.0, "key_class": "monochrome",
+    }
+    if not raw or len(raw) < total * 3 or total <= 0:
+        return empty
+    hue_w = [0.0] * 12
+    sat_sum = val_sum = warm_sum = 0.0
+    n = 0
+    for i in range(0, total * 3, 3):
+        r = raw[i]
+        g = raw[i + 1]
+        b = raw[i + 2]
+        hue, sat, val = _hsv_from_rgb(r, g, b)
+        hue_bin = int(hue * 2.0) % 12
+        weight = sat * (0.35 + 0.65 * val)
+        hue_w[hue_bin] += weight
+        sat_sum += sat
+        val_sum += val
+        warm_sum += (r - b) / 255.0
+        n += 1
+    if n <= 0:
+        return empty
+    if sum(hue_w) <= 1e-9:
+        # Fall back to mean-RGB hue when the frame is nearly gray.
+        mean_r = sum(raw[0:total * 3:3]) / n
+        mean_g = sum(raw[1:total * 3:3]) / n
+        mean_b = sum(raw[2:total * 3:3]) / n
+        hue, sat, val = _hsv_from_rgb(mean_r, mean_g, mean_b)
+        dom_hue = int(hue * 2.0) % 12
+        dom_sat = sat
+        dom_val = val
+    else:
+        dom_hue = max(range(12), key=lambda k: hue_w[k])
+        # Dominant sat/val from pixels in the winning hue bin.
+        sat_acc = val_acc = w_acc = 0.0
+        for i in range(0, total * 3, 3):
+            r = raw[i]
+            g = raw[i + 1]
+            b = raw[i + 2]
+            hue, sat, val = _hsv_from_rgb(r, g, b)
+            if int(hue * 2.0) % 12 != dom_hue:
+                continue
+            w = sat * (0.35 + 0.65 * val)
+            sat_acc += sat * w
+            val_acc += val * w
+            w_acc += w
+        if w_acc > 1e-9:
+            dom_sat = sat_acc / w_acc
+            dom_val = val_acc / w_acc
+        else:
+            dom_sat = sat_sum / n
+            dom_val = val_sum / n
+    warmth = warm_sum / n
+    overall_val = val_sum / n
+    key = classify_key_class(dom_hue, dom_sat, dom_val, warmth, overall_val=overall_val)
+    return {
+        "dom_hue_12": int(dom_hue),
+        "dom_sat": round(float(dom_sat), 3),
+        "dom_val": round(float(dom_val), 3),
+        "warmth": round(float(warmth), 3),
+        "key_class": key,
+    }
+
+
+def palette_from_mean_rgb(r, g, b):
+    """Backfill a palette signature from cached mean RGB when scan fields are missing."""
+    hue, sat, val = _hsv_from_rgb(float(r), float(g), float(b))
+    warmth = (float(r) - float(b)) / 255.0
+    hue_bin = int(hue * 2.0) % 12
+    return {
+        "dom_hue_12": hue_bin,
+        "dom_sat": round(sat, 3),
+        "dom_val": round(val, 3),
+        "warmth": round(warmth, 3),
+        "key_class": classify_key_class(hue_bin, sat, val, warmth, overall_val=val),
+    }
+
+
+def band_artifact_score(raw, width=SCALE_W, height=SCALE_H):
+    """Score 0..1 for VHS-style horizontal stripe variance plus chroma tear.
+
+    Clean frames stay near 0. Alternating bright/dark scanlines with magenta/green
+    channel tears lasting 1-3 frames score high.
+    """
+    total = width * height
+    if not raw or len(raw) < total * 3 or width < 4 or height < 4:
+        return 0.0
+    row_y = []
+    row_chroma = []
+    for y in range(height):
+        y_sum = 0.0
+        c_sum = 0.0
+        base = y * width * 3
+        for x in range(width):
+            i = base + x * 3
+            r = raw[i]
+            g = raw[i + 1]
+            b = raw[i + 2]
+            y_sum += 0.3 * r + 0.6 * g + 0.1 * b
+            c_sum += abs(r - g) + abs(g - b)
+        row_y.append(y_sum / width)
+        row_chroma.append(c_sum / width)
+    jumps = [abs(row_y[i] - row_y[i - 1]) for i in range(1, height)]
+    mean_jump = sum(jumps) / len(jumps)
+    flips = 0
+    prev_sign = 0
+    for i in range(1, height):
+        delta = row_y[i] - row_y[i - 1]
+        sign = 1 if delta > 4.0 else (-1 if delta < -4.0 else 0)
+        if sign and prev_sign and sign != prev_sign:
+            flips += 1
+        if sign:
+            prev_sign = sign
+    alt_frac = flips / max(1, height - 2)
+    sorted_c = sorted(row_chroma)
+    median_c = sorted_c[len(sorted_c) // 2]
+    max_c = sorted_c[-1]
+    chroma_spike = max_c / (median_c + 8.0)
+    if mean_jump < 10.0 and chroma_spike < 1.8:
+        return 0.0
+    stripe = min(1.0, mean_jump / 36.0)
+    tear = min(1.0, max(0.0, (chroma_spike - 1.2) / 2.4))
+    score = 0.50 * stripe + 0.28 * min(1.0, alt_frac / 0.45) + 0.22 * tear
+    if mean_jump >= 18.0 and (alt_frac >= 0.28 or tear >= 0.35):
+        score = max(score, 0.62)
+    return round(min(1.0, max(0.0, score)), 3)
 
 
 def fg_grid(raw, mask=None, bg=None, width=SCALE_W, height=SCALE_H, cols=4, rows=3):
@@ -470,10 +744,6 @@ def _block_shift_window(a, b, x0, y0, x1, y1, cx, cy, radius, width, height):
     return dx, dy, best
 
 
-def _block_shift(a, b, x0, y0, x1, y1, search, width=W, height=H):
-    return _block_shift_window(a, b, x0, y0, x1, y1, 0, 0, search, width, height)
-
-
 def split_motion(prev, curr, search=6, width=W, height=H,
                  prev_luma=None, curr_luma=None, prev_small=None, curr_small=None):
     """Separate a camera shift from the subject. Held cels are handled by the caller."""
@@ -596,13 +866,130 @@ def cosine(a, b):
     return (a["dx"] * b["dx"] + a["dy"] * b["dy"]) / denom
 
 
-def join_score(left, right):
-    color = abs(left["tail"]["y"] - right["head"]["y"]) + 0.25 * abs(left["tail"]["r"] - right["head"]["r"])
-    framing = 40 * (abs(left["tail"]["cx"] - right["head"]["cx"]) + abs(left["tail"]["cy"] - right["head"]["cy"]))
-    scale = abs(left["tail"]["contrast"] - right["head"]["contrast"])
-    direction = 18 * (1 - cosine(left["exit"], right["enter"]))
-    energy = abs(left["exit"]["mag"] - right["enter"]["mag"])
-    return color + framing + scale + direction + energy
+def rel_motion(mag, mean_luma):
+    """Luminance-normalized motion magnitude so dark scenes are not penalized."""
+    return float(mag or 0.0) / max(24.0, 0.55 * float(mean_luma or 0.0) + 18.0)
+
+
+def _vec_cons(cur_vec, prev_vec, min_norm=0.4):
+    cur_n = sum(v * v for v in cur_vec) ** 0.5
+    prev_n = sum(v * v for v in prev_vec) ** 0.5
+    if cur_n < min_norm or prev_n < min_norm:
+        return None
+    cos_v = sum(a * b for a, b in zip(cur_vec, prev_vec)) / (cur_n * prev_n)
+    return max(0.0, min(1.0, (cos_v + 0.25) / 1.25))
+
+
+def motion_coherence(move, camera, subject, prev_camera=None, prev_subject=None):
+    """Score [0..1] structured motion coherence vs unexplained flicker/jitter."""
+    move = move or {}
+    camera = camera or {}
+    subject = subject or {}
+    mag = float(move.get("mag") or 0.0)
+    sad = float(move.get("sad") or 0.0)
+    if mag < 1.5:
+        return 0.0
+
+    cam_dx = float(camera.get("dx") or 0.0)
+    cam_dy = float(camera.get("dy") or 0.0)
+    cam_zoom = float(camera.get("zoom") or 0.0)
+    cam_roll = float(camera.get("roll") or 0.0)
+    cam_mag = float(camera.get("mag") or (cam_dx * cam_dx + cam_dy * cam_dy) ** 0.5)
+
+    subj_dx = float(subject.get("dx") or 0.0)
+    subj_dy = float(subject.get("dy") or 0.0)
+    subj_mag = float(subject.get("mag") or (subj_dx * subj_dx + subj_dy * subj_dy) ** 0.5)
+
+    raw_exp = max(0.0, min(1.0, 1.0 - sad / max(2.0, mag)))
+    sad_clean = max(0.0, min(1.0, 1.0 - max(0.0, sad - 10.0) / 36.0))
+    disp_ok = min(1.0, (cam_mag + subj_mag) / 2.5) if (mag >= 25.0 and (camera or subject)) else 1.0
+    spatial_exp = (0.65 * raw_exp + 0.35 * sad_clean) * (0.45 + 0.55 * disp_ok)
+
+    cons_scores = []
+    if prev_camera is not None:
+        c_cur = (cam_dx, cam_dy, cam_zoom * 1.5, cam_roll * 1.5)
+        c_prev = (
+            float(prev_camera.get("dx") or 0.0),
+            float(prev_camera.get("dy") or 0.0),
+            float(prev_camera.get("zoom") or 0.0) * 1.5,
+            float(prev_camera.get("roll") or 0.0) * 1.5,
+        )
+        c_cons = _vec_cons(c_cur, c_prev)
+        if c_cons is not None:
+            cons_scores.append(c_cons)
+    if prev_subject is not None:
+        s_cur = (subj_dx, subj_dy)
+        s_prev = (float(prev_subject.get("dx") or 0.0), float(prev_subject.get("dy") or 0.0))
+        s_cons = _vec_cons(s_cur, s_prev)
+        if s_cons is not None:
+            cons_scores.append(s_cons)
+
+    if cons_scores:
+        temp_cons = sum(cons_scores) / len(cons_scores)
+    elif prev_camera is None and prev_subject is None:
+        temp_cons = spatial_exp
+    elif (cam_mag + subj_mag) < 0.8 and (abs(float(move.get("dx") or 0.0)) + abs(float(move.get("dy") or 0.0))) < 0.8:
+        temp_cons = 0.25
+    else:
+        temp_cons = spatial_exp
+
+    return round(min(1.0, max(0.0, 0.45 * spatial_exp + 0.55 * temp_cons)), 3)
+
+
+def glow_metrics(raw, luma_buf=None, width=SCALE_W, height=SCALE_H, mean_luma=None):
+    """Track centroid, area fraction, and dominant hue of high-luma focal pixels."""
+    total = width * height
+    if not raw or total <= 0 or len(raw) < total * 3:
+        return {"br_cx": 0.5, "br_cy": 0.5, "br_area": 0.0, "br_hue": 0}
+    lum = luma_buf if (luma_buf is not None and len(luma_buf) >= total) else luma_bytes(raw)
+    if mean_luma is None:
+        mean_luma = sum(lum[:total]) / total
+    hist = [0] * 256
+    for i in range(total):
+        hist[lum[i]] += 1
+    target = int(total * 0.95)
+    acc = 0
+    p95 = 255
+    for level, cnt in enumerate(hist):
+        acc += cnt
+        if acc >= target:
+            p95 = level
+            break
+    rel_thresh = max(95, int(mean_luma + 40.0), p95)
+
+    hits = 0
+    sx = sy = 0
+    sr = sg = sb = 0
+    hue_votes = [0.0] * 12
+    idx = 0
+    for y in range(height):
+        for x in range(width):
+            v = lum[idx]
+            if v > 205 or v >= rel_thresh:
+                p = idx * 3
+                r, g, b = raw[p], raw[p + 1], raw[p + 2]
+                hits += 1
+                sx += x
+                sy += y
+                sr += r
+                sg += g
+                sb += b
+                h_bin, s_bin, _ = _rgb_to_hsv_bins(r, g, b)
+                if s_bin > 0:
+                    hue_votes[h_bin] += float(s_bin)
+            idx += 1
+    if hits <= 0:
+        return {"br_cx": 0.5, "br_cy": 0.5, "br_area": 0.0, "br_hue": 0}
+    if max(hue_votes) > 0.0:
+        br_hue = max(range(12), key=lambda k: hue_votes[k])
+    else:
+        br_hue = _rgb_to_hsv_bins(sr / hits, sg / hits, sb / hits)[0]
+    return {
+        "br_cx": round(sx / hits / width, 3),
+        "br_cy": round(sy / hits / height, 3),
+        "br_area": round(hits / total, 3),
+        "br_hue": int(br_hue),
+    }
 
 
 def _clip_seconds(path):

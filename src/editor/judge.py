@@ -1,10 +1,11 @@
 """Watch the finished AMV, flag broken joins, and repair the plan."""
 import json
+import subprocess
 from pathlib import Path
 
-from .director import merge_runs, parse_plan, unused_ready, window
+from .director import merge_runs, unused_ready, window
 from .handles import entry_points
-from .grok import api_key, judge_cut
+from .grok import api_key, judge_cut, read_json
 from .looks import SPEED_PRESETS
 from .velocity import edge_to_mid_ratio
 from .watch import grab_jpeg, tile
@@ -15,11 +16,13 @@ _CUT_TRANSITIONS = frozenset({"", "cut", "match"})
 _SCALE_MASK_TRANSITIONS = frozenset({
     "dissolve", "fast_dissolve", "blur_dissolve",
     "whip_zoom_in", "whip_zoom_out", "zoom_through", "zoom",
+    "fisheye_punch", "lens_zoom",
 })
 _LUMA_MASK_TRANSITIONS = frozenset({
     "dissolve", "fast_dissolve", "blur_dissolve",
     "flash", "exposure_flash", "optical_flash", "impact",
     "dip_white", "dip_black", "warm_leak", "neon_leak", "leak",
+    "impact_frame_bw", "impact_invert", "breath_blackout",
 })
 _PHYSICS_TRANSITIONS = frozenset({
     "cam_shake_hard", "cam_shake_soft", "cam_shake_hit",
@@ -28,6 +31,8 @@ _PHYSICS_TRANSITIONS = frozenset({
     "spin_cw", "spin_ccw",
     "optical_flash", "warm_leak", "neon_leak", "exposure_flash", "impact",
     "rgb_split", "glitch_tear", "glitch",
+    "fisheye_punch", "lens_zoom", "displace_warp",
+    "impact_frame_bw", "impact_invert", "breath_blackout",
 })
 _ACTIVE_RAMP_PRESETS = frozenset({
     "whip_u_curve", "apex_lock_ramp", "beat_pulse_ramp",
@@ -614,6 +619,43 @@ def _detect_set_pieces(plan, phrases, climax, apex_error_ms):
     return count, executed_kinds
 
 
+def _is_intentional_link(name):
+    s = str(name or "").strip().lower()
+    if not s:
+        return False
+    return (
+        s in {"match", "glow_match", "zoom_through", "silhouette_wipe"}
+        or s.startswith("whip_")
+        or s.startswith("spin_")
+        or s.startswith("luma_portal_")
+    )
+
+
+def _active_transform_kinds(tx):
+    if not isinstance(tx, dict):
+        return ()
+    kinds = []
+    if tx.get("hflip"):
+        kinds.append("hflip")
+    if tx.get("reverse"):
+        kinds.append("reverse")
+    if tx.get("reframe") or (tx.get("reframe_scale") is not None and float(tx.get("reframe_scale") or 1.0) > 1.0 + 1e-4):
+        kinds.append("reframe")
+    if tx.get("bounce_tail") or (tx.get("bounce_tail_s") is not None and float(tx.get("bounce_tail_s") or 0.0) > 0.0):
+        kinds.append("bounce_tail")
+    if tx.get("vflip"):
+        kinds.append("vflip")
+    return tuple(kinds)
+
+
+def _shot_is_jitter_face(shot):
+    excerpt = shot.get("excerpt") if isinstance(shot.get("excerpt"), dict) else {}
+    return (
+        bool(shot.get("in_place_jitter") or excerpt.get("in_place_jitter"))
+        or str(shot.get("action_type") or excerpt.get("action_type") or "") == "reaction_hold"
+    )
+
+
 def score_aesthetics(plan, tracks=None, marks=None, phrases=None, brief=None, treatment=None, climax=None):
     """Score a candidate edit plan across 5 aesthetic dimensions (0-20 each, total 0-100)."""
     plan = list(plan or ())
@@ -633,6 +675,9 @@ def score_aesthetics(plan, tracks=None, marks=None, phrases=None, brief=None, tr
                 "apex_error_ms": None,
                 "mean_flow_cost": 0.0,
                 "match_cut_ratio": 0.0,
+                "link_match_ratio": 0.0,
+                "transform_lift": 0.0,
+                "jitter_face_ratio": 0.0,
                 "edge_mid_ratio": 1.0,
                 "set_pieces_executed": 0,
                 "transition_variety": 0.0,
@@ -738,17 +783,31 @@ def score_aesthetics(plan, tracks=None, marks=None, phrases=None, brief=None, tr
         apex_pts = 4.5
 
     rhythm_apex = int(_clamp(round(sync_pts + apex_pts), 0, 20))
+    if targets and cut_times and (rhythm_apex < 12 or cuts_within_85ms_pct < 55.0):
+        defects.append({
+            "kind": "rhythm_collapse",
+            "shot_index": 1 if n_shots > 1 else 0,
+            "at": round(cut_times[0], 3) if cut_times else 0.0,
+            "severity": 0.92,
+            "detail": (
+                f"Rhythm collapsed (rhythm_apex={rhythm_apex}, "
+                f"cuts_within_85ms_pct={cuts_within_85ms_pct})."
+            ),
+        })
 
     # ------------------------------------------------------------------
     # 2. Foreground & Motion Flow (0..20)
     # ------------------------------------------------------------------
     flow_vals = []
     match_count = 0
+    link_match_count = 0
     scale_jumps = 0
     stopped_count = 0
     for i in range(1, n_shots):
         left, right = plan[i - 1], plan[i]
         tr = str(right.get("transition") or "cut")
+        planned_tr = right.get("planned_transition")
+        link_tr = str(planned_tr if planned_tr not in (None, "") else tr)
         has_comp = isinstance(right.get("composite"), dict) and bool(right["composite"].get("kind"))
 
         fv = right.get("flow")
@@ -781,6 +840,8 @@ def score_aesthetics(plan, tracks=None, marks=None, phrases=None, brief=None, tr
             is_match = True
         if is_match:
             match_count += 1
+        if is_match or _is_intentional_link(link_tr):
+            link_match_count += 1
 
         gap = right.get("scale_gap")
         is_scale_jump = False
@@ -813,15 +874,62 @@ def score_aesthetics(plan, tracks=None, marks=None, phrases=None, brief=None, tr
             if out_mag is not None and in_mag is not None and out_mag >= 12.0 and in_mag < 4.0:
                 stopped_count += 1
 
+    # Link & transform craft + kinetic jitter/reaction bloat check.
+    tx_lifts = []
+    total_dur = 0.0
+    jitter_dur = 0.0
+    jitter_shots = []
+    for i, shot in enumerate(plan):
+        dur_i = _shot_dur(shot)
+        total_dur += dur_i
+        if _shot_is_jitter_face(shot):
+            jitter_dur += dur_i
+            jitter_shots.append((bool(shot.get("anchor")), -dur_i, i))
+        tx_kinds = _active_transform_kinds(shot.get("transform"))
+        if tx_kinds:
+            raw_lift = shot.get("transform_lift")
+            try:
+                lift_val = float(raw_lift) if raw_lift is not None else 0.0
+            except (TypeError, ValueError):
+                lift_val = 0.0
+            if lift_val <= 0.0 and "bounce_tail" in tx_kinds and i + 1 < n_shots:
+                nxt_lift = plan[i + 1].get("transform_lift")
+                if nxt_lift is not None:
+                    try:
+                        lift_val = float(nxt_lift)
+                    except (TypeError, ValueError):
+                        lift_val = 0.0
+            tx_lifts.append(max(0.0, lift_val))
+
+    transform_lift = round((sum(tx_lifts) / len(tx_lifts)) if tx_lifts else 0.0, 3)
+    jitter_face_ratio = round((jitter_dur / total_dur) if total_dur > 0.0 else 0.0, 3)
+    jitter_pen = 0.0
+    if not emotional and jitter_face_ratio > 0.15 and jitter_shots:
+        jitter_pen = min(6.0, 1.0 + 10.0 * (jitter_face_ratio - 0.15))
+        jitter_shots.sort()
+        sev = round(_clamp((jitter_face_ratio - 0.15) / 0.35, 0.35, 1.0), 3)
+        for _is_anc, _neg_d, j_idx in jitter_shots:
+            defects.append({
+                "kind": "static_reaction_bloat",
+                "shot_index": j_idx,
+                "at": round(_shot_start(plan[j_idx]), 3),
+                "severity": sev,
+                "detail": (
+                    f"Kinetic edit spends {jitter_face_ratio * 100:.1f}% runtime on static/jitter reaction "
+                    f"shot #{j_idx} (> 15.0%)."
+                ),
+            })
+
     mean_flow_cost = round((sum(flow_vals) / len(flow_vals)) if flow_vals else 10.0, 2)
     match_cut_ratio = round((match_count / n_joins) if n_joins else 0.0, 3)
+    link_match_ratio = round((link_match_count / n_joins) if n_joins else 0.0, 3)
     scale_jump_rate = (scale_jumps / n_joins) if n_joins else 0.0
     stopped_rate = (stopped_count / n_joins) if n_joins else 0.0
 
     flow_pts = 10.0 * _clamp((28.0 - mean_flow_cost) / 28.0, 0.0, 1.0)
-    match_pts = 6.0 * _clamp(match_cut_ratio / 0.45, 0.0, 1.0)
+    match_pts = 6.0 * _clamp(max(match_cut_ratio, 0.85 * link_match_ratio) / 0.45, 0.0, 1.0)
     cont_pts = 4.0 * _clamp(1.0 - 2.0 * scale_jump_rate - 2.0 * stopped_rate, 0.0, 1.0)
-    foreground_flow = int(_clamp(round(flow_pts + match_pts + cont_pts), 0, 20))
+    foreground_flow = int(_clamp(round(flow_pts + match_pts + cont_pts - jitter_pen), 0, 20))
 
     # ------------------------------------------------------------------
     # 3. Velocity Dynamism & Fluidity (0..20)
@@ -993,6 +1101,26 @@ def score_aesthetics(plan, tracks=None, marks=None, phrases=None, brief=None, tr
     tr_var_pts = _clamp(tr_var_pts - 1.5 * repeat_defects, 0.0, 6.0)
     phys_pts = 4.0 * ((aligned_joins / n_joins) if n_joins else 0.0)
     creative_craft = int(_clamp(round(sp_pts + tr_var_pts + phys_pts), 0, 20))
+    kinetic = not emotional
+    plain_hard = 0
+    if n_joins:
+        plain_hard = sum(
+            1 for i in range(1, n_shots)
+            if str(plan[i].get("transition") or "cut") in {"", "cut", "match"}
+            and not (isinstance(plan[i].get("composite"), dict) and plan[i]["composite"].get("kind"))
+        )
+    plain_hard_pct = (plain_hard / n_joins) if n_joins else 0.0
+    if kinetic and n_joins >= 4 and (transition_variety < 0.18 or plain_hard_pct > 0.65):
+        defects.append({
+            "kind": "transition_monotony",
+            "shot_index": 1,
+            "at": round(_shot_start(plan[1]), 3) if n_shots > 1 else 0.0,
+            "severity": 0.88,
+            "detail": (
+                f"Kinetic edit is transition-monotone "
+                f"(variety={transition_variety}, plain_hard={plain_hard_pct:.2f})."
+            ),
+        })
 
     # ------------------------------------------------------------------
     # 5. Narrative Unity & Visual Cohesion (0..20)
@@ -1002,6 +1130,25 @@ def score_aesthetics(plan, tracks=None, marks=None, phrases=None, brief=None, tr
         for shot in plan
     }
     clip_count = len(tracks) if tracks else len(unique_clips)
+    reuse_counts = {}
+    for shot in plan:
+        cid = (shot.get("excerpt") or {}).get("clip", shot.get("clip"))
+        reuse_counts[cid] = reuse_counts.get(cid, 0) + 1
+    if clip_count >= 16:
+        offenders = [(cid, n) for cid, n in reuse_counts.items() if n >= 3]
+        if offenders:
+            worst = max(offenders, key=lambda item: item[1])
+            defects.append({
+                "kind": "excessive_clip_reuse",
+                "shot_index": next(
+                    (i for i, shot in enumerate(plan)
+                     if (shot.get("excerpt") or {}).get("clip", shot.get("clip")) == worst[0]),
+                    0,
+                ),
+                "at": 0.0,
+                "severity": 0.90,
+                "detail": f"Clip {worst[0]} used {worst[1]}x with a {clip_count}-clip pool.",
+            })
     # inspect_plan requires excerpt/start/end/transition keys; normalize minimally if missing.
     norm_plan = []
     for shot in plan:
@@ -1090,6 +1237,9 @@ def score_aesthetics(plan, tracks=None, marks=None, phrases=None, brief=None, tr
             "apex_error_ms": apex_error_ms,
             "mean_flow_cost": mean_flow_cost,
             "match_cut_ratio": match_cut_ratio,
+            "link_match_ratio": link_match_ratio,
+            "transform_lift": transform_lift,
+            "jitter_face_ratio": jitter_face_ratio,
             "edge_mid_ratio": edge_mid_ratio,
             "set_pieces_executed": set_pieces_executed,
             "transition_variety": transition_variety,
@@ -1107,21 +1257,26 @@ def review(ffmpeg, video, plan, clips, tracks, duration, work, brief=None,
         plan, tracks=tracks, marks=marks, phrases=phrases,
         brief=brief, treatment=treatment, climax=climax,
     )
-    verdict = {"ok": not issues, "issues": issues, "repair": bool(issues),
+    critical_kinds = {"transition_monotony", "excessive_clip_reuse", "rhythm_collapse"}
+    critical = [d for d in (aesthetic.get("defects") or []) if d.get("kind") in critical_kinds]
+    verdict = {"ok": not issues and not critical, "issues": issues, "repair": bool(issues) or bool(critical),
                "source": "local", "raw": "",
                "aesthetic": {
                    "total": aesthetic["total"],
                    "subscores": aesthetic["subscores"],
                    "defect_count": len(aesthetic["defects"]),
+                   "critical": [d.get("kind") for d in critical],
                }}
     if ffmpeg and Path(video).is_file() and api_key():
         try:
             images = contact_sheet(ffmpeg, video, sample_times(plan, duration), Path(work) / "judge")
             raw, usage = judge_cut(images, slim_plan(plan), issues)
-            parsed = parse_plan(raw)
-            verdict.update(ok=bool(parsed.get("ok")) and not issues,
+            parsed = read_json(raw)
+            if parsed is None:
+                raise ValueError("Model did not return JSON.")
+            verdict.update(ok=bool(parsed.get("ok")) and not issues and not critical,
                            issues=issues + list(parsed.get("issues") or []),
-                           repair=bool(issues) or bool(parsed.get("repair")),
+                           repair=bool(issues) or bool(critical) or bool(parsed.get("repair")),
                            source=usage.get("model", "grok"), raw=raw[:2000])
         except (ValueError, OSError, TypeError, json.JSONDecodeError):
             pass
@@ -1131,4 +1286,255 @@ def review(ffmpeg, video, plan, clips, tracks, duration, work, brief=None,
         verdict["plan"] = repair(plan, tracks, duration, brief=brief)
     else:
         verdict["plan"] = plan
+    return verdict
+
+
+_IMPACT_TRANSITIONS = frozenset({
+    "cam_shake_hard", "cam_shake_hit", "whip_zoom_in", "impact", "impact_frame_bw",
+    "impact_invert", "optical_flash", "fisheye_punch", "breath_blackout",
+})
+
+
+def select_audit_joins(plan, limit=6):
+    """Pick the weakest or highest-impact joins for a pre-render vision audit."""
+    scored = []
+    n = len(plan or [])
+    for i in range(1, n):
+        shot = plan[i] if isinstance(plan[i], dict) else {}
+        try:
+            mcs = float(shot.get("match_cut_score") if shot.get("match_cut_score") is not None else 0.45)
+        except (TypeError, ValueError):
+            mcs = 0.45
+        try:
+            flow = float(shot.get("flow") if shot.get("flow") is not None else 8.0)
+        except (TypeError, ValueError):
+            flow = 8.0
+        tr = str(shot.get("transition") or "cut")
+        weakness = (1.0 - max(0.0, min(1.0, mcs))) + min(1.0, max(0.0, flow) / 18.0)
+        impact = 0.0
+        if tr in _IMPACT_TRANSITIONS or tr in _PHYSICS_TRANSITIONS:
+            impact += 0.45
+        if str(shot.get("phrase_mode") or "") in {"drop", "climax"}:
+            impact += 0.55
+        if isinstance(shot.get("composite"), dict) and shot["composite"].get("kind"):
+            impact += 0.25
+        scored.append((weakness + impact, i))
+    scored.sort(key=lambda item: (-item[0], item[1]))
+    picked = [idx for _score, idx in scored[: max(0, int(limit))]]
+    picked.sort()
+    return picked
+
+
+def _clip_for_shot(clips, shot):
+    excerpt = shot.get("excerpt") if isinstance(shot.get("excerpt"), dict) else {}
+    try:
+        idx = int(excerpt.get("clip") or shot.get("clip") or 1) - 1
+    except (TypeError, ValueError):
+        idx = 0
+    if not clips:
+        return None
+    idx = max(0, min(idx, len(clips) - 1))
+    return clips[idx]
+
+
+def _shot_out_time(shot):
+    excerpt = shot.get("excerpt") if isinstance(shot.get("excerpt"), dict) else {}
+    start = float(excerpt.get("start") or shot.get("in") or shot.get("start") or 0.0)
+    dur = float(excerpt.get("dur") or 0.0)
+    if dur <= 0.0:
+        try:
+            dur = max(0.04, float(shot.get("end") or shot.get("until") or 0.0) - float(shot.get("start") or shot.get("at") or 0.0))
+        except (TypeError, ValueError):
+            dur = 0.40
+    return max(0.0, start + dur - 0.04)
+
+
+def _shot_in_time(shot):
+    excerpt = shot.get("excerpt") if isinstance(shot.get("excerpt"), dict) else {}
+    return max(0.0, float(excerpt.get("start") or shot.get("in") or 0.0) + 0.04)
+
+
+def _grab_png(ffmpeg, source, when, dest):
+    dest = Path(dest)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    from .media import ffmpeg_run
+    ffmpeg_run(
+        [str(ffmpeg), "-nostdin", "-y", "-v", "error", "-ss", f"{max(0.0, when):.3f}",
+         "-i", str(source), "-frames:v", "1",
+         "-vf", "scale=320:180:force_original_aspect_ratio=decrease,pad=320:180:(ow-iw)/2:(oh-ih)/2",
+         str(dest)],
+        check=True, timeout=30,
+    )
+    return dest
+
+
+def build_join_strip_sheet(ffmpeg, clips, plan, dest, work=None, join_indices=None):
+    """Write a compact 2-row PNG of ``frame_out | bridge_mid | frame_in`` triplets."""
+    from .media import ffmpeg_run
+
+    dest = Path(dest)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    folder = Path(work) if work else dest.parent / "_join_strip"
+    folder.mkdir(parents=True, exist_ok=True)
+    joins = list(join_indices) if join_indices is not None else select_audit_joins(plan, limit=6)
+    tiles = []
+    meta = []
+    for join_i in joins:
+        if join_i < 1 or join_i >= len(plan):
+            continue
+        left, right = plan[join_i - 1], plan[join_i]
+        left_clip = _clip_for_shot(clips, left)
+        right_clip = _clip_for_shot(clips, right)
+        if left_clip is None or right_clip is None:
+            continue
+        t_out = _shot_out_time(left)
+        t_in = _shot_in_time(right)
+        t_mid_left = t_out
+        out_png = folder / f"j{join_i:02d}-out.png"
+        mid_png = folder / f"j{join_i:02d}-mid.png"
+        in_png = folder / f"j{join_i:02d}-in.png"
+        _grab_png(ffmpeg, left_clip.path, t_out, out_png)
+        # Bridge mid: outgoing tail blended toward the incoming head by sampling both
+        # and stacking is overkill; use the incoming head's first readable frame as
+        # the join fulcrum when no bridge render exists yet (pre-render).
+        _grab_png(ffmpeg, right_clip.path, max(0.0, t_in - 0.02), mid_png)
+        _grab_png(ffmpeg, right_clip.path, t_in, in_png)
+        tiles.extend([out_png, mid_png, in_png])
+        meta.append({
+            "join": join_i,
+            "frame_out": str(out_png),
+            "bridge_mid": str(mid_png),
+            "frame_in": str(in_png),
+            "t_out": round(t_out, 3),
+            "t_in": round(t_in, 3),
+            "transition": right.get("transition"),
+        })
+        _ = t_mid_left
+    if not tiles:
+        raise ValueError("No join frames available for the contact sheet.")
+
+    # 2-row layout: split on 3-tile join boundaries so triplets stay intact.
+    split = ((len(meta) + 1) // 2) * 3
+    row1 = tiles[:split]
+    row2 = tiles[split:]
+    args = [str(ffmpeg), "-nostdin", "-y", "-v", "error"]
+    for tile in row1 + row2:
+        args += ["-i", str(tile)]
+    parts = []
+    n1, n2 = len(row1), len(row2)
+    for i in range(n1 + n2):
+        parts.append(
+            f"[{i}]scale=320:180:force_original_aspect_ratio=decrease,"
+            f"pad=320:180:(ow-iw)/2:(oh-ih)/2,pad=324:184:2:2:color=white[t{i}]"
+        )
+    if n1 == 1:
+        parts.append("[t0]null[row1]")
+    else:
+        parts.append("".join(f"[t{i}]" for i in range(n1)) + f"hstack={n1}[row1]")
+    if n2 == 0:
+        parts.append("[row1]null[out]")
+    else:
+        if n2 == 1:
+            parts.append(f"[t{n1}]null[row2]")
+        else:
+            parts.append("".join(f"[t{n1 + i}]" for i in range(n2)) + f"hstack={n2}[row2]")
+        # Pad the shorter row so vstack widths match.
+        if n1 != n2:
+            if n1 > n2:
+                parts.append(f"[row2]pad=iw+{(n1 - n2) * 324}:ih:0:0:color=white[row2p]")
+                parts.append("[row1][row2p]vstack=2[out]")
+            else:
+                parts.append(f"[row1]pad=iw+{(n2 - n1) * 324}:ih:0:0:color=white[row1p]")
+                parts.append("[row1p][row2]vstack=2[out]")
+        else:
+            parts.append("[row1][row2]vstack=2[out]")
+    args += ["-filter_complex", ";".join(parts), "-map", "[out]", "-frames:v", "1", str(dest)]
+    ffmpeg_run(args, check=True, timeout=60)
+    return {"path": dest, "joins": meta, "tiles": len(tiles)}
+
+
+def audit_joins_with_vision(sheet, joins=None, vision_fn=None, enabled=True):
+    """Send the join-strip sheet to Grok Vision. Offline / disabled -> skipped."""
+    empty = {"ok": True, "skipped": True, "reason": "offline", "joins": [], "repair": False}
+    if not enabled:
+        empty["reason"] = "disabled"
+        return empty
+    sheet_path = Path(sheet) if not isinstance(sheet, (bytes, bytearray)) else None
+    image = None
+    if isinstance(sheet, (bytes, bytearray)):
+        image = bytes(sheet)
+    elif sheet_path and sheet_path.is_file():
+        image = sheet_path.read_bytes()
+    if not image:
+        empty["reason"] = "missing_sheet"
+        return empty
+
+    def _default_vision(png_bytes, join_meta):
+        from .grok import api_key, read_json, run_prompt
+        if not api_key():
+            raise ValueError("offline")
+        prompt = {
+            "task": (
+                "Return ONLY JSON: {ok:boolean, repair:boolean, joins:[{join:int, kind:string, "
+                "detail:string, severity:number}]}"
+            ),
+            "rules": [
+                "Do not edit files, run commands, or use tools. Reply with JSON only.",
+                "The attached PNG is a 2-row join strip. Each join is three tiles: frame_out | bridge_mid | frame_in.",
+                "Flag visual clash, lighting/palette whiplash, awkward framing, or a cut that does not read.",
+                "Cinema letterbox bars are intentional.",
+            ],
+            "joins": join_meta or [],
+        }
+        raw, _usage = run_prompt(
+            "You are an AMV join critic. Inspect the pre-render join strip.\n"
+            + json.dumps(prompt, separators=(",", ":")),
+            images=[png_bytes], name="AnimeEditor join audit",
+        )
+        return raw
+
+    runner = vision_fn or _default_vision
+    try:
+        raw = runner(image, joins or [])
+        parsed = None
+        if isinstance(raw, dict):
+            parsed = raw
+            raw_text = json.dumps(raw)
+        else:
+            raw_text = str(raw or "")
+            from .grok import read_json
+            parsed = read_json(raw_text)
+        if not isinstance(parsed, dict):
+            empty["reason"] = "unparsed"
+            empty["raw"] = str(raw)[:2000]
+            return empty
+        return {
+            "ok": bool(parsed.get("ok", True)),
+            "skipped": False,
+            "reason": "",
+            "repair": bool(parsed.get("repair")),
+            "joins": list(parsed.get("joins") or []),
+            "raw": (raw_text if not isinstance(raw, dict) else json.dumps(parsed))[:2000],
+        }
+    except (ValueError, OSError, TypeError, json.JSONDecodeError):
+        return empty
+
+
+def run_pre_render_join_audit(ffmpeg, clips, plan, work, enabled=True, vision_fn=None):
+    """Build the join strip and optionally critique it before the final export."""
+    work = Path(work)
+    work.mkdir(parents=True, exist_ok=True)
+    sheet = work / "join_strip.png"
+    try:
+        built = build_join_strip_sheet(ffmpeg, clips, plan, sheet, work=work / "join_strip")
+    except (OSError, ValueError, TypeError, subprocess.SubprocessError):
+        result = {"ok": True, "skipped": True, "reason": "sheet_failed", "joins": [], "sheet": ""}
+        (work / "join_audit.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
+        return result
+    verdict = audit_joins_with_vision(
+        sheet, joins=built.get("joins"), vision_fn=vision_fn, enabled=enabled,
+    )
+    verdict["sheet"] = str(sheet)
+    verdict["selected"] = [item.get("join") for item in (built.get("joins") or [])]
+    (work / "join_audit.json").write_text(json.dumps(verdict, indent=2), encoding="utf-8")
     return verdict

@@ -1,0 +1,38 @@
+{
+	Tools = ordered() {
+		AEP_SplitSync = GroupOperator {
+			Inputs = ordered() {
+				MainInput1 = InstanceInput { SourceOp = "SplitA", Source = "Input", },
+				MainInput2 = InstanceInput { SourceOp = "SplitB", Source = "Input", },
+			},
+			Outputs = { MainOutput1 = InstanceOutput { SourceOp = "SplitMerge", Source = "Output", } },
+			ViewInfo = GroupInfo { Pos = { 0, 0 } },
+			Tools = ordered() {
+				Progress = LUTLookup { Inputs = { Source = Input { Value = FuID { "Duration" }, }, Curve = Input { Value = FuID { "Easing" }, }, EaseIn = Input { Value = FuID { "Cubic" }, }, EaseOut = Input { Value = FuID { "Expo" }, }, Scale = Input { Value = 1, }, Offset = Input { Value = 0, }, }, },
+				SplitA = Transform { Inputs = { Center = Input { SourceOp = "SplitAPath", Source = "Value", }, Size = Input { Value = 1, }, Edges = Input { Value = 3, }, }, ViewInfo = OperatorInfo { Pos = { 0, 0 } }, },
+				SplitAPath = XYPath { ShowKeyPoints = false, DrawMode = "ModifyOnly", Inputs = {
+					X = Input { Value = 0.5, },
+					Y = Input { Value = 0.5, },
+				}, },
+				SplitB = Transform { Inputs = { Center = Input { SourceOp = "SplitBPath", Source = "Value", }, Size = Input { Value = 1, }, Edges = Input { Value = 3, }, }, ViewInfo = OperatorInfo { Pos = { 0, 0 } }, },
+				SplitBPath = XYPath { ShowKeyPoints = false, DrawMode = "ModifyOnly", Inputs = {
+					X = Input { Value = 0.5, },
+					Y = Input { Value = 0.5, },
+				}, },
+				SplitMask = RectangleMask { Inputs = {
+					Filter = Input { Value = FuID { "Fast Gaussian" }, },
+					Width = Input { Value = 0.5, Expression = "0.5 + 0.5 * math.max(0, (Progress.Value - 0.55) / 0.45)", },
+					Height = Input { Value = 1.0, },
+					Center = Input { Value = { 0.75, 0.5 }, Expression = "Point(0.75 - 0.25 * math.max(0, (Progress.Value - 0.55) / 0.45), 0.5)", },
+				}, ViewInfo = OperatorInfo { Pos = { 0, 60 } }, },
+				SplitMerge = Merge { Inputs = {
+					Background = Input { SourceOp = "SplitA", Source = "Output", },
+					Foreground = Input { SourceOp = "SplitB", Source = "Output", },
+					EffectMask = Input { SourceOp = "SplitMask", Source = "Mask", },
+					PerformDepthMerge = Input { Value = 0, },
+				}, ViewInfo = OperatorInfo { Pos = { 180, 0 } }, },
+			},
+		}
+	},
+	ActiveTool = "AEP_SplitSync"
+}

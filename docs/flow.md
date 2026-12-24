@@ -4,22 +4,24 @@ File: `src/editor/flow.py`
 
 The beam planner chooses shots by how the touching frames move. A kick is a bonus. A strong action can skip a beat.
 
-## Segments
+## Segments & Link Units
 
 `segments_for(track, brief=None)` extracts fat-trimmed, quality-scored highlight segments directly from 10 fps motion samples. When a director `brief` or vision-logged `story.json` moments are present (or kinetic highlights are sparse), it calls `handles.story_segments` to combine vision-anchored moments, editorial visual-shot sub-clips (`expressive_salience`), and kinetic highlights (`highlight_segments`). Otherwise it uses `handles.highlight_segments` directly (falling back to the handle card when raw samples are absent):
 
 - Dead ranges (truly dark/flat/still gaps and fades) are illegal; dark impact frames stay alive
 - Bloated low-salience windups and static tails are trimmed to organic action onset and follow-through settle valleys
-- Multiple buried peaks inside long clips (30–150s) are surfaced and pruned to Top-K non-redundant highlights per clip across `connector` (`< 1.8s`), `action` (`1.8–3.8s`), and `hero` (`3.8–6.8s`) tiers
+- Multiple buried peaks inside long clips (30–150s) are surfaced across the full timeline
 - A rising swing is never an out point
 
-## Pair cost
+For kinetic flow link discovery, `handles.extract_link_units` segments each clip along `visual_shot_cuts`, direction inflections, and impact peaks into `0.50–3.2 s` atomic action units carrying sliding `in_window`/`out_window` bounds, 3-cel `enter_sig`/`exit_sig` descriptors (motion, camera, foreground grid, EOH, and glow anchor), `action_type`, `in_place_jitter`, `coherent_travel`, and `can_hflip`/`can_reverse` flags.
+
+## Pair cost & Transforms
 
 `pair_cost` scores the outgoing frame of the previous shot against the incoming frame of the next shot.
 
 Lower is better. The terms are:
 
-- direction of travel
+- direction of travel (`rel_mag` luminance-normalized + vector cosine)
 - speed match
 - foreground position and 4×3 `fg_grid_cost`
 - edge-orientation histogram match (`eoh_cost`)
@@ -28,15 +30,15 @@ Lower is better. The terms are:
 - motif match bonus (`motif_bonus`)
 - a penalty when moving action lands on a held frame
 - a bonus when an impact or follow-through continues into more action
-- optional CLIP (`fg_vector` when present) and tag terms
+- optional schema-3 CLIP (`fg_vector` and `fg_vector_hflip` via `0.45 s` shot-bounded lookup) and tag terms
 
-`_pair_metrics` memoizes these terms per `(left, right)` pair, and `match_cut_score` exposes the normalized 0–1 visual match-cut quality for choreography and scoring. `scale_gap` of 0.18 or more is treated as a close-up against a distant figure. That join stays expensive even if a kick is nearby.
+`best_transform_for_pair` evaluates identity, `hflip`, edge-safe `reframe` (`1.0–1.38×`), `reverse`, `bounce_tail` (outgoing tail reversal), and gated `vflip` in O(1) algebra without rescanning, recording `transform` and `transform_lift`. `plan_join_transition` jointly chooses `match`, `whip_*`, `whip_zoom_in`/`out`, `spin_*`, `glow_match`, or `luma_portal_*` along with `transition_anchor_xy` during beam expansion. `match_cut_score` exposes the normalized 0–1 visual match-cut quality for choreography and scoring.
 
 ## Search
 
-`search(..., brief=None)` keeps a beam of width 8 (or at least 10 when the brief has `must_include` climax anchors) for up to `max(36, int(duration * 1.6))` steps. When `note` is passed with `brief=None`, `search` builds a deterministic `local_brief` automatically.
+`search(..., brief=None)` precomputes a sparse Top-K link graph over atomic action units and keeps a beam of width 8 (or at least 10 when the brief has `must_include` climax anchors) for up to `max(36, int(duration * 1.6))` steps. When `note` is passed with `brief=None`, `search` builds a deterministic `local_brief` automatically.
 
-Beam states track exact `used_spans` (`(clip_id, in, out)`), `clip_counts`, `recent_clips`, `used_anchors`, and `avoid_time`:
+Beam states track exact `used_spans` (`(clip_id, in, out)`), `clip_counts`, `recent_clips`, `used_anchors`, transform/portal budgets, directional momentum chains (`chain_dir`), and `avoid_time`:
 
 - Overlapping sub-clips (`>= 25%` of the shorter span) are hard-skipped whenever any non-overlapping eligible sub-clip remains (`+220` fallback if exhausted).
 - Off-theme/violent (`avoid`) clips are never forced into an edit just to satisfy unused-clip coverage; once eligible clips are sampled, graduated spread and anti-ping-pong penalties favor distinct non-overlapping sub-clips from other clips.
@@ -44,7 +46,7 @@ Beam states track exact `used_spans` (`(clip_id, in, out)`), `clip_counts`, `rec
 
 Sample and beat lookups use `bisect_left` over pre-indexed timestamp arrays, per-segment features and `direction_bias` are precomputed once, and `(left, right)` pair metrics are memoized across steps.
 
-Beam states are ranked by **time-normalized cost per second** (`rank_cost / max(0.5, t)`), combining a neutralized cut baseline (so adding extra cuts never earns free negative score), duration-pacing regularization, musical phrase pacing (`_phrase_pacing_cost`), elastic beat snapping (`_elastic_snap`), internal impact-peak alignment for hero ride-outs, interior highlight `quality` reward proportional to `play`, and beat bonuses. `shot["flow"]` continues to report the exact `pair_cost`.
+Beam states are ranked by **time-normalized cost per second** (`rank_cost / max(0.5, t)`), combining a neutralized cut baseline (so adding extra cuts never earns free negative score), calibrated kinetic duration pacing (`0.50–1.35 s` flurry/drop links, `2.4–4.2 s` coherent ride-outs gated against `in_place_jitter`), musical phrase pacing (`_phrase_pacing_cost`), elastic beat snapping (`_elastic_snap`), internal impact-peak alignment, coherent action density reward, and beat bonuses. Every output shot carries `planned_transition`, `transition_anchor_xy`, `transform`, `transform_lift`, `action_type`, `in_place_jitter`, and `coherent_travel`, while `shot["flow"]` continues to report the exact `pair_cost`.
 
 ## Dynamic beat timing & elastic snapping
 

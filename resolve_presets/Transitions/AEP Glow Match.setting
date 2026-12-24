@@ -1,0 +1,58 @@
+{
+	Tools = ordered() {
+		AEP_GlowMatch = GroupOperator {
+			Inputs = ordered() {
+				MainInput1 = InstanceInput { SourceOp = "Outgoing", Source = "Input", },
+				MainInput2 = InstanceInput { SourceOp = "Incoming", Source = "Input", },
+				AnchorCenter = InstanceInput { SourceOp = "GlowRegion", Source = "Center", Name = "Anchor Center", DefaultX = 0.5, DefaultY = 0.5, },
+			},
+			Outputs = { MainOutput1 = InstanceOutput { SourceOp = "GlowMerge", Source = "Output", } },
+			ViewInfo = GroupInfo { Pos = { 0, 0 } },
+			Tools = ordered() {
+				Progress = LUTLookup { Inputs = { Source = Input { Value = FuID { "Duration" }, }, Curve = Input { Value = FuID { "Easing" }, }, EaseIn = Input { Value = FuID { "Expo" }, }, EaseOut = Input { Value = FuID { "Expo" }, }, Scale = Input { Value = 1, }, Offset = Input { Value = 0, }, }, },
+				Outgoing = Transform { Inputs = { Center = Input { SourceOp = "OutgoingPath", Source = "Value", }, Size = Input { SourceOp = "OutSize", Source = "Value", }, Pivot = Input { Value = { 0.5, 0.5 }, }, Edges = Input { Value = 3, }, }, ViewInfo = OperatorInfo { Pos = { 0, 0 } }, },
+				OutgoingPath = XYPath { ShowKeyPoints = false, DrawMode = "ModifyOnly", Inputs = {
+					X = Input { Value = 0.5, },
+					Y = Input { Value = 0.5, },
+				}, },
+				OutSize = LUTLookup { Inputs = { Source = Input { Value = FuID { "Duration" }, }, Curve = Input { Value = FuID { "Easing" }, }, EaseIn = Input { Value = FuID { "Expo" }, }, EaseOut = Input { Value = FuID { "Expo" }, }, Scale = Input { Value = 0.08, }, Offset = Input { Value = 1, }, }, },
+				Incoming = Transform { Inputs = { Center = Input { SourceOp = "IncomingPath", Source = "Value", }, Size = Input { SourceOp = "InSize", Source = "Value", }, Pivot = Input { Value = { 0.5, 0.5 }, }, Edges = Input { Value = 3, }, }, ViewInfo = OperatorInfo { Pos = { 0, 0 } }, },
+				IncomingPath = XYPath { ShowKeyPoints = false, DrawMode = "ModifyOnly", Inputs = {
+					X = Input { Value = 0.5, },
+					Y = Input { Value = 0.5, },
+				}, },
+				InSize = LUTLookup { Inputs = { Source = Input { Value = FuID { "Duration" }, }, Curve = Input { Value = FuID { "Easing" }, }, EaseIn = Input { Value = FuID { "Expo" }, }, EaseOut = Input { Value = FuID { "Expo" }, }, Scale = Input { Value = -0.08, }, Offset = Input { Value = 1.08, }, }, },
+				Mix = Dissolve { Inputs = {
+					Background = Input { SourceOp = "Outgoing", Source = "Output", },
+					Foreground = Input { SourceOp = "Incoming", Source = "Output", },
+					Mix = Input { SourceOp = "Progress", Source = "Value", },
+				}, ViewInfo = OperatorInfo { Pos = { 220, 20 } }, },
+				GlowRegion = EllipseMask { Inputs = {
+					Filter = Input { Value = FuID { "Fast Gaussian" }, },
+					SoftEdge = Input { Value = 0.18, },
+					Width = Input { Value = 0.45, },
+					Height = Input { Value = 0.45, },
+					Center = Input { Value = { 0.5, 0.5 }, },
+				}, ViewInfo = OperatorInfo { Pos = { 220, 90 } }, },
+				GlowBloom = SoftGlow { Inputs = {
+					Input = Input { SourceOp = "Mix", Source = "Output", },
+					EffectMask = Input { SourceOp = "GlowRegion", Source = "Mask", },
+					Threshold = Input { Value = 0.36, },
+					Gain = Input { Value = 0, Expression = "2.4*(sin(pi*Progress.Value)*sin(pi*Progress.Value))", },
+					XGlowSize = Input { Value = 34, },
+					RedScale = Input { Value = 1.16, },
+					GreenScale = Input { Value = 1.04, },
+					BlueScale = Input { Value = 0.90, },
+				}, ViewInfo = OperatorInfo { Pos = { 330, 20 } }, },
+				GlowMerge = Merge { Inputs = {
+					Background = Input { SourceOp = "Mix", Source = "Output", },
+					Foreground = Input { SourceOp = "GlowBloom", Source = "Output", },
+					ApplyMode = Input { Value = FuID { "Screen" }, },
+					Blend = Input { Value = 0, Expression = "0.95*(sin(pi*Progress.Value)*sin(pi*Progress.Value))", },
+					PerformDepthMerge = Input { Value = 0, },
+				}, ViewInfo = OperatorInfo { Pos = { 440, 20 } }, },
+			},
+		}
+	},
+	ActiveTool = "AEP_GlowMatch"
+}

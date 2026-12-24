@@ -5,6 +5,7 @@ process that tries to grow past the job limit, so a runaway encode cannot take
 the rest of the machine with it.
 """
 import os
+import subprocess
 import sys
 import threading
 import time
@@ -33,6 +34,42 @@ _mutex = None
 _lock = threading.Lock()
 _run_lock = threading.Lock()
 _encode = False
+_hwaccel = "cpu"
+_nvenc_cache = {}
+
+
+def _normalize_hwaccel(value):
+    return "nvenc" if str(value or "cpu").strip().lower() == "nvenc" else "cpu"
+
+
+def hwaccel_mode():
+    return _hwaccel
+
+
+def probe_nvenc(ffmpeg_path):
+    """Return True when the given FFmpeg binary advertises h264_nvenc."""
+    if not ffmpeg_path:
+        return False
+    key = str(ffmpeg_path)
+    with _lock:
+        if key in _nvenc_cache:
+            return _nvenc_cache[key]
+    available = False
+    try:
+        done = subprocess.run(
+            [key, "-hide_banner", "-encoders"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        output = f"{done.stdout or ''}\n{done.stderr or ''}"
+        available = done.returncode == 0 and "h264_nvenc" in output
+    except (OSError, subprocess.SubprocessError, ValueError):
+        available = False
+    with _lock:
+        _nvenc_cache[key] = available
+    return available
 
 
 def _exe_name(value):
@@ -49,8 +86,9 @@ def banner():
         f"{commit // (1024 ** 2)} MB commit free."
         f"{_commit_consumer_note()}"
     )
+    gpu_note = "NVENC GPU" if _hwaccel == "nvenc" else f"{VRAM_BYTES} bytes of GPU memory"
     return (f"Resource caps: {memory // (1024 ** 3)} GB RAM, {CPU_PERCENT}% CPU, "
-            f"{THREADS} threads, {VRAM_BYTES} bytes of GPU memory, one job at a time.{note}"
+            f"{THREADS} threads, {gpu_note}, one job at a time.{note}"
             f"{snapshot}")
 
 
@@ -113,13 +151,21 @@ def _commit_consumer_note():
     return f" Top commit: {listed}."
 
 
-def ffmpeg_args(argv):
-    """Force software decode on every input, cap filter threads, and bound x264."""
+def ffmpeg_args(argv, hwaccel=None):
+    """Force software decode on CPU, cap filter threads, and bound x264 or translate to NVENC."""
     args = [str(part) for part in argv]
     if not args:
         return args
     if "ffprobe" in _exe_name(args[0]):
         return args
+    mode = _normalize_hwaccel(_hwaccel if hwaccel is None else hwaccel)
+    use_nvenc = mode == "nvenc"
+    has_libx264_codec = any(
+        args[idx] == "libx264" and idx > 0 and args[idx - 1] in ("-c:v", "-vcodec", "-codec:v")
+        for idx in range(len(args))
+    )
+    translate_nvenc = use_nvenc and has_libx264_codec
+
     out = [args[0]]
     if "-nostdin" not in args:
         out.append("-nostdin")
@@ -139,8 +185,8 @@ def ffmpeg_args(argv):
     while i < len(args):
         token = args[i]
         if token == "-i":
-            # Apply software decode and input thread cap to every -i input.
-            if not prev_was_hwaccel:
+            # Apply software decode (CPU mode) and input thread cap to every -i input.
+            if not use_nvenc and not prev_was_hwaccel:
                 out += ["-hwaccel", "none"]
             if not prev_was_threads:
                 out += ["-threads", str(THREADS)]
@@ -163,14 +209,34 @@ def ffmpeg_args(argv):
             prev_was_threads = True
             i += 2
             continue
+        if translate_nvenc and token == "-crf" and i + 1 < len(args):
+            out += ["-cq", args[i + 1], "-rc", "vbr", "-b:v", "0"]
+            prev_was_hwaccel = False
+            prev_was_threads = False
+            i += 2
+            continue
+        if translate_nvenc and token == "-preset" and i + 1 < len(args):
+            out += ["-preset", "p4"]
+            prev_was_hwaccel = False
+            prev_was_threads = False
+            i += 2
+            continue
+        if translate_nvenc and token == "-x264-params" and i + 1 < len(args):
+            prev_was_hwaccel = False
+            prev_was_threads = False
+            i += 2
+            continue
         if token == "libx264" and i > 0 and args[i - 1] in ("-c:v", "-vcodec", "-codec:v"):
-            out.append(token)
-            if not has_out_threads:
-                out += ["-threads", str(THREADS)]
-                has_out_threads = True
-            if not has_x264_params and not x264_added:
-                out += ["-x264-params", f"threads={THREADS}:lookahead-threads=1:sliced-threads=0:rc-lookahead=20"]
-                x264_added = True
+            if use_nvenc:
+                out.append("h264_nvenc")
+            else:
+                out.append(token)
+                if not has_out_threads:
+                    out += ["-threads", str(THREADS)]
+                    has_out_threads = True
+                if not has_x264_params and not x264_added:
+                    out += ["-x264-params", f"threads={THREADS}:lookahead-threads=1:sliced-threads=0:rc-lookahead=20"]
+                    x264_added = True
             prev_was_hwaccel = False
             prev_was_threads = False
             i += 1
@@ -182,7 +248,7 @@ def ffmpeg_args(argv):
         i += 1
 
     # Fallback if libx264 appeared without a standard -c:v/-vcodec flag.
-    if not has_x264_params and not x264_added and "libx264" in args:
+    if not use_nvenc and not has_x264_params and not x264_added and "libx264" in args:
         insert_at = max(1, len(out) - 1)
         extra = []
         if not has_out_threads:
@@ -192,14 +258,22 @@ def ffmpeg_args(argv):
     return out
 
 
-def arm(encode=False, claim_instance=True):
+def arm(encode=False, claim_instance=True, hwaccel="cpu"):
     """Apply the process, job, CPU, and GPU caps once."""
-    global _armed, _encode
+    global _armed, _encode, _hwaccel
+    mode = _normalize_hwaccel(hwaccel)
     with _lock:
         if _armed:
+            if mode == "nvenc" and _hwaccel != "nvenc":
+                _hwaccel = "nvenc"
+                _unhide_nvidia()
             return
         _encode = bool(encode)
-        _hide_gpu()
+        _hwaccel = mode
+        if mode == "nvenc":
+            _unhide_nvidia()
+        else:
+            _hide_gpu()
         _limit_threads()
         if sys.platform == "win32":
             if claim_instance:
@@ -251,6 +325,13 @@ def _hide_gpu():
     os.environ["NVIDIA_VISIBLE_DEVICES"] = ""
     os.environ["GPU_DEVICE_ORDINAL"] = "-1"
     os.environ["OPENCV_OPENCL_RUNTIME"] = "disabled"
+
+
+def _unhide_nvidia():
+    if os.environ.get("CUDA_VISIBLE_DEVICES") == "-1":
+        os.environ.pop("CUDA_VISIBLE_DEVICES", None)
+    if os.environ.get("NVIDIA_VISIBLE_DEVICES") == "":
+        os.environ.pop("NVIDIA_VISIBLE_DEVICES", None)
 
 
 def _limit_threads():

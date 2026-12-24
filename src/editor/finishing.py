@@ -21,6 +21,8 @@ INTENSITY_SCALES = {
 
 # Exact 2.35:1 bar height at 1080p (1920 x 816 active picture).
 _BAR_235_1080 = 132
+# Tighter 2.65:1 tension bars at 1080p (1920 x 724 active picture).
+_BAR_265_1080 = 178
 
 # Curated Adjustment Clip looks + upgraded legacy looks (preserving identities).
 ADJUSTMENT_LOOKS = {
@@ -289,34 +291,80 @@ def compute_clip_stats(samples):
         "g": round(mean_g, 2),
         "b": round(mean_b, 2),
         "mean_rgb": (round(mean_r, 2), round(mean_g, 2), round(mean_b, 2)),
+        "sat": round(max(mean_r, mean_g, mean_b) - min(mean_r, mean_g, mean_b), 2),
         "count": len(lumas),
     }
 
 
-def shot_normalize_filter(stats, target_luma=112.0, target_contrast=48.0):
-    """Return a gentle FFmpeg eq (+ subtle colorbalance) pre-normalization filter."""
+_LOOK_GAMUT = {
+    "native": {"luma": 112.0, "contrast": 48.0, "sat": 1.00, "black": 0.00, "white": 1.00, "gamma": 1.00},
+    "ember": {"luma": 108.0, "contrast": 50.0, "sat": 1.06, "black": 0.02, "white": 0.97, "gamma": 0.98},
+    "ink": {"luma": 104.0, "contrast": 58.0, "sat": 0.00, "black": 0.03, "white": 0.96, "gamma": 0.92},
+    "heat": {"luma": 110.0, "contrast": 52.0, "sat": 1.14, "black": 0.02, "white": 0.97, "gamma": 0.96},
+    "night": {"luma": 96.0, "contrast": 54.0, "sat": 0.82, "black": 0.04, "white": 0.95, "gamma": 0.92},
+    "bloom": {"luma": 118.0, "contrast": 46.0, "sat": 1.10, "black": 0.01, "white": 0.99, "gamma": 1.03},
+    "cyberpunk_neon": {"luma": 102.0, "contrast": 54.0, "sat": 1.18, "black": 0.03, "white": 0.96, "gamma": 0.95},
+    "cinema_halation": {"luma": 110.0, "contrast": 50.0, "sat": 1.06, "black": 0.025, "white": 0.96, "gamma": 0.98},
+    "dark_trance": {"luma": 94.0, "contrast": 56.0, "sat": 0.92, "black": 0.045, "white": 0.94, "gamma": 0.92},
+    "dream_romance": {"luma": 120.0, "contrast": 44.0, "sat": 1.04, "black": 0.01, "white": 0.99, "gamma": 1.04},
+}
+
+
+def shot_normalize_filter(stats, target_luma=112.0, target_contrast=48.0, look=None):
+    """Unify a shot toward the active Look: black floor, midtone gamma, sat clamp, highlight rolloff."""
     if not isinstance(stats, dict):
         return ""
     mean_luma = _as_float(stats.get("mean_luma"))
     if mean_luma is None:
         return ""
+    gamut = _LOOK_GAMUT.get(str(look or "native").strip().lower(), _LOOK_GAMUT["native"])
+    tgt_luma = float(gamut["luma"] if look else target_luma)
+    tgt_contrast = float(gamut["contrast"] if look else target_contrast)
     contrast_p50 = _as_float(stats.get("contrast_p50"))
-    luma_err = (float(target_luma) - mean_luma) / 255.0
-    brightness = _clamp(luma_err * 0.28, -0.10, 0.10)
-    gamma = _clamp(1.0 + luma_err * 0.50, 0.85, 1.18)
+    luma_p10 = _as_float(stats.get("luma_p10"))
+    luma_p90 = _as_float(stats.get("luma_p90"))
+    luma_err = (tgt_luma - mean_luma) / 255.0
+    brightness = _clamp(luma_err * 0.22, -0.09, 0.09)
+    gamma = _clamp(float(gamut["gamma"]) + luma_err * 0.42, 0.84, 1.18)
     contrast = 1.0
     if contrast_p50 is not None and contrast_p50 > 0.0:
-        ratio = float(target_contrast) / max(8.0, contrast_p50)
-        contrast = _clamp(1.0 + (ratio - 1.0) * 0.22, 0.90, 1.14)
+        ratio = tgt_contrast / max(8.0, contrast_p50)
+        contrast = _clamp(1.0 + (ratio - 1.0) * 0.28, 0.88, 1.16)
+
+    sat_now = _as_float(stats.get("sat"))
+    sat = float(gamut["sat"])
+    if sat_now is not None and sat_now > 1.0:
+        # Pull wildly saturated or washed shots toward the look's chroma budget.
+        sat = _clamp(sat * (42.0 / max(18.0, sat_now)), 0.0 if sat <= 0.01 else 0.72, 1.28)
 
     parts = []
+    # Black-floor + highlight-rolloff matching via colorlevels.
+    black_in = 0.0
+    if luma_p10 is not None:
+        black_in = _clamp((luma_p10 / 255.0) * 0.55, 0.0, 0.10)
+    white_in = 1.0
+    if luma_p90 is not None and luma_p90 > 210.0:
+        white_in = _clamp(luma_p90 / 255.0, 0.86, 1.0)
+    black_out = float(gamut["black"])
+    white_out = float(gamut["white"])
+    if black_in >= 0.012 or white_in <= 0.985 or black_out >= 0.012 or white_out <= 0.985:
+        parts.append(
+            "colorlevels="
+            f"rimin={black_in:.3f}:gimin={black_in:.3f}:bimin={black_in:.3f}:"
+            f"rimax={white_in:.3f}:gimax={white_in:.3f}:bimax={white_in:.3f}:"
+            f"romin={black_out:.3f}:gomin={black_out:.3f}:bomin={black_out:.3f}:"
+            f"romax={white_out:.3f}:gomax={white_out:.3f}:bomax={white_out:.3f}"
+        )
+
     eq_items = []
-    if abs(contrast - 1.0) >= 0.025:
+    if abs(contrast - 1.0) >= 0.02:
         eq_items.append(f"contrast={contrast:.3f}")
-    if abs(brightness) >= 0.015:
+    if abs(brightness) >= 0.012:
         eq_items.append(f"brightness={brightness:.3f}")
-    if abs(gamma - 1.0) >= 0.025:
+    if abs(gamma - 1.0) >= 0.02:
         eq_items.append(f"gamma={gamma:.3f}")
+    if abs(sat - 1.0) >= 0.03:
+        eq_items.append(f"saturation={sat:.3f}")
     if eq_items:
         parts.append("eq=" + ":".join(eq_items))
 
@@ -328,17 +376,17 @@ def shot_normalize_filter(stats, target_luma=112.0, target_contrast=48.0):
     if r is not None and g is not None and b is not None:
         avg = (r + g + b) / 3.0
         max_dev = max(abs(r - avg), abs(g - avg), abs(b - avg))
-        if avg > 15.0 and max_dev > 18.0:
-            rm = _clamp((avg - r) / 255.0 * 0.30, -0.08, 0.08)
-            gm = _clamp((avg - g) / 255.0 * 0.30, -0.08, 0.08)
-            bm = _clamp((avg - b) / 255.0 * 0.30, -0.08, 0.08)
-            if max(abs(rm), abs(gm), abs(bm)) >= 0.02:
+        if avg > 15.0 and max_dev > 16.0:
+            rm = _clamp((avg - r) / 255.0 * 0.34, -0.09, 0.09)
+            gm = _clamp((avg - g) / 255.0 * 0.34, -0.09, 0.09)
+            bm = _clamp((avg - b) / 255.0 * 0.34, -0.09, 0.09)
+            if max(abs(rm), abs(gm), abs(bm)) >= 0.018:
                 parts.append(f"colorbalance=rm={rm:.3f}:gm={gm:.3f}:bm={bm:.3f}")
 
     return ",".join(parts)
 
 
-def _phrase_bar_target(phrase, full_bar, mid_bar, action_bar):
+def _phrase_bar_target(phrase, tight_bar, cinema_bar, mid_bar, action_bar):
     if not isinstance(phrase, dict):
         return mid_bar
     label = " ".join(
@@ -347,20 +395,30 @@ def _phrase_bar_target(phrase, full_bar, mid_bar, action_bar):
     )
     tokens = set(label.replace("-", " ").replace("_", " ").split())
     if tokens & _OPEN_ROLES or phrase.get("is_climax") or phrase.get("is_drop"):
+        # Explosion drop snaps open to 16:9 (or cinema 2.35 if energy is only moderate).
+        energy = _as_float(phrase.get("energy"))
+        if energy is not None and energy < 0.72 and not phrase.get("is_drop"):
+            return cinema_bar
         return 0
+    if (
+        tokens & _TIGHT_ROLES
+        or phrase.get("has_riser")
+        or "eye" in tokens
+        or phrase.get("eye_match")
+        or ("montage" in tokens and "eye" in label)
+    ):
+        return tight_bar
     if tokens & _ACTION_ROLES:
         return action_bar
-    if tokens & _TIGHT_ROLES or phrase.get("has_riser"):
-        return full_bar
     energy = _as_float(phrase.get("energy"))
     if energy is not None and 0.0 <= energy <= 1.0:
         if energy >= 0.78:
             return 0
         if energy >= 0.56:
-            return action_bar
+            return cinema_bar
         if energy <= 0.38:
-            return full_bar
-    return mid_bar
+            return tight_bar
+    return cinema_bar
 
 
 def _piecewise_linear_expr(keyframes):
@@ -413,9 +471,11 @@ def letterbox_bars_expr(framing, duration, phrases=None, climax=None, height=108
             "keyframes": [],
         }
 
-    mid_bar = _even(h * 64.0 / 1080.0)
-    action_bar = _even(h * 32.0 / 1080.0)
-    ramp_s = min(0.65, max(0.25, dur * 0.08))
+    tight_bar = _BAR_265_1080 if h == 1080 else _even(h * _BAR_265_1080 / 1080.0)
+    cinema_bar = full_bar
+    mid_bar = cinema_bar
+    action_bar = _even(h * 48.0 / 1080.0)
+    ramp_s = min(0.55, max(0.18, dur * 0.06))
 
     segments = []
     if phrases:
@@ -430,7 +490,7 @@ def letterbox_bars_expr(framing, duration, phrases=None, climax=None, height=108
             e = _clamp(e, 0.0, dur)
             if e <= s:
                 continue
-            target = _phrase_bar_target(ph, full_bar, mid_bar, action_bar)
+            target = _phrase_bar_target(ph, tight_bar, cinema_bar, mid_bar, action_bar)
             segments.append((s, e, target))
         segments.sort(key=lambda item: item[0])
 
@@ -439,9 +499,9 @@ def letterbox_bars_expr(framing, duration, phrases=None, climax=None, height=108
         t_open_start = round(dur * 0.28, 3)
         t_open_end = round(dur * 0.78, 3)
         segments = [
-            (0.0, t_open_start, full_bar),
+            (0.0, t_open_start, tight_bar),
             (t_open_start, t_open_end, 0),
-            (t_open_end, dur, full_bar),
+            (t_open_end, dur, cinema_bar),
         ]
 
     # Optionally carve out an explicit climax opening window.
@@ -505,8 +565,10 @@ def letterbox_bars_expr(framing, duration, phrases=None, climax=None, height=108
     return expr, {
         "mode": "dynamic",
         "bar_px": max(heights),
-        "max_bar_px": full_bar,
+        "max_bar_px": max(full_bar, tight_bar),
         "min_bar_px": min(heights),
+        "tight_bar_px": tight_bar,
+        "cinema_bar_px": cinema_bar,
         "keyframes": keyframes,
         "expr": expr,
     }
@@ -616,6 +678,9 @@ def build_adjustment_graph(
     width=1920,
     height=1080,
     fps=24,
+    title=None,
+    intro_s=0.75,
+    outro_s=0.60,
 ):
     """Build complete FFmpeg filter_complex string mapping [0:v] -> [out]."""
     w = max(64, _even(width))
@@ -636,7 +701,7 @@ def build_adjustment_graph(
     has_bars = (isinstance(bar_expr, int) and bar_expr > 0) or (isinstance(bar_expr, str) and bool(bar_expr))
 
     if look_key == "native" and not has_bars and not drop_times:
-        return "[0:v]null[out]"
+        return _wrap_intro_outro("[0:v]null[out]", dur, rate, title=title, intro_s=intro_s, outro_s=outro_s)
 
     segments = []
     if look_key == "native":
@@ -650,7 +715,7 @@ def build_adjustment_graph(
             segments.append(_append_bars_graph("graded", bar_expr, bar_plan, w, h, rate, dur))
         else:
             segments.append(f"[0:v]{','.join(chain)}[out]")
-        return ";".join(segments)
+        return _wrap_intro_outro(";".join(segments), dur, rate, title=title, intro_s=intro_s, outro_s=outro_s)
 
     # Active Adjustment Clip look: pre-grade -> RGB gbrp bloom -> post YUV polish.
     pre_filters = ["format=yuv420p"]
@@ -712,7 +777,7 @@ def build_adjustment_graph(
         segments.append(_append_bars_graph("graded", bar_expr, bar_plan, w, h, rate, dur))
     else:
         segments.append(f"[{post_in}]{','.join(post_filters)}[out]")
-    return ";".join(segments)
+    return _wrap_intro_outro(";".join(segments), dur, rate, title=title, intro_s=intro_s, outro_s=outro_s)
 
 
 def resolve_look(look, style="flow", brief=None, treatment=None):
@@ -746,6 +811,93 @@ def resolve_look(look, style="flow", brief=None, treatment=None):
                 return candidate
 
     return _STYLE_DEFAULT_LOOK.get(str(style or "flow").strip().lower(), "ember")
+
+
+def _title_fontfile():
+    candidates = (
+        Path(r"C:\Windows\Fonts\arial.ttf"),
+        Path(r"C:\Windows\Fonts\segoeui.ttf"),
+        Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
+        Path("/System/Library/Fonts/Supplemental/Arial.ttf"),
+    )
+    for path in candidates:
+        try:
+            if path.is_file():
+                text = str(path).replace("\\", "/")
+                return text.replace(":", "\\:")
+        except OSError:
+            continue
+    return ""
+
+
+def _escape_drawtext(text):
+    raw = str(text or "").strip()
+    if not raw:
+        return ""
+    cleaned = []
+    for ch in raw[:48]:
+        if ch in {"\\", ":", "'", "%"}:
+            cleaned.append(" ")
+        elif ch.isprintable():
+            cleaned.append(ch)
+    return "".join(cleaned).strip()
+
+
+def _fade_seconds(value):
+    """Return a positive fade duration, or 0.0 when fades are disabled."""
+    if value is None:
+        return 0.0
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    return seconds if seconds > 0.0 else 0.0
+
+
+def _intro_outro_chain(duration, fps, title=None, intro_s=0.75, outro_s=0.60):
+    dur = max(0.5, float(duration or 0.0))
+    intro_raw = _fade_seconds(intro_s)
+    outro_raw = _fade_seconds(outro_s)
+    intro = _clamp(intro_raw, 0.50, 1.00) if intro_raw > 0.0 else 0.0
+    outro = _clamp(outro_raw, 0.40, 0.80) if outro_raw > 0.0 else 0.0
+    if (intro > 0.0 or outro > 0.0) and dur < intro + outro + 0.20:
+        if intro > 0.0:
+            intro = min(intro, max(0.20, dur * 0.18))
+        if outro > 0.0:
+            outro = min(outro, max(0.20, dur * 0.16))
+    fade_out_st = max(0.0, dur - outro) if outro > 0.0 else dur
+    parts = []
+    if intro > 0.0:
+        parts.append(f"fade=t=in:st=0:d={intro:.3f}:color=black")
+    if outro > 0.0:
+        parts.append(f"fade=t=out:st={fade_out_st:.3f}:d={outro:.3f}:color=black")
+        parts.append(f"vignette=angle=0.72:enable='gte(t,{fade_out_st:.3f})'")
+    label = _escape_drawtext(title)
+    font = _title_fontfile()
+    if label and font:
+        title_window = intro if intro > 0.0 else min(0.75, max(0.20, dur * 0.18))
+        parts.append(
+            f"drawtext=fontfile='{font}':text='{label}':fontsize=42:fontcolor=white@0.92:"
+            f"x=(w-text_w)/2:y=(h-text_h)/2:enable='lt(t,{title_window:.3f})'"
+        )
+    return ",".join(parts)
+
+
+def _wrap_intro_outro(graph, duration, fps, title=None, intro_s=0.75, outro_s=0.60):
+    text = str(graph or "").strip()
+    if not text:
+        text = "[0:v]null[out]"
+    intro_on = intro_s is not None and _fade_seconds(intro_s) > 0.0
+    outro_on = outro_s is not None and _fade_seconds(outro_s) > 0.0
+    has_title = bool(_escape_drawtext(title))
+    if not intro_on and not outro_on and not has_title:
+        return text
+    if text.endswith("[out]"):
+        text = text[: -len("[out]")] + "[pre_out]"
+    chain = _intro_outro_chain(duration, fps, title=title, intro_s=intro_s, outro_s=outro_s)
+    if not chain:
+        return text.replace("[pre_out]", "[out]") if text.endswith("[pre_out]") else text
+    return text + f";[pre_out]{chain},format=yuv420p[out]"
 
 
 def apply_adjustment_pass(run_fn, src_path, dest_path, target_frames, graph, enc_args):

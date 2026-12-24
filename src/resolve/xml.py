@@ -1,8 +1,10 @@
 """Final Cut Pro 7 interchange for Resolve's File > Import > Timeline."""
+from pathlib import Path
 from xml.etree import ElementTree as ET
 
 from src.editor.edit import FPS
 from src.editor.looks import fusion_name, transition_spec
+from src.editor.velocity import bounce_tail_curve, resolve_keyframes
 
 
 def tag(parent, name, value=None, **attrs):
@@ -105,16 +107,98 @@ def _dedupe_keyframes(pairs):
     return [(w, by_when[w]) for w in sorted(by_when)]
 
 
+def _add_flop_filter(node, horizontal=True):
+    """Emit FCP7 Flop (Horizontal Flip / Vertical Flip) video filter."""
+    effect = tag(tag(node, "filter"), "effect")
+    tag(effect, "name", "Horizontal Flip" if horizontal else "Vertical Flip")
+    tag(effect, "effectid", "flop")
+    tag(effect, "effectcategory", "Perspective")
+    tag(effect, "effecttype", "filter")
+    tag(effect, "mediatype", "video")
+    param = tag(effect, "parameter")
+    tag(param, "parameterid", "flop")
+    tag(param, "name", "Flop")
+    tag(param, "value", "Horizontal" if horizontal else "Vertical")
+
+
+def _add_reframe_motion(node, shot, tx):
+    """Emit FCP7 Basic Motion scale + center keyframes for spatial reframe transforms."""
+    s = max(1.0, min(1.38, float(tx.get("reframe_scale") or 1.0)))
+    if s <= 1.001:
+        return
+    half = 0.5 / s
+    rx = max(half, min(1.0 - half, float(tx.get("reframe_x", 0.5))))
+    ry = max(half, min(1.0 - half, float(tx.get("reframe_y", 0.5))))
+    horiz = round(rx - 0.5, 4)
+    vert = round(ry - 0.5, 4)
+    scale_start = round(s * 100.0, 2)
+    src_in = int(shot.source_in)
+    end_when = max(src_in, int(shot.source_out) - 1)
+    slot_dur_s = (shot.end - shot.start) / FPS
+    if slot_dur_s < 0.9:
+        scale_kfs = _dedupe_keyframes(((src_in, scale_start), (end_when, scale_start)))
+        center_kfs = _dedupe_keyframes(((src_in, (horiz, vert)), (end_when, (horiz, vert))))
+    else:
+        c_fps = float(getattr(shot.clip, "fps", FPS) or FPS)
+        settle_when = min(end_when, src_in + max(1, round(0.45 * c_fps)))
+        scale_kfs = _dedupe_keyframes(((src_in, scale_start), (settle_when, 100)))
+        center_kfs = _dedupe_keyframes(((src_in, (horiz, vert)), (settle_when, (0, 0))))
+
+    effect = tag(tag(node, "filter"), "effect")
+    tag(effect, "name", "Basic Motion")
+    tag(effect, "effectid", "basic")
+    tag(effect, "effectcategory", "motion")
+    tag(effect, "effecttype", "motion")
+    tag(effect, "mediatype", "video")
+
+    scale_param = tag(effect, "parameter")
+    tag(scale_param, "parameterid", "scale")
+    tag(scale_param, "name", "Scale")
+    tag(scale_param, "valuemin", 0)
+    tag(scale_param, "valuemax", 1000)
+    tag(scale_param, "value", scale_start)
+    for when, value in scale_kfs:
+        key = tag(scale_param, "keyframe")
+        tag(key, "when", when)
+        tag(key, "value", value)
+
+    center_param = tag(effect, "parameter")
+    tag(center_param, "parameterid", "center")
+    tag(center_param, "name", "Center")
+    val = tag(center_param, "value")
+    tag(val, "horiz", horiz)
+    tag(val, "vert", vert)
+    for when, (hx, vy) in center_kfs:
+        key = tag(center_param, "keyframe")
+        tag(key, "when", when)
+        kval = tag(key, "value")
+        tag(kval, "horiz", hx)
+        tag(kval, "vert", vy)
+
+
 def time_remap(node, shot):
-    """Emit FCP7 XML Time Remap filter for constant speed scaling or variable speed ramps."""
+    """Emit FCP7 XML Time Remap filter for speed scaling, ramps, reverse, or bounce_tail."""
     speed = float(getattr(shot, "speed", 1.0) or 1.0)
+    tx = getattr(shot, "transform", None)
+    is_reverse = bool(isinstance(tx, dict) and tx.get("reverse"))
+    bounce_s = float(tx.get("bounce_tail_s") or 0.0) if isinstance(tx, dict) else 0.0
     raw_keyframes = tuple(getattr(shot, "speed_keyframes", ()) or ())
+    if bounce_s > 0.0 and len(raw_keyframes) <= 2:
+        c_fps = float(getattr(shot.clip, "fps", FPS) or FPS)
+        slot_frames = max(2, int(shot.end - shot.start))
+        b_curve = bounce_tail_curve(
+            slot_dur=max(0.2, slot_frames / FPS),
+            src_dur=max(0.2, (shot.source_out - shot.source_in) / max(1.0, c_fps)),
+            bounce_s=bounce_s,
+            fps=c_fps,
+        )
+        raw_keyframes = resolve_keyframes(b_curve, slot_frames, shot.source_in, c_fps, FPS)
     deduped = _dedupe_keyframes(
         (shot.source_in + int(round(tl_offset)), round(float(src_frame), 3))
         for tl_offset, src_frame in raw_keyframes
     )
     is_ramp = len(deduped) > 2
-    if not is_ramp and abs(speed - 1.0) < 0.02:
+    if not is_ramp and abs(speed - 1.0) < 0.02 and not is_reverse:
         return
     effect = tag(tag(node, "filter"), "effect")
     tag(effect, "name", "Time Remap")
@@ -140,7 +224,7 @@ def time_remap(node, shot):
     rev = tag(effect, "parameter")
     tag(rev, "parameterid", "reverse")
     tag(rev, "name", "reverse")
-    tag(rev, "value", "FALSE")
+    tag(rev, "value", "TRUE" if is_reverse else "FALSE")
 
     blend = tag(effect, "parameter")
     tag(blend, "parameterid", "frameblending")
@@ -196,6 +280,8 @@ COMPOSITE_PRESETS = {
     "double_exposure": "AEP Double Exposure",
     "silhouette_wipe": "AEP Silhouette Wipe",
     "echo_burst": "AEP Echo Burst",
+    "fg_carry_wipe": "AEP FG Carry Wipe",
+    "split_sync": "AEP Split Sync",
 }
 
 LOOK_PRESETS = {
@@ -326,7 +412,33 @@ def _collect_v2_entries(shots, total):
     return entries
 
 
-def export(path, shots, music, name, look=None, framing="full", phrases=None, markers=None):
+def _add_stereo_audio_tracks(audio, known, path, total, uid_prefix, group_index):
+    """Emit a linked stereo pair of FCP7 audio tracks for one media file."""
+    track_base = (int(group_index) - 1) * 2
+    for channel in (1, 2):
+        uid = f"{uid_prefix}{channel}"
+        track = tag(audio, "track", premiereTrackType="Stereo")
+        node = item(track, uid, path, total, FPS, 0, total, 0, total)
+        source = reference(node, known, path, total, FPS)
+        if source is not None:
+            info = tag(source, "audio")
+            audio_format(info)
+            tag(info, "channelcount", 2)
+        source_track = tag(node, "sourcetrack")
+        tag(source_track, "mediatype", "audio")
+        tag(source_track, "trackindex", channel)
+        for index in (1, 2):
+            link = tag(node, "link")
+            tag(link, "linkclipref", f"{uid_prefix}{index}")
+            tag(link, "mediatype", "audio")
+            tag(link, "trackindex", track_base + index)
+            tag(link, "clipindex", 1)
+            tag(link, "groupindex", group_index)
+        tag(track, "outputchannelindex", channel)
+
+
+def export(path, shots, music, name, look=None, framing="full", phrases=None, markers=None,
+           sfx_transitions=None, sfx_impacts=None):
     total = shots[-1].end
     root = ET.Element("xmeml", version="5")
     sequence = tag(root, "sequence", id="sequence-1")
@@ -405,6 +517,13 @@ def export(path, shots, music, name, look=None, framing="full", phrases=None, ma
         node = item(track, f"v{i}", c.path, c.frames, c.fps, shot.start, shot.end,
                     shot.source_in, shot.source_out)
         note_parts = [fusion_name(shot.transition if i else "cut")]
+        anchor_xy = getattr(shot, "transition_anchor_xy", None)
+        if (i and shot.transition in ("whip_zoom_in", "zoom_through", "glow_match")
+                and isinstance(anchor_xy, (list, tuple)) and len(anchor_xy) == 2):
+            try:
+                note_parts.append(f"anchor=({float(anchor_xy[0]):.2f},{float(anchor_xy[1]):.2f})")
+            except (TypeError, ValueError):
+                pass
         speed_preset = getattr(shot, "speed_preset", "normal") or "normal"
         if speed_preset != "normal" or abs(float(getattr(shot, "speed", 1.0) or 1.0) - 1.0) >= 0.02:
             note_parts.append(f"speed: {speed_preset} ({float(shot.speed):.2f}x)")
@@ -415,11 +534,32 @@ def export(path, shots, music, name, look=None, framing="full", phrases=None, ma
         if isinstance(interp_info, dict) and interp_info.get("fps"):
             model_lbl = interp_info.get("model") or "rife-ncnn"
             note_parts.append(f"interp: flowframes {round(float(interp_info['fps']))}fps ({model_lbl})")
+        tx = getattr(shot, "transform", None)
+        has_reframe = False
+        if isinstance(tx, dict):
+            if tx.get("hflip"):
+                note_parts.append("hflip")
+            if tx.get("vflip"):
+                note_parts.append("vflip")
+            if tx.get("reverse"):
+                note_parts.append("reverse")
+            if tx.get("bounce_tail_s"):
+                note_parts.append(f"bounce_tail ({float(tx['bounce_tail_s']):.2f}s)")
+            if float(tx.get("reframe_scale") or 1.0) > 1.001:
+                has_reframe = True
+                note_parts.append(f"reframe {float(tx['reframe_scale']):.2f}x")
         tag(node, "comment", " | ".join(note_parts))
         source = reference(node, known, c.path, c.frames, c.fps)
         if source is not None:
             video_format(tag(source, "video"), c.width, c.height, c.fps)
-        if shot.punch or effect_name in ("slow_push", "slow_pull"):
+        if isinstance(tx, dict):
+            if tx.get("hflip"):
+                _add_flop_filter(node, horizontal=True)
+            if tx.get("vflip"):
+                _add_flop_filter(node, horizontal=False)
+            if has_reframe:
+                _add_reframe_motion(node, shot, tx)
+        if (shot.punch or effect_name in ("slow_push", "slow_pull")) and not has_reframe:
             punch_in(node, shot)
         time_remap(node, shot)
 
@@ -451,6 +591,8 @@ def export(path, shots, music, name, look=None, framing="full", phrases=None, ma
             except (TypeError, ValueError, IndexError):
                 ax, ay = 0.5, 0.5
             comment_parts = [preset_label, f"anchor=({ax:.2f},{ay:.2f})"]
+            if kind in ("split_sync", "fg_carry_wipe", "silhouette_wipe") and comp.get("direction"):
+                comment_parts.append(f"dir={comp['direction']}")
             if comp.get("reason"):
                 comment_parts.append(str(comp["reason"]))
             tag(v2_node, "comment", " | ".join(comment_parts))
@@ -460,31 +602,29 @@ def export(path, shots, music, name, look=None, framing="full", phrases=None, ma
                 video_format(tag(source, "video"), c.width, c.height, c.fps)
             if kind in ("luma_portal_dark", "luma_portal_bright"):
                 _add_portal_motion(v2_node, src_in, src_out, comp)
-            elif kind == "double_exposure":
+            elif kind in ("double_exposure", "fg_carry_wipe"):
                 _add_opacity_ramp(v2_node, src_in, src_out, comp)
 
     audio = tag(media, "audio")
     tag(audio, "numOutputChannels", 2)
     audio_format(tag(audio, "format"))
-    for channel in (1, 2):
-        track = tag(audio, "track", premiereTrackType="Stereo")
-        node = item(track, f"a{channel}", music, total, FPS, 0, total, 0, total)
-        source = reference(node, known, music, total, FPS)
-        if source is not None:
-            info = tag(source, "audio")
-            audio_format(info)
-            tag(info, "channelcount", 2)
-        source_track = tag(node, "sourcetrack")
-        tag(source_track, "mediatype", "audio")
-        tag(source_track, "trackindex", channel)
-        for index in (1, 2):
-            link = tag(node, "link")
-            tag(link, "linkclipref", f"a{index}")
-            tag(link, "mediatype", "audio")
-            tag(link, "trackindex", index)
-            tag(link, "clipindex", 1)
-            tag(link, "groupindex", 1)
-        tag(track, "outputchannelindex", channel)
+    outputs = tag(audio, "outputs")
+    group = tag(outputs, "group")
+    tag(group, "index", 1)
+    tag(group, "numchannels", 2)
+    tag(group, "downmix", 0)
+    for channel_index in (1, 2):
+        channel = tag(group, "channel")
+        tag(channel, "index", channel_index)
+    _add_stereo_audio_tracks(audio, known, music, total, "a", 1)
+    trans_path = Path(sfx_transitions) if sfx_transitions else None
+    impact_path = Path(sfx_impacts) if sfx_impacts else None
+    next_group = 2
+    if trans_path is not None and trans_path.is_file():
+        _add_stereo_audio_tracks(audio, known, trans_path, total, "a2c", next_group)
+        next_group += 1
+    if impact_path is not None and impact_path.is_file():
+        _add_stereo_audio_tracks(audio, known, impact_path, total, "a3c", next_group)
     ET.indent(root)
     path.write_bytes(b'<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE xmeml>\n'
                      + ET.tostring(root, encoding="utf-8"))

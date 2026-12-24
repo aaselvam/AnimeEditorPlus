@@ -109,15 +109,20 @@ def main():
                         help="Flowframes device: auto (Vulkan GPU -> CPU), gpu, or cpu.")
     parser.add_argument("--interp-max-factor", type=int, default=2, choices=(2, 4),
                         help="Maximum interpolation multiplier: 2 (48fps, default) or 4 (96fps, short clips only).")
+    parser.add_argument("--hwaccel", default="auto", choices=("auto", "nvenc", "cpu"),
+                        help="Video encoder hardware acceleration: auto, nvenc, or cpu (default: auto).")
+    parser.add_argument("--sfx", default="auto", choices=("auto", "subtle", "bold", "off"),
+                        help="SFX mix density: auto, subtle, bold, or off (default: auto).")
     args = parser.parse_args()
-    try:
-        limits.arm()
-    except ValueError as exc:
-        raise SystemExit(str(exc)) from exc
-    print(limits.banner(), flush=True)
     tool = media.ffmpeg()
     if not tool:
         raise SystemExit("FFmpeg was not found.")
+    hwaccel = ("nvenc" if limits.probe_nvenc(tool) else "cpu") if args.hwaccel == "auto" else args.hwaccel
+    try:
+        limits.arm(hwaccel=hwaccel)
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
+    print(limits.banner(), flush=True)
     song = resolve_song(args.song)
     clip_dir = resolve_clips(args.clips)
     paths.EDITS.mkdir(parents=True, exist_ok=True)
@@ -170,7 +175,8 @@ def main():
                                     interp_model=args.interp_model, interp_device=args.interp_device,
                                     interp_max_factor=args.interp_max_factor,
                                     interp_cache_dir=paths.INTERP_CACHE,
-                                    interp_report=interp_report)
+                                    interp_report=interp_report,
+                                    sfx_mode=args.sfx, risers=heard.get("risers"))
         review(tool, video, plan, clips, report.get("tracks") or [], args.seconds, work,
                brief=report.get("brief"), phrases=report.get("phrases"),
                treatment=report.get("treatment"), climax=report.get("climax"))
@@ -195,6 +201,7 @@ def main():
         "song": song.name, "start": start, "duration": args.seconds, "clips": len(clips),
         "style": args.style, "look": resolved_look, "adjustment_look": resolved_look,
         "framing": resolved_framing, "fx_intensity": args.fx_intensity,
+        "sfx": args.sfx,
         "interp": interp_report,
         "note": args.note,
         "climax": report.get("climax"),

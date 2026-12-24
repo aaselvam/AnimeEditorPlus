@@ -1,12 +1,13 @@
-"""Cursor chat brain. The model returns a short creative brief; local tools cut the edit."""
+"""Remote director/vision brain (Google Gemini Interactions v1 or Cursor Grok)."""
 import base64
 import json
 import math
+import os
 import re
 import time
+import urllib.request
 from pathlib import Path
 from urllib.error import HTTPError
-from urllib.request import Request, urlopen
 
 from .looks import STYLE_NOTES
 from .watch import CAMERA_AXES, MOTIF_VOCAB, PORTAL_HINTS
@@ -43,42 +44,205 @@ ROOT = Path(__file__).resolve().parents[2]
 API = "https://api.cursor.com/v1"
 # grok-4.6 is the stronger editor on this Cursor account without jumping to 4.7.
 MODEL = "grok-4.6"
+GEMINI_API = "https://generativelanguage.googleapis.com/v1/interactions"
+GEMINI_MODEL = "gemini-helium"
 
 _TAG_CLEAN = re.compile(r"[^a-z0-9]+")
 
 
-def api_key():
+def _read_dotenv(key_names):
+    """Read the first matching non-empty key from ROOT/.env in priority order."""
     path = ROOT / ".env"
     if not path.is_file():
         return ""
-    for line in path.read_text(encoding="utf-8").splitlines():
-        if line.startswith("grok_api_key="):
-            return line.split("=", 1)[1].strip().strip("\"'")
+    if isinstance(key_names, str):
+        key_names = (key_names,)
+    wanted = set(key_names)
+    found = {}
+    for raw_line in path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[7:].lstrip()
+        if "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        k = k.strip()
+        if k not in wanted:
+            continue
+        v = v.strip()
+        if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
+            v = v[1:-1].strip()
+        if v:
+            found[k] = v
+    for name in key_names:
+        if name in found:
+            return found[name]
     return ""
 
 
+def gemini_api_key():
+    for name in ("GEMINI_API_KEY", "GOOGLE_API_KEY"):
+        val = os.environ.get(name, "").strip()
+        if val:
+            return val
+    return _read_dotenv(("gemini_api_key", "GEMINI_API_KEY", "GOOGLE_API_KEY"))
+
+
+def grok_api_key():
+    val = os.environ.get("GROK_API_KEY", "").strip()
+    if val:
+        return val
+    return _read_dotenv(("grok_api_key", "GROK_API_KEY"))
+
+
+def gemini_model():
+    val = os.environ.get("GEMINI_MODEL", "").strip()
+    if val:
+        return val
+    return _read_dotenv(("gemini_model", "GEMINI_MODEL")) or GEMINI_MODEL
+
+
+def provider():
+    override = (
+        os.environ.get("DIRECTOR_PROVIDER", "").strip()
+        or _read_dotenv(("director_provider", "DIRECTOR_PROVIDER"))
+    ).lower()
+    if gemini_api_key() and override != "grok":
+        return "gemini"
+    if grok_api_key():
+        return "grok"
+    return ""
+
+
+def api_key():
+    if provider() == "gemini":
+        return gemini_api_key()
+    return grok_api_key()
+
+
+def _text_items(items):
+    out = []
+    if not isinstance(items, list):
+        return out
+    for item in items:
+        if isinstance(item, dict) and item.get("type") == "text":
+            text = item.get("text")
+            if isinstance(text, str):
+                out.append(text)
+    return out
+
+
+def _extract_gemini_text(payload):
+    """Extract joined text items from trailing model_output steps, or outputs fallback."""
+    if not isinstance(payload, dict):
+        return ""
+    parts = []
+    steps = payload.get("steps")
+    if isinstance(steps, list) and steps:
+        trailing = []
+        for step in reversed(steps):
+            if not isinstance(step, dict):
+                continue
+            if step.get("type") == "model_output":
+                trailing.append(step)
+            elif trailing:
+                break
+        for step in reversed(trailing):
+            parts.extend(_text_items(step.get("content")))
+    if not parts:
+        outputs = payload.get("outputs")
+        if isinstance(outputs, list):
+            parts.extend(_text_items(outputs))
+    return "".join(parts)
+
+
+def _image_mime(data):
+    raw = data or b""
+    if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    return "image/jpeg"
+
+
+def run_gemini_prompt(text, images=None, model=None):
+    """Call Google Gemini Interactions v1 REST API using pure stdlib."""
+    key = gemini_api_key()
+    if not key:
+        raise ValueError("Add gemini_api_key to .env.")
+    model = model or gemini_model()
+    if images:
+        body_input = [
+            {
+                "type": "image",
+                "data": base64.b64encode(image).decode("ascii"),
+                "mime_type": _image_mime(image),
+            }
+            for image in images[:5]
+        ]
+        body_input.append({"type": "text", "text": text})
+    else:
+        body_input = text
+    payload = {
+        "model": model,
+        "input": body_input,
+        "store": False,
+        "generation_config": {"thinking_level": "low"},
+    }
+    encoded = json.dumps(payload).encode("utf-8")
+    data = None
+    for attempt in range(4):
+        request = urllib.request.Request(
+            GEMINI_API,
+            data=encoded,
+            method="POST",
+            headers={"x-goog-api-key": key, "Content-Type": "application/json"},
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=180) as response:
+                data = json.loads(response.read() or b"{}")
+            break
+        except HTTPError as exc:
+            detail = exc.read()[:240].decode("utf-8", "replace")
+            if exc.code in {429, 500, 503, 504} and attempt < 3:
+                time.sleep(min(20.0, 2.5 * (2 ** attempt)))
+                continue
+            raise ValueError(f"Gemini ({exc.code}): {detail}") from exc
+    if data.get("error"):
+        raise ValueError(f"Gemini error: {data['error']}")
+    status = str(data.get("status") or "").lower()
+    if status in {"error", "failed", "cancelled", "expired"}:
+        raise ValueError(f"Gemini interaction {status}.")
+    return _extract_gemini_text(data), {
+        "provider": "gemini",
+        "model": model,
+        "id": data.get("id", ""),
+        "usage": data.get("usage") or {},
+    }
+
+
 def call(key, method, path, payload=None):
-    request = Request(
+    request = urllib.request.Request(
         API + path,
         data=None if payload is None else json.dumps(payload).encode(),
         method=method,
         headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
     )
     try:
-        with urlopen(request, timeout=120) as response:
+        with urllib.request.urlopen(request, timeout=120) as response:
             return json.loads(response.read() or b"{}")
     except HTTPError as exc:
         detail = exc.read()[:240].decode("utf-8", "replace")
         raise ValueError(f"Cursor ({exc.code}): {detail}") from exc
 
 
-def run_prompt(text, images=None, name="AnimeEditor brief"):
-    key = api_key()
+def _run_grok_prompt(text, images=None, name="AnimeEditor brief"):
+    key = grok_api_key()
     if not key:
         raise ValueError("Add grok_api_key to .env.")
     prompt = {"text": text}
     if images:
-        prompt["images"] = [{"data": base64.b64encode(image).decode("ascii"), "mimeType": "image/jpeg"}
+        prompt["images"] = [{"data": base64.b64encode(image).decode("ascii"), "mimeType": _image_mime(image)}
                             for image in images[:5]]
     created = call(key, "POST", "/agents", {
         "name": name,
@@ -96,8 +260,8 @@ def run_prompt(text, images=None, name="AnimeEditor brief"):
             run = call(key, "GET", f"/agents/{agent_id}/runs/{run_id}")
             status = run.get("status")
             if status == "FINISHED":
-                return run.get("result") or "", {"model": MODEL, "agent": agent_id, "run": run_id,
-                                                 "durationMs": run.get("durationMs")}
+                return run.get("result") or "", {"provider": "grok", "model": MODEL, "agent": agent_id,
+                                                 "run": run_id, "durationMs": run.get("durationMs")}
             if status in {"ERROR", "CANCELLED", "EXPIRED"}:
                 raise ValueError(f"Cursor run {status}.")
             time.sleep(3)
@@ -107,6 +271,14 @@ def run_prompt(text, images=None, name="AnimeEditor brief"):
             call(key, "POST", f"/agents/{agent_id}/archive")
         except ValueError:
             pass
+
+
+def run_prompt(text, images=None, name="AnimeEditor brief"):
+    if provider() == "gemini":
+        return run_gemini_prompt(text, images=images, model=gemini_model())
+    if grok_api_key():
+        return _run_grok_prompt(text, images=images, name=name)
+    raise ValueError("Add gemini_api_key (or grok_api_key) to .env.")
 
 
 def _norm_tag(tag):
@@ -258,13 +430,13 @@ def watch_prompt(labels):
             "Each attached image is a contact sheet for one clip (or one part of a long clip). Tiles are separated by thin white borders, read left to right, then top to bottom.",
             "Match each tile using its idx, tile (R#C#), t, shot_start, and shot_end in clips[].frames. Echo part when present.",
             "This is a genre-agnostic AMV logger. Log EVERY distinct beat: romance/intimacy, emotion, character/establishing, scenery, AND action/violence.",
-            "Use exact lowercase snake_case tags when visible — romance/intimacy: kiss, hug, embrace, hand_holding, eye_contact, blush, leaning_in, couple; emotion: smiling, crying, comforting, longing; character/establishing: portrait, close_up, walking, talking, establishing, scenery; action/violence: gun, shooting, violence, blood, fighting, sword, explosion, chase, impact.",
+            "Use exact lowercase snake_case tags when visible — romance/intimacy: kiss, hug, embrace, hand_holding, eye_contact, blush, leaning_in, couple; emotion: smiling, crying, comforting, longing; character/establishing: portrait, close_up, walking, talking, talking_head, screaming_reaction, establishing, scenery; action/violence: gun, shooting, violence, blood, fighting, sword, explosion, chase, impact, dynamic_camera, energy_orb, debris_cubes, sakuga_burst.",
             "Always set from_idx and to_idx to the first and last tile idx covered by each moment, along with t, end, and apex_t (exact peak seconds inside [t, end], e.g. lips touching or fist connecting).",
             f"motifs is up to 6 lowercase snake_case visual motifs from: {motif_list}.",
             f"camera_axis is one of: {axis_list}. portal_hint is one of: {portal_list} (dark_cavity for open mouth/dark void/eyehole zoom-in, bright_blast for white flash/beam/explosion, foreground_wipe for silhouette pass-by, double_exposure_friendly for clean portrait/scenery blend).",
             "about is one concise sentence summarizing the whole clip (or part). cast names who is on screen if visible.",
             "CRITICAL: importance measures emotional/narrative/iconic significance (0 to 1). A kiss, embrace, or tearful smile is 0.90-1.0 even with ZERO motion! A generic establishing walk is 0.30-0.50.",
-            "intensity measures kinetic/physical action energy (0 to 1). Gunfire or an explosion is 0.85-1.0; a kiss or quiet stare is 0.15-0.30.",
+            "intensity measures kinetic/physical action energy (0 to 1). Reserve 0.75-1.0 for genuine physical/camera/effects action (sakuga_burst, dynamic_camera, energy_orb, debris_cubes, gunfire, explosion). Score talking_head and screaming_reaction with low intensity (0.15-0.35) even if the face shakes or flashes; a kiss or quiet stare is 0.15-0.30.",
             "mood is one concise word such as romantic, intimate, tender, warm, calm, nostalgic, longing, sad, joyful, dramatic, tense, violent, or energetic.",
             "role is establishing for scenery/intro shots, setup for waiting/approaching/talking, build for rising tension or lean-in, climax for the peak emotional or action moment (e.g. kiss, confession, finishing blow), payoff for impact/landing/reaction, breather for quiet calm aftermath.",
             "Do NOT skip calm or still romantic moments. Never merge a kiss or hug into a neighboring action shot.",

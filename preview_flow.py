@@ -31,6 +31,76 @@ def load_song(tool, song, work):
     return decode(tool, song, work)
 
 
+def summarize_preview(cuts, report=None, final=None, cuts_path=None, start_at=START,
+                      use_clip=True, skipped=None):
+    """Build the structured JSON summary for a preview_flow run."""
+    report = report or {}
+    cuts_list = cuts.get("cuts") or []
+    tx_counts = {"hflip": 0, "reframe": 0, "reverse": 0, "bounce_tail": 0, "vflip": 0}
+    planned_transitions = {}
+    for item in cuts_list:
+        tx = item.get("transform")
+        if isinstance(tx, dict):
+            if tx.get("hflip"):
+                tx_counts["hflip"] += 1
+            if tx.get("reframe") or (tx.get("reframe_scale") is not None and float(tx.get("reframe_scale") or 1.0) > 1.0 + 1e-4):
+                tx_counts["reframe"] += 1
+            if tx.get("reverse"):
+                tx_counts["reverse"] += 1
+            if tx.get("bounce_tail") or (tx.get("bounce_tail_s") is not None and float(tx.get("bounce_tail_s") or 0.0) > 0.0):
+                tx_counts["bounce_tail"] += 1
+            if tx.get("vflip"):
+                tx_counts["vflip"] += 1
+        pt = str(item.get("planned_transition") or "").strip()
+        if pt:
+            planned_transitions[pt] = planned_transitions.get(pt, 0) + 1
+
+    scorecard = cuts.get("aesthetic_scorecard") or report.get("aesthetic_scorecard") or {}
+    after_sc = scorecard.get("after") or scorecard.get("before") or {}
+    metrics = after_sc.get("metrics") or {}
+    return {
+        "output": str(final) if final is not None else "",
+        "cuts": str(cuts_path) if cuts_path is not None else "",
+        "planner": report.get("planner") or cuts.get("planner"),
+        "director": report.get("source") or cuts.get("director"),
+        "shots": len(cuts_list),
+        "start": start_at,
+        "clip": use_clip,
+        "aesthetic_total": after_sc.get("total"),
+        "link_match_ratio": metrics.get("link_match_ratio"),
+        "match_cut_ratio": metrics.get("match_cut_ratio"),
+        "mean_flow_cost": metrics.get("mean_flow_cost"),
+        "transform_lift": metrics.get("transform_lift"),
+        "jitter_face_ratio": metrics.get("jitter_face_ratio"),
+        "transform_counts": tx_counts,
+        "planned_transitions": planned_transitions,
+        "skipped": list(skipped or []),
+        "joins": [
+            {
+                "at": item.get("at"),
+                "until": item.get("until"),
+                "clip": item.get("clip"),
+                "in": item.get("in"),
+                "out": item.get("out"),
+                "phase": item.get("phase"),
+                "action_type": item.get("action_type"),
+                "in_place_jitter": item.get("in_place_jitter"),
+                "preset": item.get("preset"),
+                "transition": item.get("transition"),
+                "planned_transition": item.get("planned_transition"),
+                "transition_anchor_xy": item.get("transition_anchor_xy"),
+                "transform": item.get("transform"),
+                "transform_lift": item.get("transform_lift"),
+                "match_cut_score": item.get("match_cut_score"),
+                "flow": item.get("flow"),
+                "beat": item.get("beat"),
+                "reason": item.get("reason"),
+            }
+            for item in cuts_list
+        ],
+    }
+
+
 def main():
     which = (sys.argv[1] if len(sys.argv) > 1 else "after").lower()
     plans = {
@@ -101,22 +171,11 @@ def main():
     final = next_cut(paths.EDITS, name)
     shutil.copy2(video, final)
     cuts = json.loads((work / "cuts.json").read_text(encoding="utf-8"))
-    print(json.dumps({
-        "output": str(final),
-        "cuts": str(work / "cuts.json"),
-        "planner": report.get("planner"),
-        "director": report.get("source"),
-        "shots": len(plan),
-        "start": start_at,
-        "clip": use_clip,
-        "skipped": skipped,
-        "joins": [
-            {"at": item.get("at"), "clip": item.get("clip"), "phase": item.get("phase"),
-             "preset": item.get("preset"), "flow": item.get("flow"), "beat": item.get("beat"),
-             "reason": item.get("reason")}
-            for item in cuts.get("cuts") or []
-        ],
-    }, indent=2))
+    summary = summarize_preview(
+        cuts, report=report, final=final, cuts_path=work / "cuts.json",
+        start_at=start_at, use_clip=use_clip, skipped=skipped,
+    )
+    print(json.dumps(summary, indent=2))
 
 
 if __name__ == "__main__":

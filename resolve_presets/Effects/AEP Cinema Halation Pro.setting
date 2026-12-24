@@ -1,0 +1,95 @@
+{
+	Tools = ordered() {
+		AEP_CinemaHalationPro = GroupOperator {
+			Inputs = ordered() {
+				MainInput1 = InstanceInput { SourceOp = "Plate", Source = "Input", },
+			},
+			Outputs = { MainOutput1 = InstanceOutput { SourceOp = "HaloCurve", Source = "Output", } },
+			ViewInfo = GroupInfo { Pos = { 0, 0 } },
+			Tools = ordered() {
+				Plate = Transform { Inputs = {
+					Edges = Input { Value = 3, },
+				}, ViewInfo = OperatorInfo { Pos = { 0, 0 } }, },
+				HighlightKey = LumaKeyer { Inputs = {
+					Input = Input { SourceOp = "Plate", Source = "Output", },
+					Low = Input { Value = 0.62, },
+					High = Input { Value = 0.96, },
+					SoftEdge = Input { Value = 0.12, },
+					Invert = Input { Value = 0, },
+				}, ViewInfo = OperatorInfo { Pos = { 110, 0 } }, },
+				WarmGlow = SoftGlow { Inputs = {
+					Input = Input { SourceOp = "HighlightKey", Source = "Output", },
+					Threshold = Input { Value = 0.48, },
+					Gain = Input { Value = 1.35, },
+					XGlowSize = Input { Value = 18, },
+					RedScale = Input { Value = 1.38, },
+					GreenScale = Input { Value = 0.92, },
+					BlueScale = Input { Value = 0.62, },
+				}, ViewInfo = OperatorInfo { Pos = { 220, 0 } }, },
+				WideBloom = SoftGlow { Inputs = {
+					Input = Input { SourceOp = "WarmGlow", Source = "Output", },
+					Threshold = Input { Value = 0.40, },
+					Gain = Input { Value = 0.85, },
+					XGlowSize = Input { Value = 42, },
+					RedScale = Input { Value = 1.22, },
+					GreenScale = Input { Value = 1.02, },
+					BlueScale = Input { Value = 0.78, },
+				}, ViewInfo = OperatorInfo { Pos = { 330, 0 } }, },
+				HaloMerge = Merge { Inputs = {
+					Background = Input { SourceOp = "Plate", Source = "Output", },
+					Foreground = Input { SourceOp = "WideBloom", Source = "Output", },
+					ApplyMode = Input { Value = FuID { "Screen" }, },
+					Blend = Input { Value = 0.72, },
+					PerformDepthMerge = Input { Value = 0, },
+				}, ViewInfo = OperatorInfo { Pos = { 440, 0 } }, },
+				HaloGrain = FilmGrain { Inputs = {
+					Input = Input { SourceOp = "HaloMerge", Source = "Output", },
+					Strength = Input { Value = 0.16, },
+					Size = Input { Value = 1.15, },
+				}, ViewInfo = OperatorInfo { Pos = { 550, 0 } }, },
+				HaloCurve = ColorCurves { Inputs = {
+					Input = Input { SourceOp = "HaloGrain", Source = "Output", },
+					Red = Input { SourceOp = "HaloCurveRed", Source = "Value", },
+					Green = Input { SourceOp = "HaloCurveGreen", Source = "Value", },
+					Blue = Input { SourceOp = "HaloCurveBlue", Source = "Value", },
+				}, ViewInfo = OperatorInfo { Pos = { 660, 0 } },
+				Tools = {
+					HaloCurveRed = LUTBezier {
+						KeyColorSplines = {
+							[0] = {
+								[0] = { 0, RH = { 0.333, 0 }, Flags = { Linear = true } },
+								[0.5] = { 0.51, LH = { 0.333, 0.51 }, RH = { 0.667, 0.51 } },
+								[1] = { 1.04, LH = { 0.667, 1.04 } },
+							},
+						},
+						SplineColor = { Red = 255, Green = 52, Blue = 52 },
+						NameSet = true,
+					},
+					HaloCurveGreen = LUTBezier {
+						KeyColorSplines = {
+							[0] = {
+								[0] = { 0, RH = { 0.333, 0 }, Flags = { Linear = true } },
+								[0.5] = { 0.50, LH = { 0.333, 0.50 }, RH = { 0.667, 0.50 } },
+								[1] = { 1.00, LH = { 0.667, 1.00 } },
+							},
+						},
+						SplineColor = { Red = 0, Green = 255, Blue = 0 },
+						NameSet = true,
+					},
+					HaloCurveBlue = LUTBezier {
+						KeyColorSplines = {
+							[0] = {
+								[0] = { 0, RH = { 0.333, 0 }, Flags = { Linear = true } },
+								[0.5] = { 0.49, LH = { 0.333, 0.49 }, RH = { 0.667, 0.49 } },
+								[1] = { 0.96, LH = { 0.667, 0.96 } },
+							},
+						},
+						SplineColor = { Red = 68, Green = 68, Blue = 255 },
+						NameSet = true,
+					},
+				}, },
+			},
+		}
+	},
+	ActiveTool = "AEP_CinemaHalationPro"
+}

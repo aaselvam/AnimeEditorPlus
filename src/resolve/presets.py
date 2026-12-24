@@ -6,10 +6,12 @@ so animations ease smoothly and scale dynamically to any transition duration.
 
 python -B -S -m src.resolve.presets          writes resolve_presets/
 python -B -S -m src.resolve.presets install  also copies them into Resolve's user template folder
+python -B -S -m src.resolve.presets package  writes a double-clickable AnimeEditorPlus.drfx bundle
 """
 import os
 import shutil
 import sys
+import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -93,10 +95,12 @@ def path(name, start, end, ease_in="Expo", ease_out="Expo"):
     return "\n".join(lines)
 
 
-def macro(name, output, receiver, tools, second=None):
+def macro(name, output, receiver, tools, second=None, extra_inputs=None):
     inputs = [f'\t\t\t\tMainInput1 = InstanceInput {{ SourceOp = "{receiver}", Source = "Input", }},']
     if second:
         inputs.append(f'\t\t\t\tMainInput2 = InstanceInput {{ SourceOp = "{second}", Source = "Input", }},')
+    for extra in extra_inputs or ():
+        inputs.append(extra)
     block = "\n".join(inputs)
     return f"""{{
 	Tools = ordered() {{
@@ -120,17 +124,18 @@ def progress(ease_in="Sine", ease_out="Sine"):
     return eased_lut("Progress", 1, 0, ease_in, ease_out)
 
 
-def mover(name, start, end, size=1.0, angle=None, ease_in="Expo", ease_out="Expo", edges="Mirror"):
+def mover(name, start, end, size=1.0, angle=None, ease_in="Expo", ease_out="Expo", edges="Mirror", pivot=None):
     size_line = f"Size = Input {{ Value = {num(size)}, }}," if isinstance(size, (int, float)) else \
         f'Size = Input {{ SourceOp = "{size}", Source = "Value", }},'
     angle_line = ""
     if angle is not None:
         angle_line = f' Angle = Input {{ SourceOp = "{angle}", Source = "Value", }},' if isinstance(angle, str) else \
             f" Angle = Input {{ Value = {num(angle)}, }},"
+    pivot_line = f" Pivot = Input {{ Value = {{ {num(pivot[0])}, {num(pivot[1])} }}, }}," if pivot else ""
     edge_line = f' Edges = Input {{ Value = 3, }},' if edges == "Mirror" else ""
     return (
         f'\t\t\t\t{name} = Transform {{ Inputs = {{ Center = Input {{ SourceOp = "{name}Path", Source = "Value", }}, '
-        f'{size_line}{angle_line}{edge_line} }}, ViewInfo = OperatorInfo {{ Pos = {{ 0, 0 }} }}, }},\n'
+        f'{size_line}{angle_line}{pivot_line}{edge_line} }}, ViewInfo = OperatorInfo {{ Pos = {{ 0, 0 }} }}, }},\n'
         + path(f"{name}Path", start, end, ease_in, ease_out)
     )
 
@@ -263,7 +268,7 @@ def whip(direction):
 
 
 def whip_zoom(direction="In"):
-    """Expo ease-in-out whip zoom (In punches forward into the cut; Out pulls back cleanly)."""
+    """Expo ease-in-out whip zoom with anchor Pivot controls (In punches toward anchor; Out pulls back)."""
     if direction == "In":
         out_scale, out_off = 0.55, 1.0
         in_scale, in_off = -0.35, 1.35
@@ -273,15 +278,59 @@ def whip_zoom(direction="In"):
     tool = f"AEP_WhipZoom{direction}"
     tools = "\n".join([
         progress("Expo", "Expo"),
-        mover("Outgoing", (0.5, 0.5), (0.5, 0.5), "OutSize", ease_in="Expo", ease_out="Expo"),
+        mover("Outgoing", (0.5, 0.5), (0.5, 0.5), "OutSize", ease_in="Expo", ease_out="Expo", pivot=(0.5, 0.5)),
         eased_lut("OutSize", out_scale, out_off, "Expo", "Expo"),
-        mover("Incoming", (0.5, 0.5), (0.5, 0.5), "InSize", ease_in="Expo", ease_out="Expo"),
+        mover("Incoming", (0.5, 0.5), (0.5, 0.5), "InSize", ease_in="Expo", ease_out="Expo", pivot=(0.5, 0.5)),
         eased_lut("InSize", in_scale, in_off, "Expo", "Expo"),
         dir_blur("OutgoingBlur", "Outgoing", 0, 0.16),
         dir_blur("IncomingBlur", "Incoming", 0, 0.16),
         dissolve("Mix", "OutgoingBlur", "IncomingBlur"),
     ])
-    return macro(tool, "Mix", "Outgoing", tools, "Incoming")
+    extras = (
+        '\t\t\t\tAnchorPivot = InstanceInput { SourceOp = "Outgoing", Source = "Pivot", Name = "Anchor Pivot", DefaultX = 0.5, DefaultY = 0.5, },',
+        '\t\t\t\tIncomingPivot = InstanceInput { SourceOp = "Incoming", Source = "Pivot", Name = "Incoming Pivot", DefaultX = 0.5, DefaultY = 0.5, },',
+    )
+    return macro(tool, "Mix", "Outgoing", tools, "Incoming", extra_inputs=extras)
+
+
+def glow_match(name="AEP_GlowMatch"):
+    """Anchor-targeted exponential screen-blended localized highlight bloom transition."""
+    tools = "\n".join([
+        progress("Expo", "Expo"),
+        mover("Outgoing", (0.5, 0.5), (0.5, 0.5), "OutSize", ease_in="Expo", ease_out="Expo", pivot=(0.5, 0.5)),
+        eased_lut("OutSize", 0.08, 1.0, "Expo", "Expo"),
+        mover("Incoming", (0.5, 0.5), (0.5, 0.5), "InSize", ease_in="Expo", ease_out="Expo", pivot=(0.5, 0.5)),
+        eased_lut("InSize", -0.08, 1.08, "Expo", "Expo"),
+        dissolve("Mix", "Outgoing", "Incoming"),
+        f"""\t\t\t\tGlowRegion = EllipseMask {{ Inputs = {{
+\t\t\t\t\tFilter = Input {{ Value = FuID {{ "Fast Gaussian" }}, }},
+\t\t\t\t\tSoftEdge = Input {{ Value = 0.18, }},
+\t\t\t\t\tWidth = Input {{ Value = 0.45, }},
+\t\t\t\t\tHeight = Input {{ Value = 0.45, }},
+\t\t\t\t\tCenter = Input {{ Value = {{ 0.5, 0.5 }}, }},
+\t\t\t\t}}, ViewInfo = OperatorInfo {{ Pos = {{ 220, 90 }} }}, }},""",
+        f"""\t\t\t\tGlowBloom = SoftGlow {{ Inputs = {{
+\t\t\t\t\tInput = Input {{ SourceOp = "Mix", Source = "Output", }},
+\t\t\t\t\tEffectMask = Input {{ SourceOp = "GlowRegion", Source = "Mask", }},
+\t\t\t\t\tThreshold = Input {{ Value = 0.36, }},
+\t\t\t\t\tGain = Input {{ Value = 0, Expression = "2.4*(sin(pi*Progress.Value)*sin(pi*Progress.Value))", }},
+\t\t\t\t\tXGlowSize = Input {{ Value = 34, }},
+\t\t\t\t\tRedScale = Input {{ Value = 1.16, }},
+\t\t\t\t\tGreenScale = Input {{ Value = 1.04, }},
+\t\t\t\t\tBlueScale = Input {{ Value = 0.90, }},
+\t\t\t\t}}, ViewInfo = OperatorInfo {{ Pos = {{ 330, 20 }} }}, }},""",
+        f"""\t\t\t\tGlowMerge = Merge {{ Inputs = {{
+\t\t\t\t\tBackground = Input {{ SourceOp = "Mix", Source = "Output", }},
+\t\t\t\t\tForeground = Input {{ SourceOp = "GlowBloom", Source = "Output", }},
+\t\t\t\t\tApplyMode = Input {{ Value = FuID {{ "Screen" }}, }},
+\t\t\t\t\tBlend = Input {{ Value = 0, Expression = "0.95*(sin(pi*Progress.Value)*sin(pi*Progress.Value))", }},
+\t\t\t\t\tPerformDepthMerge = Input {{ Value = 0, }},
+\t\t\t\t}}, ViewInfo = OperatorInfo {{ Pos = {{ 440, 20 }} }}, }},""",
+    ])
+    extras = (
+        '\t\t\t\tAnchorCenter = InstanceInput { SourceOp = "GlowRegion", Source = "Center", Name = "Anchor Center", DefaultX = 0.5, DefaultY = 0.5, },',
+    )
+    return macro(name, "GlowMerge", "Outgoing", tools, "Incoming", extra_inputs=extras)
 
 
 def spin(direction="CW"):
@@ -712,6 +761,28 @@ def echo_burst_effect():
     return macro("AEP_EchoBurst", "EchoMerge", "EchoA", tools, "EchoB")
 
 
+def split_sync_effect():
+    """Dual-momentum horizontal/vertical split-screen sliding smoothly into full-frame Clip B."""
+    tools = "\n".join([
+        progress("Cubic", "Expo"),
+        mover("SplitA", (0.5, 0.5), (0.5, 0.5), 1.0, ease_in="Cubic", ease_out="Expo"),
+        mover("SplitB", (0.5, 0.5), (0.5, 0.5), 1.0, ease_in="Cubic", ease_out="Expo"),
+        f"""\t\t\t\tSplitMask = RectangleMask {{ Inputs = {{
+\t\t\t\t\tFilter = Input {{ Value = FuID {{ "Fast Gaussian" }}, }},
+\t\t\t\t\tWidth = Input {{ Value = 0.5, Expression = "0.5 + 0.5 * math.max(0, (Progress.Value - 0.55) / 0.45)", }},
+\t\t\t\t\tHeight = Input {{ Value = 1.0, }},
+\t\t\t\t\tCenter = Input {{ Value = {{ 0.75, 0.5 }}, Expression = "Point(0.75 - 0.25 * math.max(0, (Progress.Value - 0.55) / 0.45), 0.5)", }},
+\t\t\t\t}}, ViewInfo = OperatorInfo {{ Pos = {{ 0, 60 }} }}, }},""",
+        f"""\t\t\t\tSplitMerge = Merge {{ Inputs = {{
+\t\t\t\t\tBackground = Input {{ SourceOp = "SplitA", Source = "Output", }},
+\t\t\t\t\tForeground = Input {{ SourceOp = "SplitB", Source = "Output", }},
+\t\t\t\t\tEffectMask = Input {{ SourceOp = "SplitMask", Source = "Mask", }},
+\t\t\t\t\tPerformDepthMerge = Input {{ Value = 0, }},
+\t\t\t\t}}, ViewInfo = OperatorInfo {{ Pos = {{ 180, 0 }} }}, }},""",
+    ])
+    return macro("AEP_SplitSync", "SplitMerge", "SplitA", tools, "SplitB")
+
+
 # --- Phase 6: Adjustment Clip Looks & Dynamic Letterbox ---
 
 def adjustment_look(name, contrast, saturation, gain, gamma, lift,
@@ -772,12 +843,372 @@ def dynamic_letterbox_effect():
     return macro("AEP_DynamicLetterbox", "LetterboxMerge", "FrameTransform", tools)
 
 
+# --- Phase 5: Resolve Free 18.6 pro Fusion nodes ---
+
+STUDIO_ONLY_NODES = (
+    "MagicMask", "Magic Mask", "DepthMap", "Depth Map", "SpeedWarp", "Speed Warp",
+    "ResolveFX Halation", "ofx.com.blackmagicdesign.resolvefx.Halation",
+)
+
+
+def vector_motion_blur_effect():
+    """Free RSMB: OpticalFlow vectors into VectorMotionBlur with a tunable Scale slider."""
+    tools = "\n".join([
+        f"""\t\t\t\tFlow = OpticalFlow {{ Inputs = {{
+\t\t\t\t\tInput = Input {{ SourceOp = "Plate", Source = "Output", }},
+\t\t\t\t}}, ViewInfo = OperatorInfo {{ Pos = {{ 110, 0 }} }}, }},""",
+        f"""\t\t\t\tPlate = Transform {{ Inputs = {{
+\t\t\t\t\tEdges = Input {{ Value = 3, }},
+\t\t\t\t}}, ViewInfo = OperatorInfo {{ Pos = {{ 0, 0 }} }}, }},""",
+        f"""\t\t\t\tVectorBlur = VectorMotionBlur {{ Inputs = {{
+\t\t\t\t\tInput = Input {{ SourceOp = "Plate", Source = "Output", }},
+\t\t\t\t\tVectors = Input {{ SourceOp = "Flow", Source = "Output", }},
+\t\t\t\t\tScale = Input {{ Value = 1.0, }},
+\t\t\t\t}}, ViewInfo = OperatorInfo {{ Pos = {{ 220, 0 }} }}, }},""",
+    ])
+    extras = (
+        '\t\t\t\tScale = InstanceInput { SourceOp = "VectorBlur", Source = "Scale", Name = "Scale", Default = 1.0, },',
+    )
+    return macro("AEP_VectorMotionBlur", "VectorBlur", "Plate", tools, extra_inputs=extras)
+
+
+def camera_3d_whip_transition():
+    """3D camera whip: ImagePlane3D + Camera3D + Merge3D + Renderer3D with eased Z/tilt."""
+    tools = "\n".join([
+        progress("Expo", "Expo"),
+        mover("Outgoing", (0.5, 0.5), (0.42, 0.5), 1.08, ease_in="Expo", ease_out="Expo"),
+        mover("Incoming", (0.58, 0.5), (0.5, 0.5), 1.08, ease_in="Expo", ease_out="Expo"),
+        eased_lut("CamZ", -1.35, 2.4, "Expo", "Expo"),
+        eased_lut("CamTilt", 18.0, -9.0, "Expo", "Expo"),
+        f"""\t\t\t\tOutPlane = ImagePlane3D {{ Inputs = {{
+\t\t\t\t\tMaterialInput = Input {{ SourceOp = "Outgoing", Source = "Output", }},
+\t\t\t\t\t["Transform3DOp.Translate.Z"] = Input {{ Value = 0, }},
+\t\t\t\t}}, ViewInfo = OperatorInfo {{ Pos = {{ 110, -20 }} }}, }},""",
+        f"""\t\t\t\tInPlane = ImagePlane3D {{ Inputs = {{
+\t\t\t\t\tMaterialInput = Input {{ SourceOp = "Incoming", Source = "Output", }},
+\t\t\t\t\t["Transform3DOp.Translate.Z"] = Input {{ Value = -0.35, }},
+\t\t\t\t}}, ViewInfo = OperatorInfo {{ Pos = {{ 110, 40 }} }}, }},""",
+        f"""\t\t\t\tWhipCam = Camera3D {{ Inputs = {{
+\t\t\t\t\t["Transform3DOp.Translate.Z"] = Input {{ SourceOp = "CamZ", Source = "Value", }},
+\t\t\t\t\t["Transform3DOp.Rotate.X"] = Input {{ SourceOp = "CamTilt", Source = "Value", }},
+\t\t\t\t\tAoV = Input {{ Value = 24.0, }},
+\t\t\t\t}}, ViewInfo = OperatorInfo {{ Pos = {{ 220, 80 }} }}, }},""",
+        f"""\t\t\t\tWhipMerge = Merge3D {{ Inputs = {{
+\t\t\t\t\tSceneInput1 = Input {{ SourceOp = "OutPlane", Source = "Output", }},
+\t\t\t\t\tSceneInput2 = Input {{ SourceOp = "InPlane", Source = "Output", }},
+\t\t\t\t\tSceneInput3 = Input {{ SourceOp = "WhipCam", Source = "Output", }},
+\t\t\t\t}}, ViewInfo = OperatorInfo {{ Pos = {{ 330, 20 }} }}, }},""",
+        f"""\t\t\t\tWhipRender = Renderer3D {{ Inputs = {{
+\t\t\t\t\tSceneInput = Input {{ SourceOp = "WhipMerge", Source = "Output", }},
+\t\t\t\t\tCameraSelector = Input {{ Value = FuID {{ "WhipCam" }}, }},
+\t\t\t\t\tWidth = Input {{ Value = 1920, }},
+\t\t\t\t\tHeight = Input {{ Value = 1080, }},
+\t\t\t\t}}, ViewInfo = OperatorInfo {{ Pos = {{ 440, 20 }} }}, }},""",
+        dissolve("Mix", "Outgoing", "Incoming"),
+        f"""\t\t\t\tWhipBlend = Dissolve {{ Inputs = {{
+\t\t\t\t\tBackground = Input {{ SourceOp = "Mix", Source = "Output", }},
+\t\t\t\t\tForeground = Input {{ SourceOp = "WhipRender", Source = "Output", }},
+\t\t\t\t\tMix = Input {{ Value = 0, Expression = "0.72*sin(pi*Progress.Value)", }},
+\t\t\t\t}}, ViewInfo = OperatorInfo {{ Pos = {{ 550, 20 }} }}, }},""",
+    ])
+    return macro("AEP_3DCameraWhip", "WhipBlend", "Outgoing", tools, "Incoming")
+
+
+def parallax_3d_push_effect():
+    """2.5D parallax push: ImagePlane3D + Camera3D + Merge3D + Renderer3D with eased Z."""
+    tools = "\n".join([
+        eased_lut("PushZ", -0.85, 2.15, "Sine", "Sine", source="Duration"),
+        eased_lut("PushTilt", 4.5, -1.2, "Sine", "Cubic", source="Duration"),
+        f"""\t\t\t\tPlate = Transform {{ Inputs = {{
+\t\t\t\t\tEdges = Input {{ Value = 3, }},
+\t\t\t\t}}, ViewInfo = OperatorInfo {{ Pos = {{ 0, 0 }} }}, }},""",
+        f"""\t\t\t\tHeroPlane = ImagePlane3D {{ Inputs = {{
+\t\t\t\t\tMaterialInput = Input {{ SourceOp = "Plate", Source = "Output", }},
+\t\t\t\t\t["Transform3DOp.Translate.Z"] = Input {{ Value = 0, }},
+\t\t\t\t}}, ViewInfo = OperatorInfo {{ Pos = {{ 110, 0 }} }}, }},""",
+        f"""\t\t\t\tPushCam = Camera3D {{ Inputs = {{
+\t\t\t\t\t["Transform3DOp.Translate.Z"] = Input {{ SourceOp = "PushZ", Source = "Value", }},
+\t\t\t\t\t["Transform3DOp.Rotate.X"] = Input {{ SourceOp = "PushTilt", Source = "Value", }},
+\t\t\t\t\tAoV = Input {{ Value = 22.0, }},
+\t\t\t\t}}, ViewInfo = OperatorInfo {{ Pos = {{ 110, 70 }} }}, }},""",
+        f"""\t\t\t\tPushMerge = Merge3D {{ Inputs = {{
+\t\t\t\t\tSceneInput1 = Input {{ SourceOp = "HeroPlane", Source = "Output", }},
+\t\t\t\t\tSceneInput2 = Input {{ SourceOp = "PushCam", Source = "Output", }},
+\t\t\t\t}}, ViewInfo = OperatorInfo {{ Pos = {{ 220, 20 }} }}, }},""",
+        f"""\t\t\t\tPushRender = Renderer3D {{ Inputs = {{
+\t\t\t\t\tSceneInput = Input {{ SourceOp = "PushMerge", Source = "Output", }},
+\t\t\t\t\tCameraSelector = Input {{ Value = FuID {{ "PushCam" }}, }},
+\t\t\t\t\tWidth = Input {{ Value = 1920, }},
+\t\t\t\t\tHeight = Input {{ Value = 1080, }},
+\t\t\t\t}}, ViewInfo = OperatorInfo {{ Pos = {{ 330, 20 }} }}, }},""",
+    ])
+    return macro("AEP_3DParallaxPush", "PushRender", "Plate", tools)
+
+
+def displace_warp_transition():
+    """Liquid/energy wave: FastNoise into Displace with AnimCurves easing."""
+    tools = "\n".join([
+        progress("Sine", "Sine"),
+        mover("Outgoing", (0.5, 0.5), (0.5, 0.5), 1.04, ease_in="Sine", ease_out="Sine"),
+        mover("Incoming", (0.5, 0.5), (0.5, 0.5), 1.04, ease_in="Sine", ease_out="Sine"),
+        dissolve("Mix", "Outgoing", "Incoming"),
+        f"""\t\t\t\tWarpNoise = FastNoise {{ Inputs = {{
+\t\t\t\t\tWidth = Input {{ Value = 1920, }},
+\t\t\t\t\tHeight = Input {{ Value = 1080, }},
+\t\t\t\t\tDetail = Input {{ Value = 3.4, }},
+\t\t\t\t\tXScale = Input {{ Value = 8.5, }},
+\t\t\t\t\tSeethe = Input {{ Value = 0, Expression = "Progress.Value * 1.8", }},
+\t\t\t\t\tDiscontinuous = Input {{ Value = 0, }},
+\t\t\t\t\tInvert = Input {{ Value = 0, }},
+\t\t\t\t}}, ViewInfo = OperatorInfo {{ Pos = {{ 220, 80 }} }}, }},""",
+        f"""\t\t\t\tWarpDisplace = Displace {{ Inputs = {{
+\t\t\t\t\tInput = Input {{ SourceOp = "Mix", Source = "Output", }},
+\t\t\t\t\tForeground = Input {{ SourceOp = "WarpNoise", Source = "Output", }},
+\t\t\t\t\tXRefraction = Input {{ Value = 0, Expression = "0.22*sin(pi*Progress.Value)", }},
+\t\t\t\t\tYRefraction = Input {{ Value = 0, Expression = "0.10*sin(pi*Progress.Value)", }},
+\t\t\t\t\tType = Input {{ Value = 1, }},
+\t\t\t\t}}, ViewInfo = OperatorInfo {{ Pos = {{ 330, 20 }} }}, }},""",
+    ])
+    return macro("AEP_DisplaceWarp", "WarpDisplace", "Outgoing", tools, "Incoming")
+
+
+def fisheye_punch_transition():
+    """Barrel lens punch using LensDistortion / DVE with Edges = Mirror."""
+    tools = "\n".join([
+        progress("Expo", "Expo"),
+        mover("Outgoing", (0.5, 0.5), (0.5, 0.5), 1.06, ease_in="Expo", ease_out="Expo"),
+        mover("Incoming", (0.5, 0.5), (0.5, 0.5), 1.06, ease_in="Expo", ease_out="Expo"),
+        dissolve("Mix", "Outgoing", "Incoming"),
+        f"""\t\t\t\tLensDistortion = LensDistort {{ Inputs = {{
+\t\t\t\t\tInput = Input {{ SourceOp = "Mix", Source = "Output", }},
+\t\t\t\t\tLensDistortion = Input {{ Value = 0, Expression = "-0.42*sin(pi*Progress.Value)", }},
+\t\t\t\t}}, ViewInfo = OperatorInfo {{ Pos = {{ 330, 20 }} }}, }},""",
+        f"""\t\t\t\tFisheyeDVE = DVE {{ Inputs = {{
+\t\t\t\t\tInput = Input {{ SourceOp = "LensDistortion", Source = "Output", }},
+\t\t\t\t\tZMove = Input {{ Value = 0, Expression = "0.18*sin(pi*Progress.Value)", }},
+\t\t\t\t}}, ViewInfo = OperatorInfo {{ Pos = {{ 440, 20 }} }}, }},""",
+        f"""\t\t\t\tFisheyeMirror = Transform {{ Inputs = {{
+\t\t\t\t\tInput = Input {{ SourceOp = "FisheyeDVE", Source = "Output", }},
+\t\t\t\t\tEdges = Input {{ Value = 3, }},
+\t\t\t\t}}, ViewInfo = OperatorInfo {{ Pos = {{ 550, 20 }} }}, }},""",
+    ])
+    extras = (
+        '\t\t\t\tMirrorEdges = InstanceInput { SourceOp = "FisheyeMirror", Source = "Edges", Name = "Edges", Default = 3, },',
+    )
+    return macro("AEP_FisheyePunch", "FisheyeMirror", "Outgoing", tools, "Incoming", extra_inputs=extras)
+
+
+def impact_frame_manga_transition():
+    """High-contrast B&W / inverted 2-frame manga flash hit."""
+    tools = "\n".join([
+        progress("Expo", "Expo"),
+        mover("Outgoing", (0.5, 0.5), (0.5, 0.5), 1.0, ease_in="Expo", ease_out="Expo"),
+        mover("Incoming", (0.5, 0.5), (0.5, 0.5), 1.0, ease_in="Expo", ease_out="Expo"),
+        dissolve("Mix", "Outgoing", "Incoming"),
+        f"""\t\t\t\tMangaGrade = BrightnessContrast {{ Inputs = {{
+\t\t\t\t\tInput = Input {{ SourceOp = "Mix", Source = "Output", }},
+\t\t\t\t\tContrast = Input {{ Value = 0, Expression = "0.85*sin(pi*Progress.Value)", }},
+\t\t\t\t\tSaturation = Input {{ Value = 1, Expression = "1-sin(pi*Progress.Value)", }},
+\t\t\t\t\tGain = Input {{ Value = 1, Expression = "1+0.55*sin(pi*Progress.Value)", }},
+\t\t\t\t}}, ViewInfo = OperatorInfo {{ Pos = {{ 330, 20 }} }}, }},""",
+        f"""\t\t\t\tMangaInvert = ColorGain {{ Inputs = {{
+\t\t\t\t\tInput = Input {{ SourceOp = "MangaGrade", Source = "Output", }},
+\t\t\t\t\tGainRed = Input {{ Value = 1, Expression = "1-2*math.max(0, sin(pi*Progress.Value)-0.55)/0.45", }},
+\t\t\t\t\tGainGreen = Input {{ Value = 1, Expression = "1-2*math.max(0, sin(pi*Progress.Value)-0.55)/0.45", }},
+\t\t\t\t\tGainBlue = Input {{ Value = 1, Expression = "1-2*math.max(0, sin(pi*Progress.Value)-0.55)/0.45", }},
+\t\t\t\t}}, ViewInfo = OperatorInfo {{ Pos = {{ 440, 20 }} }}, }},""",
+        solid("MangaWhite", 1, 1, 1),
+        overlay("MangaHit", "MangaInvert", "MangaWhite", "Screen", 0.55),
+    ])
+    return macro("AEP_ImpactFrameManga", "MangaHit", "Outgoing", tools, "Incoming")
+
+
+def cinema_halation_pro_effect():
+    """Multi-pass Fusion Halation: luma key, warm SoftGlow, Screen merge, FilmGrain, S-curve."""
+    tools = "\n".join([
+        f"""\t\t\t\tPlate = Transform {{ Inputs = {{
+\t\t\t\t\tEdges = Input {{ Value = 3, }},
+\t\t\t\t}}, ViewInfo = OperatorInfo {{ Pos = {{ 0, 0 }} }}, }},""",
+        f"""\t\t\t\tHighlightKey = LumaKeyer {{ Inputs = {{
+\t\t\t\t\tInput = Input {{ SourceOp = "Plate", Source = "Output", }},
+\t\t\t\t\tLow = Input {{ Value = 0.62, }},
+\t\t\t\t\tHigh = Input {{ Value = 0.96, }},
+\t\t\t\t\tSoftEdge = Input {{ Value = 0.12, }},
+\t\t\t\t\tInvert = Input {{ Value = 0, }},
+\t\t\t\t}}, ViewInfo = OperatorInfo {{ Pos = {{ 110, 0 }} }}, }},""",
+        f"""\t\t\t\tWarmGlow = SoftGlow {{ Inputs = {{
+\t\t\t\t\tInput = Input {{ SourceOp = "HighlightKey", Source = "Output", }},
+\t\t\t\t\tThreshold = Input {{ Value = 0.48, }},
+\t\t\t\t\tGain = Input {{ Value = 1.35, }},
+\t\t\t\t\tXGlowSize = Input {{ Value = 18, }},
+\t\t\t\t\tRedScale = Input {{ Value = 1.38, }},
+\t\t\t\t\tGreenScale = Input {{ Value = 0.92, }},
+\t\t\t\t\tBlueScale = Input {{ Value = 0.62, }},
+\t\t\t\t}}, ViewInfo = OperatorInfo {{ Pos = {{ 220, 0 }} }}, }},""",
+        f"""\t\t\t\tWideBloom = SoftGlow {{ Inputs = {{
+\t\t\t\t\tInput = Input {{ SourceOp = "WarmGlow", Source = "Output", }},
+\t\t\t\t\tThreshold = Input {{ Value = 0.40, }},
+\t\t\t\t\tGain = Input {{ Value = 0.85, }},
+\t\t\t\t\tXGlowSize = Input {{ Value = 42, }},
+\t\t\t\t\tRedScale = Input {{ Value = 1.22, }},
+\t\t\t\t\tGreenScale = Input {{ Value = 1.02, }},
+\t\t\t\t\tBlueScale = Input {{ Value = 0.78, }},
+\t\t\t\t}}, ViewInfo = OperatorInfo {{ Pos = {{ 330, 0 }} }}, }},""",
+        f"""\t\t\t\tHaloMerge = Merge {{ Inputs = {{
+\t\t\t\t\tBackground = Input {{ SourceOp = "Plate", Source = "Output", }},
+\t\t\t\t\tForeground = Input {{ SourceOp = "WideBloom", Source = "Output", }},
+\t\t\t\t\tApplyMode = Input {{ Value = FuID {{ "Screen" }}, }},
+\t\t\t\t\tBlend = Input {{ Value = 0.72, }},
+\t\t\t\t\tPerformDepthMerge = Input {{ Value = 0, }},
+\t\t\t\t}}, ViewInfo = OperatorInfo {{ Pos = {{ 440, 0 }} }}, }},""",
+        f"""\t\t\t\tHaloGrain = FilmGrain {{ Inputs = {{
+\t\t\t\t\tInput = Input {{ SourceOp = "HaloMerge", Source = "Output", }},
+\t\t\t\t\tStrength = Input {{ Value = 0.16, }},
+\t\t\t\t\tSize = Input {{ Value = 1.15, }},
+\t\t\t\t}}, ViewInfo = OperatorInfo {{ Pos = {{ 550, 0 }} }}, }},""",
+        f"""\t\t\t\tHaloCurve = ColorCurves {{ Inputs = {{
+\t\t\t\t\tInput = Input {{ SourceOp = "HaloGrain", Source = "Output", }},
+\t\t\t\t\tRed = Input {{ SourceOp = "HaloCurveRed", Source = "Value", }},
+\t\t\t\t\tGreen = Input {{ SourceOp = "HaloCurveGreen", Source = "Value", }},
+\t\t\t\t\tBlue = Input {{ SourceOp = "HaloCurveBlue", Source = "Value", }},
+\t\t\t\t}}, ViewInfo = OperatorInfo {{ Pos = {{ 660, 0 }} }},
+\t\t\t\tTools = {{
+\t\t\t\t\tHaloCurveRed = LUTBezier {{
+\t\t\t\t\t\tKeyColorSplines = {{
+\t\t\t\t\t\t\t[0] = {{
+\t\t\t\t\t\t\t\t[0] = {{ 0, RH = {{ 0.333, 0 }}, Flags = {{ Linear = true }} }},
+\t\t\t\t\t\t\t\t[0.5] = {{ 0.51, LH = {{ 0.333, 0.51 }}, RH = {{ 0.667, 0.51 }} }},
+\t\t\t\t\t\t\t\t[1] = {{ 1.04, LH = {{ 0.667, 1.04 }} }},
+\t\t\t\t\t\t\t}},
+\t\t\t\t\t\t}},
+\t\t\t\t\t\tSplineColor = {{ Red = 255, Green = 52, Blue = 52 }},
+\t\t\t\t\t\tNameSet = true,
+\t\t\t\t\t}},
+\t\t\t\t\tHaloCurveGreen = LUTBezier {{
+\t\t\t\t\t\tKeyColorSplines = {{
+\t\t\t\t\t\t\t[0] = {{
+\t\t\t\t\t\t\t\t[0] = {{ 0, RH = {{ 0.333, 0 }}, Flags = {{ Linear = true }} }},
+\t\t\t\t\t\t\t\t[0.5] = {{ 0.50, LH = {{ 0.333, 0.50 }}, RH = {{ 0.667, 0.50 }} }},
+\t\t\t\t\t\t\t\t[1] = {{ 1.00, LH = {{ 0.667, 1.00 }} }},
+\t\t\t\t\t\t\t}},
+\t\t\t\t\t\t}},
+\t\t\t\t\t\tSplineColor = {{ Red = 0, Green = 255, Blue = 0 }},
+\t\t\t\t\t\tNameSet = true,
+\t\t\t\t\t}},
+\t\t\t\t\tHaloCurveBlue = LUTBezier {{
+\t\t\t\t\t\tKeyColorSplines = {{
+\t\t\t\t\t\t\t[0] = {{
+\t\t\t\t\t\t\t\t[0] = {{ 0, RH = {{ 0.333, 0 }}, Flags = {{ Linear = true }} }},
+\t\t\t\t\t\t\t\t[0.5] = {{ 0.49, LH = {{ 0.333, 0.49 }}, RH = {{ 0.667, 0.49 }} }},
+\t\t\t\t\t\t\t\t[1] = {{ 0.96, LH = {{ 0.667, 0.96 }} }},
+\t\t\t\t\t\t\t}},
+\t\t\t\t\t\t}},
+\t\t\t\t\t\tSplineColor = {{ Red = 68, Green = 68, Blue = 255 }},
+\t\t\t\t\t\tNameSet = true,
+\t\t\t\t\t}},
+\t\t\t\t}}, }},""",
+    ])
+    return macro("AEP_CinemaHalationPro", "HaloCurve", "Plate", tools)
+
+
+def behind_subject_text_title():
+    """Resolve Free 18.6 behind-subject sandwich: Merge1(BG, Text+) -> Merge2(..., FG)."""
+    tools = "\n".join([
+        eased_lut("TextPunch", -0.12, 1.12, "Expo", "Expo", source="Duration"),
+        f"""\t\t\t\tBGPlate = Transform {{ Inputs = {{
+\t\t\t\t\tEdges = Input {{ Value = 3, }},
+\t\t\t\t}}, ViewInfo = OperatorInfo {{ Pos = {{ 0, 0 }} }}, }},""",
+        f"""\t\t\t\tFGPlate = Transform {{ Inputs = {{
+\t\t\t\t\tEdges = Input {{ Value = 3, }},
+\t\t\t\t}}, ViewInfo = OperatorInfo {{ Pos = {{ 0, 80 }} }}, }},""",
+        f"""\t\t\t\tTitleText = TextPlus {{ Inputs = {{
+\t\t\t\t\tStyledText = Input {{ Value = "AMV", }},
+\t\t\t\t\tFont = Input {{ Value = "Open Sans", }},
+\t\t\t\t\tStyle = Input {{ Value = "Bold", }},
+\t\t\t\t\tSize = Input {{ Value = 0.118, }},
+\t\t\t\t\tRed1 = Input {{ Value = 1, }},
+\t\t\t\t\tGreen1 = Input {{ Value = 1, }},
+\t\t\t\t\tBlue1 = Input {{ Value = 1, }},
+\t\t\t\t\tCenter = Input {{ Value = {{ 0.5, 0.5 }}, }},
+\t\t\t\t}}, ViewInfo = OperatorInfo {{ Pos = {{ 110, -40 }} }}, }},""",
+        f"""\t\t\t\tTextGlow = SoftGlow {{ Inputs = {{
+\t\t\t\t\tInput = Input {{ SourceOp = "TitleText", Source = "Output", }},
+\t\t\t\t\tGain = Input {{ Value = 1.35, }},
+\t\t\t\t\tXGlowSize = Input {{ Value = 18.0, }},
+\t\t\t\t}}, ViewInfo = OperatorInfo {{ Pos = {{ 220, -40 }} }}, }},""",
+        f"""\t\t\t\tTextPunchXform = Transform {{ Inputs = {{
+\t\t\t\t\tInput = Input {{ SourceOp = "TextGlow", Source = "Output", }},
+\t\t\t\t\tSize = Input {{ SourceOp = "TextPunch", Source = "Value", }},
+\t\t\t\t\tEdges = Input {{ Value = 3, }},
+\t\t\t\t}}, ViewInfo = OperatorInfo {{ Pos = {{ 330, -40 }} }}, }},""",
+        f"""\t\t\t\tMerge1 = Merge {{ Inputs = {{
+\t\t\t\t\tBackground = Input {{ SourceOp = "BGPlate", Source = "Output", }},
+\t\t\t\t\tForeground = Input {{ SourceOp = "TextPunchXform", Source = "Output", }},
+\t\t\t\t\tPerformDepthMerge = Input {{ Value = 0, }},
+\t\t\t\t}}, ViewInfo = OperatorInfo {{ Pos = {{ 440, 0 }} }}, }},""",
+        f"""\t\t\t\tMerge2 = Merge {{ Inputs = {{
+\t\t\t\t\tBackground = Input {{ SourceOp = "Merge1", Source = "Output", }},
+\t\t\t\t\tForeground = Input {{ SourceOp = "FGPlate", Source = "Output", }},
+\t\t\t\t\tPerformDepthMerge = Input {{ Value = 0, }},
+\t\t\t\t}}, ViewInfo = OperatorInfo {{ Pos = {{ 550, 0 }} }}, }},""",
+    ])
+    extras = (
+        '\t\t\t\tTitle = InstanceInput { SourceOp = "TitleText", Source = "StyledText", Name = "Title", },',
+        '\t\t\t\tTextSize = InstanceInput { SourceOp = "TitleText", Source = "Size", Name = "Size", Default = 0.118, },',
+    )
+    return macro(
+        "AEP_BehindSubjectText", "Merge2", "BGPlate", tools,
+        second="FGPlate", extra_inputs=extras,
+    )
+
+
+def dynamic_bars_pro_effect():
+    """Keyframeable cinema letterbox for V3 Adjustment Clips."""
+    tools = "\n".join([
+        eased_lut("BarOpen", -0.2444, 1.0, "Sine", "Sine", source="Duration"),
+        f"""\t\t\t\tFrameTransform = Transform {{ Inputs = {{
+\t\t\t\t\tEdges = Input {{ Value = 3, }},
+\t\t\t\t}}, ViewInfo = OperatorInfo {{ Pos = {{ 0, 0 }} }}, }},""",
+        f"""\t\t\t\tBarsMask = RectangleMask {{ Inputs = {{
+\t\t\t\t\tFilter = Input {{ Value = FuID {{ "Fast Gaussian" }}, }},
+\t\t\t\t\tWidth = Input {{ Value = 1, }},
+\t\t\t\t\tHeight = Input {{ SourceOp = "BarOpen", Source = "Value", }},
+\t\t\t\t\tCenter = Input {{ Value = {{ 0.5, 0.5 }}, }},
+\t\t\t\t}}, ViewInfo = OperatorInfo {{ Pos = {{ 0, 60 }} }}, }},""",
+        solid("BarsMatte", 0, 0, 0),
+        f"""\t\t\t\tBarsMerge = Merge {{ Inputs = {{
+\t\t\t\t\tBackground = Input {{ SourceOp = "BarsMatte", Source = "Output", }},
+\t\t\t\t\tForeground = Input {{ SourceOp = "FrameTransform", Source = "Output", }},
+\t\t\t\t\tEffectMask = Input {{ SourceOp = "BarsMask", Source = "Mask", }},
+\t\t\t\t\tPerformDepthMerge = Input {{ Value = 0, }},
+\t\t\t\t}}, ViewInfo = OperatorInfo {{ Pos = {{ 180, 0 }} }}, }},""",
+    ])
+    extras = (
+        '\t\t\t\tBarHeight = InstanceInput { SourceOp = "BarsMask", Source = "Height", Name = "Bar Height", Default = 0.7556, },',
+    )
+    return macro("AEP_DynamicBarsPro", "BarsMerge", "FrameTransform", tools, extra_inputs=extras)
+
+
+LUA_SRC = ROOT / "resolve_presets" / "Scripts" / "Utility" / "AEP_Assemble_Edit.lua"
+
+
+def lua_script_path():
+    return LUA_SRC
+
+
+def scripts_dir():
+    """Resolve user Scripts root (parent of Templates)."""
+    return templates().parent / "Scripts"
+
+
 def write(folder=OUT):
     folder = Path(folder)
     transitions = folder / "Transitions"
     effects = folder / "Effects"
+    titles = folder / "Titles"
     transitions.mkdir(parents=True, exist_ok=True)
     effects.mkdir(parents=True, exist_ok=True)
+    titles.mkdir(parents=True, exist_ok=True)
     written = []
     files = [(transitions / f"AEP Swoosh {name}.setting", swoosh(name)) for name in SWOOSHES]
     files += [(transitions / f"AEP Slide {name}.setting", slide(name)) for name in SLIDES]
@@ -802,9 +1233,14 @@ def write(folder=OUT):
         (transitions / "AEP Camera Shake Soft.setting", camera_shake("AEP_CameraShakeSoft", 0.015, 0.017, 1.6, 0.045, 0.38, 0.09)),
         (transitions / "AEP Camera Shake Hit.setting", camera_shake("AEP_CameraShakeHit", 0.033, 0.037, 4.0, 0.10, 0.58, 0.20)),
         (transitions / "AEP Optical Flash.setting", optical_flash("AEP_OpticalFlash")),
+        (transitions / "AEP Glow Match.setting", glow_match("AEP_GlowMatch")),
         (transitions / "AEP Warm Leak.setting", tinted_leak("AEP_WarmLeak", 1.0, 0.46, 0.12, 30.0, 0.90)),
         (transitions / "AEP Neon Leak.setting", tinted_leak("AEP_NeonLeak", 0.92, 0.18, 0.95, 28.0, 0.86)),
         (transitions / "AEP Glitch Tear.setting", glitch_tear("AEP_GlitchTear")),
+        (transitions / "AEP Displace Warp.setting", displace_warp_transition()),
+        (transitions / "AEP Fisheye Punch.setting", fisheye_punch_transition()),
+        (transitions / "AEP Impact Frame Manga.setting", impact_frame_manga_transition()),
+        (transitions / "AEP 3D Camera Whip.setting", camera_3d_whip_transition()),
     ]
     files += [(effects / f"AEP {name}.setting", grade(name, *values)) for name, values in GRADES.items()]
     files += [
@@ -818,6 +1254,7 @@ def write(folder=OUT):
         (effects / "AEP Double Exposure.setting", double_exposure_effect()),
         (effects / "AEP Silhouette Wipe.setting", silhouette_wipe_effect()),
         (effects / "AEP Echo Burst.setting", echo_burst_effect()),
+        (effects / "AEP Split Sync.setting", split_sync_effect()),
         (effects / "AEP Cyberpunk Neon.setting", adjustment_look(
             "AEP_CyberpunkNeon", 0.16, 1.28, 1.02, 0.94, -0.02,
             (1.14, 0.96, 1.16), (-0.03, -0.01, 0.04),
@@ -839,25 +1276,67 @@ def write(folder=OUT):
             0.52, 1.15, 24.0, (1.20, 1.08, 0.96),
         )),
         (effects / "AEP Dynamic Letterbox.setting", dynamic_letterbox_effect()),
+        (effects / "AEP Vector Motion Blur.setting", vector_motion_blur_effect()),
+        (effects / "AEP 3D Parallax Push.setting", parallax_3d_push_effect()),
+        (effects / "AEP Cinema Halation Pro.setting", cinema_halation_pro_effect()),
+        (effects / "AEP Dynamic Bars Pro.setting", dynamic_bars_pro_effect()),
+    ]
+    files += [
+        (titles / "AEP Behind Subject Text.setting", behind_subject_text_title()),
     ]
     for dest, text in files:
         dest.write_text(text, encoding="utf-8")
         written.append(dest)
+    lua_dest = folder / "Scripts" / "Utility" / "AEP_Assemble_Edit.lua"
+    lua_dest.parent.mkdir(parents=True, exist_ok=True)
+    src_lua = lua_script_path()
+    if src_lua.is_file() and src_lua.resolve() != lua_dest.resolve():
+        shutil.copy2(src_lua, lua_dest)
     return written
 
 
 def install():
     root = templates()
     copied = []
-    for src in write():
-        kind = "Effects" if src.parent.name == "Effects" else "Transitions"
+    written = write()
+    for src in written:
+        kind = src.parent.name if src.parent.name in ("Effects", "Transitions", "Titles") else "Effects"
         dest = root / "Edit" / kind / "AnimeEditorPlus"
         dest.mkdir(parents=True, exist_ok=True)
         copied.append(Path(shutil.copy2(src, dest / src.name)))
+    lua_src = lua_script_path()
+    if lua_src.is_file():
+        util = scripts_dir() / "Utility"
+        util.mkdir(parents=True, exist_ok=True)
+        copied.append(Path(shutil.copy2(lua_src, util / lua_src.name)))
     return copied
 
 
-if __name__ == "__main__":
-    for item in (install() if sys.argv[1:] == ["install"] else write()):
-        print(item)
+def package_drfx(dest=None, folder=None):
+    """Bundle Edit/Transitions, Edit/Effects, and Edit/Titles macros into AnimeEditorPlus.drfx."""
+    dest = Path(dest) if dest else (ROOT / "AnimeEditorPlus.drfx")
+    src_root = Path(folder) if folder else OUT
+    written = write(src_root)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if dest.exists():
+        dest.unlink()
+    with zipfile.ZipFile(dest, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        for kind in ("Transitions", "Effects", "Titles"):
+            archive.writestr(f"Edit/{kind}/AnimeEditorPlus/", "")
+        for path in written:
+            kind = path.parent.name
+            archive.write(path, f"Edit/{kind}/AnimeEditorPlus/{path.name}")
+    return dest
 
+
+if __name__ == "__main__":
+    args = sys.argv[1:]
+    if args[:1] == ["install"]:
+        items = install()
+    elif args[:1] == ["package"]:
+        dest = Path(args[1]) if len(args) > 1 else None
+        items = [package_drfx(dest)]
+    else:
+        items = write()
+    for item in items:
+        print(item)

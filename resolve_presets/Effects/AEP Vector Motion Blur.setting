@@ -1,0 +1,26 @@
+{
+	Tools = ordered() {
+		AEP_VectorMotionBlur = GroupOperator {
+			Inputs = ordered() {
+				MainInput1 = InstanceInput { SourceOp = "Plate", Source = "Input", },
+				Scale = InstanceInput { SourceOp = "VectorBlur", Source = "Scale", Name = "Scale", Default = 1.0, },
+			},
+			Outputs = { MainOutput1 = InstanceOutput { SourceOp = "VectorBlur", Source = "Output", } },
+			ViewInfo = GroupInfo { Pos = { 0, 0 } },
+			Tools = ordered() {
+				Flow = OpticalFlow { Inputs = {
+					Input = Input { SourceOp = "Plate", Source = "Output", },
+				}, ViewInfo = OperatorInfo { Pos = { 110, 0 } }, },
+				Plate = Transform { Inputs = {
+					Edges = Input { Value = 3, },
+				}, ViewInfo = OperatorInfo { Pos = { 0, 0 } }, },
+				VectorBlur = VectorMotionBlur { Inputs = {
+					Input = Input { SourceOp = "Plate", Source = "Output", },
+					Vectors = Input { SourceOp = "Flow", Source = "Output", },
+					Scale = Input { Value = 1.0, },
+				}, ViewInfo = OperatorInfo { Pos = { 220, 0 } }, },
+			},
+		}
+	},
+	ActiveTool = "AEP_VectorMotionBlur"
+}
