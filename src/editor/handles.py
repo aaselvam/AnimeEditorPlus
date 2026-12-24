@@ -3,10 +3,11 @@ import json
 import subprocess
 from pathlib import Path
 
-from .eye import (W, H, _rgb_to_hsv_bins, action_motion, cosine, describe, downsample_luma_2x,
-                  downsample_rgb_2x, edge_orientation_hist, fg_grid, foreground, glow_metrics,
-                  held, held_luma, luma_bytes, motion_coherence, rel_motion, split_motion,
-                  subject_fill)
+from .eye import (W, H, SCALE_H, SCALE_W, _rgb_to_hsv_bins, action_motion, aggregate_crop_rect,
+                  band_artifact_score, cosine, describe, downsample_luma_2x, downsample_rgb_2x,
+                  edge_orientation_hist, fg_grid, foreground, frame_bar_insets, glow_metrics, held,
+                  held_luma, luma_bytes, motion_coherence, palette_from_mean_rgb, palette_signature,
+                  rel_motion, split_motion, subject_fill)
 from .library import DEFAULT, lookup
 from .media import ffmpeg_run, ffmpeg_stream_frames
 
@@ -199,10 +200,47 @@ def _analyze_frame(index, raw, large_raw, fps, state):
     look.setdefault("br_cy", 0.5)
     look.setdefault("br_area", 0.0)
     look.setdefault("br_hue", 0)
+    src_raw = large_raw if has_large else raw
+    src_w = SCALE_W if has_large else W
+    src_h = SCALE_H if has_large else H
+    pal = palette_signature(src_raw, src_w, src_h)
+    look["dom_hue_12"] = pal["dom_hue_12"]
+    look["dom_sat"] = pal["dom_sat"]
+    look["dom_val"] = pal["dom_val"]
+    look["warmth"] = pal["warmth"]
+    look["key_class"] = pal["key_class"]
+    look["band_artifact_score"] = band_artifact_score(src_raw, src_w, src_h)
     return {
         "t": round(index / fps, 2), "look": look, "move": move,
         "camera": camera, "subject": subject, "hold": is_hold,
     }
+
+
+def _mark_static_filler(samples):
+    """Flag seated / static-dialogue windows from low travel and low kinetic energy."""
+    n = len(samples)
+    for i, item in enumerate(samples):
+        look = item.setdefault("look", {})
+        move = item.get("move") or {}
+        cam = item.get("camera") or {}
+        mag = float(move.get("mag") or 0.0)
+        cam_mag = float(cam.get("mag") or 0.0)
+        blob = float(look.get("blob") or 0.0)
+        lo = max(0, i - 2)
+        hi = min(n, i + 3)
+        win = samples[lo:hi]
+        mean_mag = sum(float((s.get("move") or {}).get("mag") or 0.0) for s in win) / max(1, len(win))
+        mean_cam = sum(float((s.get("camera") or {}).get("mag") or 0.0) for s in win) / max(1, len(win))
+        static = (
+            mean_mag < 8.5
+            and mean_cam < 1.05
+            and mag < 10.0
+            and cam_mag < 1.2
+            and blob < 0.62
+        )
+        item["static_filler"] = bool(static)
+        look["static_filler"] = bool(static)
+    return samples
 
 
 def samples_from_raw(frames, fps=SCAN_FPS, large=None):
@@ -213,13 +251,22 @@ def samples_from_raw(frames, fps=SCAN_FPS, large=None):
     for index, raw in enumerate(frames):
         large_raw = large[index] if (large and index < len(large)) else None
         samples.append(_analyze_frame(index, raw, large_raw, fps, state))
-    return samples
+    return _mark_static_filler(samples)
+
+
+class _ScanSamples(list):
+    """Sample list that also carries the clip-level baked-bar crop_rect."""
+
+    def __init__(self, samples=(), crop_rect=None):
+        super().__init__(samples)
+        self.crop_rect = list(crop_rect) if crop_rect else [0.0, 0.0, 1.0, 1.0]
 
 
 def scan_samples(ffmpeg, path, fps=SCAN_FPS):
     """Single-pass streamed 64x36 decode, deriving 32x18 in Python with O(1) RAM."""
     frame_size = SCALE_W * SCALE_H * 3
     samples = []
+    insets = []
     state = {"unique_luma": None, "unique_small": None, "unique_look": None,
              "prev_camera": None, "prev_subject": None}
     stream = ffmpeg_stream_frames(
@@ -230,7 +277,10 @@ def scan_samples(ffmpeg, path, fps=SCAN_FPS):
     for index, large_raw in enumerate(stream):
         small_raw = downsample_rgb_2x(large_raw, SCALE_W, SCALE_H)
         samples.append(_analyze_frame(index, small_raw, large_raw, fps, state))
-    return samples
+        insets.append(frame_bar_insets(large_raw, SCALE_W, SCALE_H))
+    _mark_static_filler(samples)
+    crop_rect = aggregate_crop_rect(insets, SCALE_W, SCALE_H)
+    return _ScanSamples(samples, crop_rect=crop_rect)
 
 
 def _window(samples, start, end):
@@ -815,6 +865,7 @@ def card_from_samples(samples, seconds):
                        "energy": 0.0, "dx": 0, "dy": 0}],
             "handles": [], "dead": [{"t": 0.0, "end": round(seconds, 2)}],
             "portals": [],
+            "crop_rect": [0.0, 0.0, 1.0, 1.0],
         }
     dead = dead_ranges(samples, seconds)
     cuts = shot_cuts(samples, seconds)
@@ -864,6 +915,7 @@ def card_from_samples(samples, seconds):
         "handles": slim,
         "dead": dead,
         "portals": detect_portal_cues(samples, seconds),
+        "crop_rect": list(getattr(samples, "crop_rect", None) or [0.0, 0.0, 1.0, 1.0]),
     }
 
 
@@ -922,6 +974,14 @@ def save_features(clip_path, samples):
             "dk_in", "dk_all", "dk_bdr", "dk_cx", "dk_cy", "br_all",
             "br_cx", "br_cy", "br_area")}
         slim_look["br_hue"] = int(look.get("br_hue", 0))
+        pal = palette_from_mean_rgb(look.get("r", 0.0), look.get("g", 0.0), look.get("b", 0.0))
+        slim_look["dom_hue_12"] = int(look.get("dom_hue_12", pal["dom_hue_12"]))
+        slim_look["dom_sat"] = round(float(look.get("dom_sat", pal["dom_sat"])), 3)
+        slim_look["dom_val"] = round(float(look.get("dom_val", pal["dom_val"])), 3)
+        slim_look["warmth"] = round(float(look.get("warmth", pal["warmth"])), 3)
+        slim_look["key_class"] = str(look.get("key_class") or pal["key_class"])
+        slim_look["band_artifact_score"] = round(float(look.get("band_artifact_score", 0.0)), 3)
+        slim_look["static_filler"] = bool(item.get("static_filler", look.get("static_filler", False)))
         raw_grid = look.get("fg_grid")
         slim_look["fg_grid"] = (
             [[int(v) for v in cell[:4]] for cell in raw_grid]
@@ -946,9 +1006,13 @@ def save_features(clip_path, samples):
             "move": slim_move,
             "camera": _round_move_cam(item.get("camera") or {}),
             "subject": _round_move(item.get("subject") or {}),
+            "static_filler": bool(item.get("static_filler", slim_look.get("static_filler", False))),
         })
     source = Path(clip_path)
+    crop_rect = getattr(samples, "crop_rect", None)
     payload = {"schema": MOTION_SCHEMA, "size": source.stat().st_size, "samples": slim}
+    if crop_rect:
+        payload["crop_rect"] = [round(float(v), 4) for v in list(crop_rect)[:4]]
     (folder / "motion.json").write_text(json.dumps(payload), encoding="utf-8")
 
 
@@ -973,6 +1037,19 @@ def _backfill_schema11_samples(samples):
                     float(look.get("r", 0.0)), float(look.get("g", 0.0)), float(look.get("b", 0.0)))[0])
             else:
                 look["br_hue"] = 0
+        if "key_class" not in look or "dom_hue_12" not in look:
+            pal = palette_from_mean_rgb(look.get("r", 0.0), look.get("g", 0.0), look.get("b", 0.0))
+            look.setdefault("dom_hue_12", pal["dom_hue_12"])
+            look.setdefault("dom_sat", pal["dom_sat"])
+            look.setdefault("dom_val", pal["dom_val"])
+            look.setdefault("warmth", pal["warmth"])
+            look.setdefault("key_class", pal["key_class"])
+        look.setdefault("band_artifact_score", 0.0)
+        if "static_filler" not in item:
+            mag = float(move.get("mag") or 0.0)
+            cam_mag = float(cam.get("mag") or 0.0)
+            item["static_filler"] = bool(mag < 8.5 and cam_mag < 1.05)
+        look.setdefault("static_filler", bool(item.get("static_filler")))
         if item.get("hold"):
             move.setdefault("rel_mag", 0.0)
             move.setdefault("coherence", 0.0)
@@ -1012,8 +1089,16 @@ def load_features(clip_path, allow_legacy=True):
     if schema in (MOTION_SCHEMA, 10):
         if not ("blob" in look and "fg_grid" in look):
             return None
-        return _backfill_schema11_samples(samples)
-    return _backfill_schema11_samples(samples) if "blob" in look else None
+        filled = _backfill_schema11_samples(samples)
+        crop_rect = data.get("crop_rect")
+        if crop_rect:
+            return _ScanSamples(filled, crop_rect=crop_rect)
+        return filled
+    filled = _backfill_schema11_samples(samples) if "blob" in look else None
+    if filled is None:
+        return None
+    crop_rect = data.get("crop_rect")
+    return _ScanSamples(filled, crop_rect=crop_rect) if crop_rect else filled
 
 
 def scan_card(ffmpeg, clip, track=None):
@@ -1021,7 +1106,7 @@ def scan_card(ffmpeg, clip, track=None):
     cached = load_card(clip.path)
     if cached:
         samples = load_features(clip.path, allow_legacy=not bool(ffmpeg))
-        if samples is not None:
+        if samples is not None and not (ffmpeg and cached.get("crop_rect") is None):
             return cached, samples
     card = None
     scanned = None
@@ -1029,6 +1114,7 @@ def scan_card(ffmpeg, clip, track=None):
         try:
             scanned = scan_samples(ffmpeg, clip.path)
             card = card_from_samples(scanned, clip.frames / clip.fps)
+            card["crop_rect"] = list(getattr(scanned, "crop_rect", None) or [0.0, 0.0, 1.0, 1.0])
         except (OSError, subprocess.SubprocessError, ValueError):
             card = None
     if card is None:
@@ -2776,6 +2862,162 @@ def _classify_unit_action(active_cels, kin_chunk, jitter, coherent_travel, techn
     return "reaction_hold" if (avg_mag < 10.0 and avg_rel < 0.22) else "melee_clash"
 
 
+KINETIC_ROLES = (
+    "windup", "strike_slash", "impact_blast", "airborne_rise", "airborne_fall",
+    "landing_crouch", "chase_dash", "eye_reveal", "grin_pose",
+)
+
+
+def classify_kinetic_role(active_cels, kin_chunk=None, motifs=None, framing_class=None,
+                          action_type=None, static_filler=False):
+    """Classify a link unit into a cause-and-effect kinetic role, or None."""
+    if not active_cels:
+        return None
+    motif_set = {str(m).strip().lower() for m in (motifs or []) if str(m).strip()}
+    avg_dx = _avg([float(_travel_vec(c).get("dx") or 0.0) for c in active_cels])
+    avg_dy = _avg([float(_travel_vec(c).get("dy") or 0.0) for c in active_cels])
+    avg_mag = _avg([float((c.get("move") or {}).get("mag") or 0.0) for c in active_cels])
+    avg_blob = _avg([float((c.get("look") or {}).get("blob", 0.0)) for c in active_cels])
+    avg_cy = _avg([
+        float((c.get("look") or {}).get("act_cy", (c.get("look") or {}).get("fg_cy", 0.5)))
+        for c in active_cels
+    ])
+    peak_imp = max((float(k.get("impact", 0.0)) for k in (kin_chunk or [])), default=0.0)
+    first_mag = float((active_cels[0].get("move") or {}).get("mag") or 0.0)
+    last_mag = float((active_cels[-1].get("move") or {}).get("mag") or 0.0)
+    rising = last_mag >= first_mag + 4.0 and avg_mag < 22.0
+
+    if "eyes_closeup" in motif_set or (
+        framing_class == "closeup_face" and avg_blob >= 0.42 and avg_mag < 14.0
+        and "grin_smile" not in motif_set
+    ):
+        return "eye_reveal"
+    if "grin_smile" in motif_set or (
+        framing_class == "closeup_face" and avg_blob >= 0.38 and avg_mag < 12.0
+        and avg_cy <= 0.48
+    ):
+        return "grin_pose"
+    if peak_imp >= 0.52 or action_type == "impact_burst":
+        return "impact_blast"
+    if avg_dy <= -1.4 and abs(avg_dy) >= abs(avg_dx) * 0.85 and avg_mag >= 10.0:
+        return "airborne_rise"
+    if avg_dy >= 1.4 and abs(avg_dy) >= abs(avg_dx) * 0.85 and avg_mag >= 10.0:
+        return "airborne_fall"
+    if avg_dy >= 0.4 and avg_mag < 12.0 and avg_cy >= 0.55 and peak_imp < 0.40:
+        return "landing_crouch"
+    if abs(avg_dx) >= 2.2 and abs(avg_dx) > abs(avg_dy) and avg_mag >= 14.0:
+        if action_type in {"chase_run", "sakuga_camera"}:
+            return "chase_dash"
+        return "strike_slash"
+    if action_type == "melee_clash" and avg_mag >= 16.0:
+        return "strike_slash"
+    if rising and peak_imp < 0.42 and not static_filler:
+        return "windup"
+    if action_type == "chase_run":
+        return "chase_dash"
+    return None
+
+
+def _ensure_phase2_sample_fields(samples):
+    """Backfill palette / artifact / static_filler on samples that predate Phase 2."""
+    if not samples:
+        return samples
+    missing_static = False
+    for item in samples:
+        look = item.setdefault("look", {})
+        if "key_class" not in look:
+            pal = palette_from_mean_rgb(look.get("r", 0.0), look.get("g", 0.0), look.get("b", 0.0))
+            look.setdefault("dom_hue_12", pal["dom_hue_12"])
+            look.setdefault("dom_sat", pal["dom_sat"])
+            look.setdefault("dom_val", pal["dom_val"])
+            look.setdefault("warmth", pal["warmth"])
+            look.setdefault("key_class", pal["key_class"])
+        look.setdefault("band_artifact_score", 0.0)
+        if "static_filler" not in item and "static_filler" not in look:
+            missing_static = True
+    if missing_static:
+        _mark_static_filler(samples)
+    return samples
+
+
+def _artifact_spans(samples, thresh=0.58):
+    """Return 1-3 frame artifact bursts as (start_t, end_t) spans."""
+    spans = []
+    n = len(samples)
+    i = 0
+    while i < n:
+        score = float((samples[i].get("look") or {}).get("band_artifact_score") or 0.0)
+        if score < thresh:
+            i += 1
+            continue
+        j = i
+        while j + 1 < n and float((samples[j + 1].get("look") or {}).get("band_artifact_score") or 0.0) >= thresh:
+            j += 1
+        run = j - i + 1
+        if 1 <= run <= 4:
+            t0 = float(samples[i].get("t", 0.0))
+            t1 = float(samples[j].get("t", 0.0)) + 0.10
+            spans.append((round(t0, 2), round(t1, 2)))
+        i = j + 1
+    return spans
+
+
+def _trim_span_around_artifacts(start, end, artifact_spans):
+    """Shrink [start, end] so 1-3 frame artifact bursts at the edges are excluded."""
+    lo, hi = float(start), float(end)
+    for a0, a1 in artifact_spans:
+        if a1 <= lo or a0 >= hi:
+            continue
+        # Interior burst: keep the longer remaining side if a split would be needed later.
+        if a0 <= lo + 0.12:
+            lo = max(lo, a1)
+        elif a1 >= hi - 0.12:
+            hi = min(hi, a0)
+    return round(lo, 2), round(hi, 2)
+
+
+def _unit_palette(cels):
+    """Aggregate per-frame palette fields across a unit's active cels."""
+    if not cels:
+        pal = palette_from_mean_rgb(0, 0, 0)
+        pal["band_artifact_score"] = 0.0
+        pal["static_filler"] = False
+        return pal
+    looks = [(c.get("look") or {}) for c in cels]
+    hues = [int(lk.get("dom_hue_12", 0)) for lk in looks]
+    # Circular-ish majority: pick the most common hue bin.
+    counts = {}
+    for h in hues:
+        counts[h] = counts.get(h, 0) + 1
+    dom_hue = max(counts, key=counts.get)
+    sat = _avg([float(lk.get("dom_sat", 0.0)) for lk in looks])
+    val = _avg([float(lk.get("dom_val", 0.0)) for lk in looks])
+    warmth = _avg([float(lk.get("warmth", 0.0)) for lk in looks])
+    classes = [str(lk.get("key_class") or "") for lk in looks if lk.get("key_class")]
+    if classes:
+        ccount = {}
+        for k in classes:
+            ccount[k] = ccount.get(k, 0) + 1
+        key = max(ccount, key=ccount.get)
+    else:
+        key = palette_from_mean_rgb(
+            _avg([float(lk.get("r", 0.0)) for lk in looks]),
+            _avg([float(lk.get("g", 0.0)) for lk in looks]),
+            _avg([float(lk.get("b", 0.0)) for lk in looks]),
+        )["key_class"]
+    art = max((float(lk.get("band_artifact_score") or 0.0) for lk in looks), default=0.0)
+    static_n = sum(1 for c in cels if c.get("static_filler") or (c.get("look") or {}).get("static_filler"))
+    return {
+        "dom_hue_12": int(dom_hue),
+        "dom_sat": round(sat, 3),
+        "dom_val": round(val, 3),
+        "warmth": round(warmth, 3),
+        "key_class": key,
+        "band_artifact_score": round(art, 3),
+        "static_filler": static_n >= max(1, int(0.6 * len(cels))),
+    }
+
+
 def extract_link_units(samples, seconds, card=None, moments=None):
     """Segment the entire clip along visual_shot_cuts, direction inflections, and impact peaks.
 
@@ -2787,12 +3029,21 @@ def extract_link_units(samples, seconds, card=None, moments=None):
     if not samples or seconds < 0.4:
         return []
 
+    _ensure_phase2_sample_fields(samples)
+    artifact_spans = _artifact_spans(samples)
+
     dead = dead_ranges(samples, seconds)
     limit = seconds
     if dead and dead[-1]["end"] >= seconds - 0.08:
         limit = max(0.4, dead[-1]["t"])
 
     cuts = visual_shot_cuts(samples, seconds)
+    for a0, a1 in artifact_spans:
+        if 0.08 < a0 < seconds - 0.08:
+            cuts.append(a0)
+        if 0.08 < a1 < seconds - 0.08:
+            cuts.append(a1)
+    cuts = sorted(set(round(float(c), 2) for c in cuts))
     kin_sal = frame_salience(samples)
     exp_sal = expressive_salience(samples)
     times = [float(item.get("t", 0.0)) for item in samples]
@@ -2950,9 +3201,18 @@ def extract_link_units(samples, seconds, card=None, moments=None):
                 shot_end = round(max(shot_start, d["t"]), 2)
         if shot_end - shot_start < 0.50:
             continue
+        shot_start, shot_end = _trim_span_around_artifacts(shot_start, shot_end, artifact_spans)
+        if shot_end - shot_start < 0.50:
+            continue
         i_shot_a = idx_at(shot_start)
         i_shot_b = max(i_shot_a, idx_at(max(shot_start, shot_end - 0.05)))
         if all(in_dead(dead, times[k]) for k in range(i_shot_a, i_shot_b + 1)):
+            continue
+        art_hits = sum(
+            1 for k in range(i_shot_a, i_shot_b + 1)
+            if float((samples[k].get("look") or {}).get("band_artifact_score") or 0.0) >= 0.58
+        )
+        if art_hits >= max(1, int(0.45 * (i_shot_b - i_shot_a + 1))):
             continue
 
         spans = _split_shot_spans(shot_start, shot_end)
@@ -3028,6 +3288,15 @@ def extract_link_units(samples, seconds, card=None, moments=None):
                 active_cels, k_chunk, jitter, coh_travel, technique, unit_motifs, unit_tags,
                 framing_class=comp_meta["framing_class"], static_reaction=comp_meta["static_reaction"],
             )
+            pal = _unit_palette(active_cels)
+            if pal["band_artifact_score"] >= 0.62:
+                continue
+            static_filler = bool(pal["static_filler"])
+            kinetic_role = classify_kinetic_role(
+                active_cels, k_chunk, motifs=unit_motifs,
+                framing_class=comp_meta["framing_class"], action_type=action_type,
+                static_filler=static_filler,
+            )
 
             # Sliding link windows clamped strictly inside [shot_start, shot_end] and non-overlapping.
             min_in = max(shot_start, round(core_in - 0.35, 2))
@@ -3092,6 +3361,14 @@ def extract_link_units(samples, seconds, card=None, moments=None):
                 "action_type": action_type,
                 "can_hflip": can_hflip,
                 "can_reverse": can_reverse,
+                "dom_hue_12": pal["dom_hue_12"],
+                "dom_sat": pal["dom_sat"],
+                "dom_val": pal["dom_val"],
+                "warmth": pal["warmth"],
+                "key_class": pal["key_class"],
+                "band_artifact_score": pal["band_artifact_score"],
+                "static_filler": static_filler,
+                "kinetic_role": kinetic_role,
             })
             uid_counter += 1
     return units

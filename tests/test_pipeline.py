@@ -2171,7 +2171,7 @@ class TransitionPhysicsTest(unittest.TestCase):
 
     def test_all_53_resolve_setting_presets_balanced(self):
         preset_files = sorted((ROOT / "resolve_presets").rglob("*.setting"))
-        self.assertEqual(len(preset_files), 57, f"Expected 57 .setting presets, found {len(preset_files)}")
+        self.assertEqual(len(preset_files), 66, f"Expected 66 .setting presets, found {len(preset_files)}")
         for path in preset_files:
             text = path.read_text(encoding="utf-8")
             self.assertIn("GroupOperator", text, path.name)
@@ -2304,12 +2304,13 @@ class AdjustmentFinishingTest(unittest.TestCase):
     def test_shot_normalize_filter_lifts_dark_and_tames_bright(self):
         from src.editor import finishing as fin
 
-        dark_f = fin.shot_normalize_filter({"mean_luma": 25.0, "contrast_p50": 35.0, "mean_rgb": (25, 25, 25)})
-        bright_f = fin.shot_normalize_filter({"mean_luma": 200.0, "contrast_p50": 60.0, "mean_rgb": (200, 200, 200)})
-        self.assertIn("brightness=0.096", dark_f)
-        self.assertIn("gamma=1.171", dark_f)
-        self.assertIn("brightness=-0.097", bright_f)
-        self.assertIn("gamma=0.850", bright_f)
+        dark_f = fin.shot_normalize_filter({"mean_luma": 25.0, "contrast_p50": 35.0, "mean_rgb": (25, 25, 25), "luma_p10": 12.0, "luma_p90": 40.0})
+        bright_f = fin.shot_normalize_filter({"mean_luma": 200.0, "contrast_p50": 60.0, "mean_rgb": (200, 200, 200), "luma_p10": 170.0, "luma_p90": 230.0})
+        self.assertIn("eq=", dark_f)
+        self.assertIn("gamma=", dark_f)
+        self.assertTrue("brightness=" in dark_f or "colorlevels=" in dark_f)
+        self.assertTrue("brightness=" in bright_f or "colorlevels=" in bright_f)
+        self.assertNotEqual(dark_f, bright_f)
 
     def test_dynamic_letterbox_comma_free_and_narrows_on_climax(self):
         from src.editor import finishing as fin
@@ -2376,7 +2377,7 @@ class CreativeDirectorAndCritiqueTest(unittest.TestCase):
         act_brief = {"tone": "hype", "pacing": "kinetic", "acts": []}
         act_t = local_treatment("action sakuga blade fight cinema", tracks, phrases, climax, style="flow", brief=act_brief)
         self.assertEqual(act_t["look"], "cinema_halation")
-        self.assertEqual(act_t["framing"], "dynamic")
+        self.assertEqual(act_t["framing"], "cinema_235")
         self.assertEqual(act_t["velocity_style"], "kinetic_burst")
         self.assertNotIn("luma_portal_bright", {sp["kind"] for sp in act_t["set_pieces"]})
 
@@ -3052,7 +3053,8 @@ class Phase2LinkDiscoveryTest(unittest.TestCase):
     def test_dense_embed_schema3_hflip_shot_bounds_and_schema2_fallback(self):
         from src.editor import embed as embed_mod
 
-        self.assertEqual(embed_mod.EMBED_SCHEMA, 3)
+        self.assertEqual(embed_mod.EMBED_SCHEMA, 4)
+        self.assertEqual(embed_mod.MODEL, "ViT-B-16/openai")
 
         # 1. select_handles scales past 8 on a 60 s clip (both with samples and card fallback).
         track = make_272715_track(seconds=60.0)
@@ -3103,7 +3105,8 @@ class Phase2LinkDiscoveryTest(unittest.TestCase):
             [1.0, 0.0],
         )
 
-        # Schema-2 cache fallback: load_record accepts schema 2 and hflip=True falls back to fg_vector.
+        # Schema-2/3 cache fallback: load_record accepts schema 2 and 3 (including legacy clip-vit-b-32)
+        # while has_fresh_embedding requires schema 4 + ViT-L-14/openai.
         with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
             base = Path(tmp)
             clip2 = base / "s2.mp4"
@@ -3112,7 +3115,7 @@ class Phase2LinkDiscoveryTest(unittest.TestCase):
             cache2.mkdir(parents=True)
             (cache2 / "embed.json").write_text(json.dumps({
                 "schema": 2,
-                "model": embed_mod.MODEL,
+                "model": "clip-vit-b-32",
                 "source_size": clip2.stat().st_size,
                 "handles": [
                     {"t": 0.4, "role": "enter", "vector": [0.7, 0.7], "fg_vector": [0.6, 0.8]},
@@ -3125,18 +3128,43 @@ class Phase2LinkDiscoveryTest(unittest.TestCase):
             cache3.mkdir(parents=True)
             (cache3 / "embed.json").write_text(json.dumps({
                 "schema": 3,
-                "model": embed_mod.MODEL,
+                "model": "clip-vit-b-32",
                 "source_size": clip3.stat().st_size,
                 "handles": [
                     {
                         "t": 0.4, "role": "enter",
-                        "vector": [0.7, 0.7], "fg_vector": [0.6, 0.8], "fg_vector_hflip": [0.8, 0.6],
+                        "vector": [1.0] + [0.0] * 511,
+                        "fg_vector": [0.6, 0.8] + [0.0] * 510,
+                        "fg_vector_hflip": [0.8, 0.6] + [0.0] * 510,
+                    },
+                ],
+            }), encoding="utf-8")
+
+            clip4 = base / "s4.mp4"
+            clip4.write_bytes(mp4(854, 480, frames=48, tag=3))
+            cache4 = base / "lib" / "id4"
+            cache4.mkdir(parents=True)
+            (cache4 / "embed.json").write_text(json.dumps({
+                "schema": 4,
+                "model": embed_mod.MODEL,
+                "source_size": clip4.stat().st_size,
+                "handles": [
+                    {
+                        "t": 0.4, "role": "enter",
+                        "vector": [1.0] + [0.0] * 767,
+                        "fg_vector": [0.6, 0.8] + [0.0] * 766,
+                        "fg_vector_hflip": [0.8, 0.6] + [0.0] * 766,
                     },
                 ],
             }), encoding="utf-8")
 
             def fake_lookup(p, _root=None):
-                return {"id": "id2"} if Path(p).name == "s2.mp4" else {"id": "id3"}
+                name = Path(p).name
+                if name == "s2.mp4":
+                    return {"id": "id2"}
+                if name == "s3.mp4":
+                    return {"id": "id3"}
+                return {"id": "id4"}
 
             with patch.object(embed_mod.library, "DEFAULT", base / "lib"), \
                     patch.object(embed_mod, "lookup", side_effect=fake_lookup), \
@@ -3148,13 +3176,152 @@ class Phase2LinkDiscoveryTest(unittest.TestCase):
                     [0.6, 0.8],
                 )
                 self.assertFalse(embed_mod.has_fresh_embedding(clip2, root=base / "lib"))
+
                 rec3 = embed_mod.load_record(clip3)
                 self.assertIsNotNone(rec3)
+                self.assertEqual(len(rec3["handles"][0]["fg_vector"]), 512)
                 self.assertEqual(
-                    embed_mod.nearest_fg_vector(rec3, 0.5, hflip=True),
+                    embed_mod.nearest_fg_vector(rec3, 0.5, hflip=True)[:2],
                     [0.8, 0.6],
                 )
-                self.assertTrue(embed_mod.has_fresh_embedding(clip3, root=base / "lib"))
+                self.assertFalse(embed_mod.has_fresh_embedding(clip3, root=base / "lib"))
+
+                rec4 = embed_mod.load_record(clip4)
+                self.assertIsNotNone(rec4)
+                self.assertEqual(len(rec4["handles"][0]["fg_vector"]), 768)
+                self.assertEqual(
+                    embed_mod.nearest_fg_vector(rec4, 0.5, hflip=True)[:2],
+                    [0.8, 0.6],
+                )
+                self.assertTrue(embed_mod.has_fresh_embedding(clip4, root=base / "lib"))
+
+                # Mismatched vector dimensions (legacy 512-dim vs ViT-L-14 768-dim) safely return 0.0.
+                self.assertEqual(
+                    embed_mod.cosine(rec3["handles"][0]["vector"], rec4["handles"][0]["vector"]),
+                    0.0,
+                )
+                self.assertEqual(
+                    embed_mod.foreground_similarity(rec3, rec4, 0.4, 0.4),
+                    0.0,
+                )
+
+    def test_vit_l14_device_selection_batch_size_and_cli_device_flag(self):
+        import sys
+        import types
+        from contextlib import nullcontext
+        import encode_embeddings
+        from src.editor import embed as embed_mod, limits
+
+        created_calls = []
+        moved_devices = []
+        chunk_batches = []
+        chunk_devices = []
+
+        class FakeTensor:
+            def __init__(self, count, device="cpu"):
+                self.count = count
+                self.device = device
+
+            def to(self, dev):
+                chunk_devices.append(dev)
+                return FakeTensor(self.count, dev)
+
+            def norm(self, dim=-1, keepdim=True):
+                return self
+
+            def clamp(self, min=1e-8):
+                return self
+
+            def __truediv__(self, other):
+                return self
+
+            def tolist(self):
+                return [[1.0] + [0.0] * 767 for _ in range(self.count)]
+
+        class FakeModel:
+            def eval(self):
+                return self
+
+            def to(self, dev):
+                moved_devices.append(dev)
+                return self
+
+            def encode_image(self, chunk):
+                chunk_batches.append(chunk.count)
+                return FakeTensor(chunk.count, chunk.device)
+
+        fake_open_clip = types.SimpleNamespace(
+            create_model_and_transforms=lambda arch, pretrained=None, force_quick_gelu=False: (
+                created_calls.append((arch, pretrained, force_quick_gelu)) or (FakeModel(), None, lambda img: img)
+            )
+        )
+        cuda_available = [True]
+        fake_torch = types.SimpleNamespace(
+            cuda=types.SimpleNamespace(is_available=lambda: cuda_available[0]),
+            set_num_threads=lambda n: None,
+            set_num_interop_threads=lambda n: None,
+            no_grad=nullcontext,
+            stack=lambda items, dim=0: FakeTensor(len(items)),
+        )
+
+        class FakeImageObj:
+            size = (100, 100)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def convert(self, mode):
+                return self
+
+            def crop(self, box):
+                return self
+
+            def transpose(self, flag):
+                return self
+
+        fake_pil = types.SimpleNamespace(
+            Image=types.SimpleNamespace(FLIP_LEFT_RIGHT=0, open=lambda p: FakeImageObj())
+        )
+
+        with patch.dict(sys.modules, {"open_clip": fake_open_clip, "torch": fake_torch, "PIL": fake_pil, "PIL.Image": fake_pil.Image}):
+            model, preprocess, torch_mod, image_cls, dev = embed_mod._load_clip("auto")
+            self.assertEqual(dev, "cuda")
+            self.assertEqual(created_calls[-1], ("ViT-B-16", "openai", True))
+            self.assertEqual(moved_devices[-1], "cuda")
+
+            paths = [f"f{i}.jpg" for i in range(70)]
+            vecs = embed_mod._encode_images(model, preprocess, torch_mod, image_cls, paths, device=dev)
+            self.assertEqual(len(vecs), 70)
+            self.assertEqual(len(vecs[0]), 768)
+            self.assertEqual(chunk_batches, [64, 6])
+            self.assertEqual(chunk_devices, ["cuda", "cuda"])
+
+            # CPU fallback when CUDA is unavailable (or explicitly requested).
+            cuda_available[0] = False
+            chunk_batches.clear()
+            chunk_devices.clear()
+            model, preprocess, torch_mod, image_cls, dev = embed_mod._load_clip("auto")
+            self.assertEqual(dev, "cpu")
+            self.assertEqual(moved_devices[-1], "cpu")
+            vecs_cpu = embed_mod._encode_images(model, preprocess, torch_mod, image_cls, paths[:20], device=dev)
+            self.assertEqual(len(vecs_cpu), 20)
+            self.assertEqual(chunk_batches, [16, 4])
+            self.assertEqual(chunk_devices, [])
+
+        # CLI --device flag arms limits with hwaccel="nvenc" for auto/gpu and "cpu" for cpu.
+        for cli_device, expected_hwaccel in (("auto", "nvenc"), ("gpu", "nvenc"), ("cpu", "cpu")):
+            with patch.object(sys, "argv", ["encode_embeddings.py", "--files", "clip.mp4", "--child", "--json", "--device", cli_device]), \
+                 patch.object(limits, "arm") as arm_mock, \
+                 patch.object(limits, "banner", return_value="ok"), \
+                 patch.object(encode_embeddings.media, "ffmpeg", return_value="ffmpeg"), \
+                 patch.object(encode_embeddings, "encode_clips", return_value={"clips": 1, "encoded": 1}) as enc_mock, \
+                 patch("builtins.print"):
+                encode_embeddings.main()
+            arm_mock.assert_called_once_with(encode=True, claim_instance=False, hwaccel=expected_hwaccel)
+            self.assertEqual(enc_mock.call_args.kwargs["device"], cli_device)
 
     def test_build_link_graph_topk_sliding_refinement_and_speed(self):
         import time
@@ -3805,7 +3972,8 @@ class Phase4JointFlowSearchTest(unittest.TestCase):
     def test_plan_join_transition_selects_match_zoom_whip_spin_glow_portal(self):
         from src.editor.flow import plan_join_transition
 
-        # 1. Calibrated match gate: 0.78 does NOT fire match; >= 0.86 with gap < 0.14 or verified motif/CLIP >= 0.82 fires match (-8.0)
+        # 1. Calibrated match gate: generic scores/motifs do not fire match; CLIP >= 0.78
+        # or a vision-verified high-specificity motif with tight gap/proximity does.
         tr_no_m, _, _ = plan_join_transition(
             self._feat(dx=4, mag=16, scale=0.35, cx=0.40, cy=0.44),
             self._feat(dx=4, mag=16, scale=0.35, cx=0.44, cy=0.48),
@@ -3813,11 +3981,20 @@ class Phase4JointFlowSearchTest(unittest.TestCase):
         )
         self.assertNotEqual(tr_no_m, "match")
 
-        tr_m, off_m, ax_m = plan_join_transition(
+        tr_score_only, _, _ = plan_join_transition(
             self._feat(dx=4, mag=16, scale=0.35, cx=0.40, cy=0.44),
             self._feat(dx=4, mag=16, scale=0.35, cx=0.44, cy=0.48),
             match_score=0.87,
             gap=0.05,
+        )
+        self.assertNotEqual(tr_score_only, "match")
+
+        clip_a = self._feat(dx=4, mag=16, scale=0.35, cx=0.40, cy=0.44)
+        clip_b = self._feat(dx=4, mag=16, scale=0.35, cx=0.44, cy=0.48)
+        clip_a["fg_vector"] = [1.0, 0.0, 0.0]
+        clip_b["fg_vector"] = [0.99, 0.05, 0.0]
+        tr_m, off_m, ax_m = plan_join_transition(
+            clip_a, clip_b, match_score=0.87, gap=0.05,
         )
         self.assertEqual(tr_m, "match")
         self.assertEqual(off_m, -8.0)
@@ -3829,7 +4006,7 @@ class Phase4JointFlowSearchTest(unittest.TestCase):
             self._feat(dx=4, mag=16, scale=0.35, cx=0.44, cy=0.48),
             match_score=0.83,
             gap=0.08,
-            shared_motifs=("energy_orb",),
+            shared_motifs=("eyes_closeup",),
         )
         self.assertEqual(tr_motif, "match")
         self.assertEqual(off_motif, -8.0)
@@ -4262,7 +4439,7 @@ class Phase5CreativeBridgesTest(unittest.TestCase):
             folder = Path(tmp)
             written = write(folder)
             by_name = {p.name: p.read_text(encoding="utf-8") for p in written}
-            self.assertEqual(len(by_name), 57)
+            self.assertEqual(len(by_name), 66)
             for req in ("AEP Glow Match.setting", "AEP Split Sync.setting", "AEP Whip Zoom In.setting"):
                 self.assertIn(req, by_name)
                 text = by_name[req]

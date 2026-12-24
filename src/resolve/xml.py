@@ -1,4 +1,5 @@
 """Final Cut Pro 7 interchange for Resolve's File > Import > Timeline."""
+from pathlib import Path
 from xml.etree import ElementTree as ET
 
 from src.editor.edit import FPS
@@ -411,7 +412,33 @@ def _collect_v2_entries(shots, total):
     return entries
 
 
-def export(path, shots, music, name, look=None, framing="full", phrases=None, markers=None):
+def _add_stereo_audio_tracks(audio, known, path, total, uid_prefix, group_index):
+    """Emit a linked stereo pair of FCP7 audio tracks for one media file."""
+    track_base = (int(group_index) - 1) * 2
+    for channel in (1, 2):
+        uid = f"{uid_prefix}{channel}"
+        track = tag(audio, "track", premiereTrackType="Stereo")
+        node = item(track, uid, path, total, FPS, 0, total, 0, total)
+        source = reference(node, known, path, total, FPS)
+        if source is not None:
+            info = tag(source, "audio")
+            audio_format(info)
+            tag(info, "channelcount", 2)
+        source_track = tag(node, "sourcetrack")
+        tag(source_track, "mediatype", "audio")
+        tag(source_track, "trackindex", channel)
+        for index in (1, 2):
+            link = tag(node, "link")
+            tag(link, "linkclipref", f"{uid_prefix}{index}")
+            tag(link, "mediatype", "audio")
+            tag(link, "trackindex", track_base + index)
+            tag(link, "clipindex", 1)
+            tag(link, "groupindex", group_index)
+        tag(track, "outputchannelindex", channel)
+
+
+def export(path, shots, music, name, look=None, framing="full", phrases=None, markers=None,
+           sfx_transitions=None, sfx_impacts=None):
     total = shots[-1].end
     root = ET.Element("xmeml", version="5")
     sequence = tag(root, "sequence", id="sequence-1")
@@ -581,25 +608,23 @@ def export(path, shots, music, name, look=None, framing="full", phrases=None, ma
     audio = tag(media, "audio")
     tag(audio, "numOutputChannels", 2)
     audio_format(tag(audio, "format"))
-    for channel in (1, 2):
-        track = tag(audio, "track", premiereTrackType="Stereo")
-        node = item(track, f"a{channel}", music, total, FPS, 0, total, 0, total)
-        source = reference(node, known, music, total, FPS)
-        if source is not None:
-            info = tag(source, "audio")
-            audio_format(info)
-            tag(info, "channelcount", 2)
-        source_track = tag(node, "sourcetrack")
-        tag(source_track, "mediatype", "audio")
-        tag(source_track, "trackindex", channel)
-        for index in (1, 2):
-            link = tag(node, "link")
-            tag(link, "linkclipref", f"a{index}")
-            tag(link, "mediatype", "audio")
-            tag(link, "trackindex", index)
-            tag(link, "clipindex", 1)
-            tag(link, "groupindex", 1)
-        tag(track, "outputchannelindex", channel)
+    outputs = tag(audio, "outputs")
+    group = tag(outputs, "group")
+    tag(group, "index", 1)
+    tag(group, "numchannels", 2)
+    tag(group, "downmix", 0)
+    for channel_index in (1, 2):
+        channel = tag(group, "channel")
+        tag(channel, "index", channel_index)
+    _add_stereo_audio_tracks(audio, known, music, total, "a", 1)
+    trans_path = Path(sfx_transitions) if sfx_transitions else None
+    impact_path = Path(sfx_impacts) if sfx_impacts else None
+    next_group = 2
+    if trans_path is not None and trans_path.is_file():
+        _add_stereo_audio_tracks(audio, known, trans_path, total, "a2c", next_group)
+        next_group += 1
+    if impact_path is not None and impact_path.is_file():
+        _add_stereo_audio_tracks(audio, known, impact_path, total, "a3c", next_group)
     ET.indent(root)
     path.write_bytes(b'<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE xmeml>\n'
                      + ET.tostring(root, encoding="utf-8"))

@@ -4,6 +4,7 @@ The app only reads JSON. Encoding is a separate local step:
 ``python encode_embeddings.py yutapon_cubes``.
 """
 import json
+import operator
 import subprocess
 from pathlib import Path
 
@@ -12,8 +13,11 @@ from . import library
 from .library import lookup
 from .media import ffmpeg_run
 
-MODEL = "clip-vit-b-32"
-EMBED_SCHEMA = 3
+CLIP_ARCH = "ViT-B-16"
+CLIP_PRETRAINED = "openai"
+MODEL = f"{CLIP_ARCH}/{CLIP_PRETRAINED}"
+LEGACY_MODELS = ("clip-vit-b-32", "ViT-B-32/openai", "ViT-L-14/openai")
+EMBED_SCHEMA = 4
 ROLES = {"enter", "peak", "impact", "exit"}
 # Labels on almost every sakuga post. They do not say how two shots differ.
 STOP_TAGS = {
@@ -51,7 +55,7 @@ def read_sidecar_tags(source):
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return []
-    if data.get("model") == MODEL:
+    if data.get("model") in (MODEL, *LEGACY_MODELS):
         return []
     return _tag_list(data.get("tags"))
 
@@ -81,9 +85,9 @@ def load_record(source):
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return None
-    if data.get("model") not in (None, MODEL):
+    if data.get("model") not in (None, MODEL, *LEGACY_MODELS):
         return None
-    if data.get("schema") not in (None, 1, 2, 3):
+    if data.get("schema") not in (None, 1, 2, 3, 4):
         return None
     handles = []
     for handle in data.get("handles") or []:
@@ -101,6 +105,9 @@ def load_record(source):
         fg_vector_hflip = handle.get("fg_vector_hflip")
         if fg_vector_hflip:
             entry["fg_vector_hflip"] = fg_vector_hflip
+        focal = handle.get("focal")
+        if focal:
+            entry["focal"] = focal
         handles.append(entry)
     return {"id": data.get("id"), "tags": _tag_list(data.get("tags")), "handles": handles}
 
@@ -234,19 +241,23 @@ def nearest_vector(track, when, roles=None, slack=0.15):
     return found["vector"]
 
 
-def nearest_fg_vector(track, when, roles=None, slack=0.45, shot_bounds=None, hflip=False):
-    """Return the foreground-crop vector at the cut frame, falling back to the global vector."""
+def _track_vector_items(track):
     if isinstance(track, list):
-        raw_items = track
-    elif isinstance(track, dict):
+        return track
+    if isinstance(track, dict):
         raw_items = track.get("vectors")
         if raw_items is None:
             raw_items = track.get("handles")
-    else:
-        raw_items = None
+        return raw_items
+    return None
+
+
+def nearest_fg_vector(track, when, roles=None, slack=0.45, shot_bounds=None, hflip=False):
+    """Return the foreground-crop vector at the cut frame, falling back to the global vector."""
+    raw_items = _track_vector_items(track)
     handles = [
         item for item in (raw_items or [])
-        if item.get("fg_vector") or item.get("fg_vector_hflip") or item.get("vector")
+        if item.get("fg_vector") or item.get("fg_vector_hflip") or item.get("vector") or item.get("focal")
     ]
     if shot_bounds is not None and len(shot_bounds) >= 2:
         s0, s1 = float(shot_bounds[0]), float(shot_bounds[1])
@@ -263,6 +274,28 @@ def nearest_fg_vector(track, when, roles=None, slack=0.45, shot_bounds=None, hfl
     if hflip:
         return found.get("fg_vector_hflip") or found.get("fg_vector") or found.get("vector")
     return found.get("fg_vector") or found.get("vector")
+
+
+def nearest_focal_vector(track, when, roles=None, slack=0.45, shot_bounds=None):
+    """Return the upper-center focal-crop vector, falling back to fg then global."""
+    raw_items = _track_vector_items(track)
+    handles = [
+        item for item in (raw_items or [])
+        if item.get("focal") or item.get("fg_vector") or item.get("vector")
+    ]
+    if shot_bounds is not None and len(shot_bounds) >= 2:
+        s0, s1 = float(shot_bounds[0]), float(shot_bounds[1])
+        handles = [
+            item for item in handles
+            if s0 - 1e-6 <= float(item.get("t", 0)) <= s1 + 1e-6
+        ]
+    pool = [item for item in handles if not roles or item.get("role") in roles] or handles
+    if not pool or when is None:
+        return None
+    found = min(pool, key=lambda item: abs(float(item.get("t", 0)) - float(when)))
+    if abs(float(found.get("t", 0)) - float(when)) > slack:
+        return None
+    return found.get("focal") or found.get("fg_vector") or found.get("vector")
 
 
 def foreground_similarity(left, right, out_t, in_t):
@@ -316,34 +349,64 @@ def _fresh(path, source, prepared):
     return True
 
 
-def _extract_frame(ffmpeg, source, when, dest):
+def _extract_frame(ffmpeg, source, when, dest, seconds=None):
     dest = Path(dest)
     dest.parent.mkdir(parents=True, exist_ok=True)
+    if dest.exists():
+        try:
+            dest.unlink()
+        except OSError:
+            pass
+    target = max(0.0, float(when))
+    if seconds is not None and float(seconds) > 0.25:
+        target = min(target, max(0.0, float(seconds) - 0.12))
     ffmpeg_run(
-        [str(ffmpeg), "-nostdin", "-y", "-v", "error", "-ss", f"{max(0, when):.3f}",
+        [str(ffmpeg), "-nostdin", "-y", "-v", "error", "-ss", f"{target:.3f}",
          "-i", str(source), "-frames:v", "1", "-vf", "scale=512:-2", "-q:v", "3", str(dest)],
         check=True, timeout=60)
+    if dest.is_file() and dest.stat().st_size > 0:
+        return True
+    # Fast-seek near EOF or non-keyframe boundary can exit 0 without writing a frame.
+    # Retry with backed-off timestamps and accurate post-input seek.
+    for backoff in (0.25, 0.60):
+        retry_t = max(0.0, target - backoff)
+        ffmpeg_run(
+            [str(ffmpeg), "-nostdin", "-y", "-v", "error", "-ss", f"{retry_t:.3f}",
+             "-i", str(source), "-frames:v", "1", "-vf", "scale=512:-2", "-q:v", "3", str(dest)],
+            check=False, timeout=60)
+        if dest.is_file() and dest.stat().st_size > 0:
+            return True
+    ffmpeg_run(
+        [str(ffmpeg), "-nostdin", "-y", "-v", "error", "-i", str(source),
+         "-ss", f"{max(0.0, target - 0.25):.3f}", "-frames:v", "1",
+         "-vf", "scale=512:-2", "-q:v", "3", str(dest)],
+        check=False, timeout=60)
+    return dest.is_file() and dest.stat().st_size > 0
 
 
-def _load_clip():
+def _load_clip(device="auto"):
     try:
         import open_clip
         import torch
         from PIL import Image
     except ImportError as exc:
         raise RuntimeError(
-            "Encoding needs OpenCLIP and a CPU PyTorch install. "
-            "python -m pip install --user torch --index-url https://download.pytorch.org/whl/cpu "
-            "&& python -m pip install --user open_clip_torch"
+            "Encoding needs OpenCLIP and PyTorch. "
+            "python -m pip install --user torch open_clip_torch"
         ) from exc
-    # OpenAI CLIP ViT-B/32 uses QuickGELU. The stock ViT-B-32 config does not.
+    req = str(device or "auto").strip().lower()
+    chosen_device = "cuda" if req in ("auto", "gpu", "cuda") and torch.cuda.is_available() else "cpu"
     torch.set_num_threads(2)
-    torch.set_num_interop_threads(1)
+    try:
+        torch.set_num_interop_threads(1)
+    except RuntimeError:
+        pass
+    # OpenAI CLIP ViT-L/14 uses QuickGELU. The stock ViT-L-14 config does not.
     model, _, preprocess = open_clip.create_model_and_transforms(
-        "ViT-B-32", pretrained="openai", force_quick_gelu=True)
+        CLIP_ARCH, pretrained=CLIP_PRETRAINED, force_quick_gelu=True)
     model.eval()
-    model.to("cpu")
-    return model, preprocess, torch, Image
+    model.to(chosen_device)
+    return model, preprocess, torch, Image, chosen_device
 
 
 def _handle_center(handle):
@@ -363,6 +426,16 @@ def _handle_center(handle):
         return (0.5, 0.5)
 
 
+def _crop_focal(image, ratio_w=0.55, ratio_h=0.50, cx=0.50, cy=0.38):
+    """Upper-center / subject-focal crop used for match-cut mining."""
+    w, h = image.size
+    crop_w = max(1, round(w * ratio_w))
+    crop_h = max(1, round(h * ratio_h))
+    left = max(0, min(w - crop_w, round(cx * w - crop_w / 2)))
+    top = max(0, min(h - crop_h, round(cy * h - crop_h / 2)))
+    return image.crop((left, top, left + crop_w, top + crop_h))
+
+
 def _crop_foreground(image, center=(0.5, 0.5), ratio=0.6):
     """Return a clamped 60% crop centered around the handle's subject coordinates."""
     w, h = image.size
@@ -379,15 +452,21 @@ def _crop_foreground(image, center=(0.5, 0.5), ratio=0.6):
     return image.crop((left, top, left + crop_w, top + crop_h))
 
 
-def _encode_images(model, preprocess, torch, image_cls, paths, centers=None, include_hflip=False):
-    """Batch handle frames (fg crops and optional hflip crops) into memory-safe CPU CLIP passes."""
+def _encode_images(model, preprocess, torch, image_cls, paths, centers=None, include_hflip=False,
+                  include_focal=False, device="cpu"):
+    """Batch handle frames (fg crops, optional hflip crops, optional focal crops) into CLIP passes."""
     if not paths:
+        if centers is not None and include_hflip and include_focal:
+            return [], [], [], []
         if centers is not None and include_hflip:
             return [], [], []
+        if include_focal and centers is None:
+            return [], []
         return ([], []) if centers is not None else []
     tensors = []
     fg_tensors = []
     fg_hflip_tensors = []
+    focal_tensors = []
     with_fg = centers is not None
     flip_flag = getattr(image_cls, "FLIP_LEFT_RIGHT", 0)
     for idx, path in enumerate(paths):
@@ -400,25 +479,52 @@ def _encode_images(model, preprocess, torch, image_cls, paths, centers=None, inc
                 fg_tensors.append(preprocess(fg_crop))
                 if include_hflip:
                     fg_hflip_tensors.append(preprocess(fg_crop.transpose(flip_flag)))
-    all_tensors = tensors + (fg_tensors + fg_hflip_tensors if (with_fg and include_hflip) else fg_tensors)
+            if include_focal:
+                focal_tensors.append(preprocess(_crop_focal(rgb)))
+    all_tensors = list(tensors)
+    if with_fg:
+        all_tensors.extend(fg_tensors)
+        if include_hflip:
+            all_tensors.extend(fg_hflip_tensors)
+    if include_focal:
+        all_tensors.extend(focal_tensors)
     rows = []
-    batch_size = 32
+    target_device = str(device or "cpu")
+    batch_size = 64 if target_device.startswith("cuda") else 16
     with torch.no_grad():
         for start_i in range(0, len(all_tensors), batch_size):
             chunk = torch.stack(all_tensors[start_i:start_i + batch_size], dim=0)
+            if target_device != "cpu":
+                chunk = chunk.to(target_device)
             feats = model.encode_image(chunk)
             feats = feats / feats.norm(dim=-1, keepdim=True).clamp(min=1e-8)
             rows.extend([round(float(value), 5) for value in row] for row in feats.tolist())
-    if not with_fg:
-        return rows
     split = len(paths)
-    if include_hflip:
-        return rows[:split], rows[split:2 * split], rows[2 * split:]
-    return rows[:split], rows[split:]
+    if not with_fg and not include_focal:
+        return rows
+    offset = split
+    fg_rows = hflip_rows = focal_rows = None
+    if with_fg:
+        fg_rows = rows[offset:offset + split]
+        offset += split
+        if include_hflip:
+            hflip_rows = rows[offset:offset + split]
+            offset += split
+    if include_focal:
+        focal_rows = rows[offset:offset + split]
+    if with_fg and include_hflip and include_focal:
+        return rows[:split], fg_rows, hflip_rows, focal_rows
+    if with_fg and include_hflip:
+        return rows[:split], fg_rows, hflip_rows
+    if with_fg and include_focal:
+        return rows[:split], fg_rows, focal_rows
+    if with_fg:
+        return rows[:split], fg_rows
+    return rows[:split], focal_rows
 
 
 def has_fresh_embedding(source, prepared=None, root=None):
-    """Return True when the clip has a current schema-3 CLIP embed.json."""
+    """Return True when the clip has a current schema-4 ViT-L-14 CLIP embed.json."""
     if not source:
         return False
     source_path = Path(source)
@@ -453,8 +559,8 @@ def _remember_embeds(root, idents, set_name=None):
         library.save(root, catalog)
 
 
-def encode_clips(videos, ffmpeg, allow_low=True, force=False, root=None, set_name=None, log=None):
-    """Scan handle frames and write schema-3 embed.json for an explicit list of video paths."""
+def encode_clips(videos, ffmpeg, allow_low=True, force=False, root=None, set_name=None, log=None, device="auto"):
+    """Scan handle frames and write schema-4 embed.json for an explicit list of video paths."""
     emit = log if callable(log) else (lambda msg: print(msg, flush=True))
     root = Path(root or library.DEFAULT)
     video_paths = [Path(p) for p in videos if Path(p).is_file()]
@@ -486,8 +592,9 @@ def encode_clips(videos, ffmpeg, allow_low=True, force=False, root=None, set_nam
     encoded = 0
     embedded_ids = list(cached)
     if pending:
-        emit(f"Loading CLIP for {len(pending)} clips")
-        model, preprocess, torch, image_cls = _load_clip()
+        emit(f"Loading CLIP ({MODEL}) for {len(pending)} clips")
+        model, preprocess, torch, image_cls, chosen_device = _load_clip(device=device)
+        emit(f"CLIP ready on {chosen_device}")
         frame_dir = root / "_embed_frames"
         frame_dir.mkdir(parents=True, exist_ok=True)
         for index, (source, prepared, clip, out, ident) in enumerate(pending, 1):
@@ -500,13 +607,19 @@ def encode_clips(videos, ffmpeg, allow_low=True, force=False, root=None, set_nam
                 if not handles:
                     errors.append(f"{source.name}: no cut handles")
                     continue
+                valid_handles = []
                 for h_idx, handle in enumerate(handles):
                     frame_path = frame_dir / f"f{h_idx}.jpg"
-                    _extract_frame(ffmpeg, prepared, handle["t"], frame_path)
-                    frame_paths.append(frame_path)
-                centers = [_handle_center(handle) for handle in handles]
-                full_vecs, fg_vecs, fg_hflip_vecs = _encode_images(
-                    model, preprocess, torch, image_cls, frame_paths, centers=centers, include_hflip=True)
+                    if _extract_frame(ffmpeg, prepared, handle["t"], frame_path, seconds=clip_seconds):
+                        frame_paths.append(frame_path)
+                        valid_handles.append(handle)
+                if not valid_handles:
+                    errors.append(f"{source.name}: no frames extracted")
+                    continue
+                centers = [_handle_center(handle) for handle in valid_handles]
+                full_vecs, fg_vecs, fg_hflip_vecs, focal_vecs = _encode_images(
+                    model, preprocess, torch, image_cls, frame_paths,
+                    centers=centers, include_hflip=True, include_focal=True, device=chosen_device)
                 vectors = [
                     {
                         "t": round(float(handle["t"]), 2),
@@ -514,8 +627,10 @@ def encode_clips(videos, ffmpeg, allow_low=True, force=False, root=None, set_nam
                         "vector": vec,
                         "fg_vector": fg_vec,
                         "fg_vector_hflip": fg_hflip_vec,
+                        "focal": focal_vec,
                     }
-                    for handle, vec, fg_vec, fg_hflip_vec in zip(handles, full_vecs, fg_vecs, fg_hflip_vecs)
+                    for handle, vec, fg_vec, fg_hflip_vec, focal_vec in zip(
+                        valid_handles, full_vecs, fg_vecs, fg_hflip_vecs, focal_vecs)
                 ]
                 clip_id = int(source.stem) if source.stem.isdigit() else source.stem
                 source_stamp, prepared_stamp = source.stat(), prepared.stat()
@@ -554,7 +669,172 @@ def encode_clips(videos, ffmpeg, allow_low=True, force=False, root=None, set_nam
     }
 
 
-def encode_folder(clip_dir, ffmpeg, allow_low=True, force=False, root=None, log=None):
+def _unit_vectors(track, unit):
+    """Collect focal/fg/full vectors covering a link unit's in/out handles."""
+    found = []
+    bounds = unit.get("shot_bounds") if isinstance(unit, dict) else None
+    try:
+        t_in = float(unit.get("in", unit.get("core_in", 0.0)))
+        t_out = float(unit.get("out", unit.get("core_out", t_in)))
+    except (TypeError, ValueError):
+        t_in, t_out = 0.0, 0.4
+    queries = (
+        (t_in, {"enter", "peak", "impact"}),
+        (t_out, {"exit", "peak", "impact"}),
+        (0.5 * (t_in + t_out), None),
+    )
+    for t, roles in queries:
+        vec = nearest_focal_vector(track, t, roles, shot_bounds=bounds)
+        if not vec:
+            vec = nearest_fg_vector(track, t, roles, shot_bounds=bounds)
+        if not vec:
+            vec = nearest_vector(track, t, roles, slack=0.45)
+        if vec:
+            found.append(vec)
+    uniq = []
+    seen = set()
+    for vec in found:
+        key = tuple(round(float(v), 4) for v in vec[:4]) if vec else None
+        if key in seen:
+            continue
+        seen.add(key)
+        uniq.append(vec)
+    return uniq
+
+
+_MINE_UNITS_PER_CLIP = 8
+_MINE_VECS_PER_UNIT = 2
+
+
+def _unit_mine_rank(unit):
+    """Prefer high-quality / high-salience units when capping a clip for mining."""
+    scores = []
+    for key in ("quality", "action_salience", "expressive_salience"):
+        try:
+            scores.append(float((unit or {}).get(key) or 0.0))
+        except (TypeError, ValueError):
+            scores.append(0.0)
+    return max(scores) if scores else 0.0
+
+
+def _l2_normalize(vec):
+    """Return an L2-normalized copy of ``vec``, or None when the vector is unusable."""
+    if not vec:
+        return None
+    try:
+        nums = [float(v) for v in vec]
+    except (TypeError, ValueError):
+        return None
+    n2 = sum(map(operator.mul, nums, nums))
+    if n2 < 1e-12:
+        return None
+    inv = n2 ** -0.5
+    return [v * inv for v in nums]
+
+
+def _best_pair_sim(vecs_a, vecs_b):
+    """Best cosine similarity for already L2-normalized vector lists."""
+    best = 0.0
+    for a in vecs_a:
+        for b in vecs_b:
+            if not a or not b or len(a) != len(b):
+                continue
+            sim = sum(map(operator.mul, a, b))
+            if sim > best:
+                best = sim
+    return best
+
+
+def _iter_track_units(track):
+    units = track.get("link_units")
+    if units:
+        return list(units)
+    card = track.get("card") or {}
+    samples = track.get("samples") or []
+    seconds = float(track.get("seconds") or 0.0)
+    if samples and seconds >= 0.4:
+        try:
+            return extract_link_units(samples, seconds, card=card, moments=track.get("moments"))
+        except (TypeError, ValueError, KeyError):
+            pass
+    # Fall back to embedding handles as 0.4 s pseudo-units.
+    pseudo = []
+    for idx, handle in enumerate(track.get("vectors") or track.get("handles") or []):
+        try:
+            t = float(handle.get("t", 0.0))
+        except (TypeError, ValueError):
+            continue
+        pseudo.append({"id": f"h{idx}", "in": t, "out": round(t + 0.4, 2), "core_in": t, "core_out": round(t + 0.4, 2)})
+    if not pseudo and card.get("handles"):
+        for idx, handle in enumerate(card.get("handles") or []):
+            try:
+                t = float(handle.get("t", 0.0))
+            except (TypeError, ValueError):
+                continue
+            pseudo.append({"id": f"h{idx}", "in": t, "out": round(t + 0.4, 2)})
+    return pseudo
+
+
+def mine_visual_links(tracks, top_k=24, min_sim=0.80):
+    """Scan encoded units across different clips and return top genuine visual twins.
+
+    Same-clip pairs are ignored. Tracks may be flow.py track dicts, cards, or unit lists.
+    Each clip is capped to the top units by quality/salience, each unit keeps 1-2
+    representative vectors, and vectors are L2-normalized once before pairwise dots.
+    """
+    prepared = []
+    for track in tracks or []:
+        if not isinstance(track, dict):
+            continue
+        clip_id = track.get("clip", track.get("id"))
+        if clip_id is None:
+            continue
+        units = _iter_track_units(track)
+        if len(units) > _MINE_UNITS_PER_CLIP:
+            units = sorted(units, key=_unit_mine_rank, reverse=True)[:_MINE_UNITS_PER_CLIP]
+        encoded = []
+        for unit in units:
+            raw_vecs = _unit_vectors(track, unit)[:_MINE_VECS_PER_UNIT]
+            vecs = []
+            for vec in raw_vecs:
+                normed = _l2_normalize(vec)
+                if normed:
+                    vecs.append(normed)
+            if not vecs:
+                continue
+            encoded.append((unit, vecs))
+        if encoded:
+            prepared.append((clip_id, track, encoded))
+
+    pairs = []
+    min_sim = float(min_sim)
+    for i in range(len(prepared)):
+        clip_a, _ta, units_a = prepared[i]
+        for j in range(i + 1, len(prepared)):
+            clip_b, _tb, units_b = prepared[j]
+            if clip_a == clip_b:
+                continue
+            for unit_a, vecs_a in units_a:
+                for unit_b, vecs_b in units_b:
+                    sim = _best_pair_sim(vecs_a, vecs_b)
+                    if sim < min_sim:
+                        continue
+                    pairs.append({
+                        "clip_a": clip_a,
+                        "clip_b": clip_b,
+                        "unit_a": unit_a.get("id"),
+                        "unit_b": unit_b.get("id"),
+                        "in_a": round(float(unit_a.get("in", unit_a.get("core_in", 0.0))), 2),
+                        "out_a": round(float(unit_a.get("out", unit_a.get("core_out", 0.0))), 2),
+                        "in_b": round(float(unit_b.get("in", unit_b.get("core_in", 0.0))), 2),
+                        "out_b": round(float(unit_b.get("out", unit_b.get("core_out", 0.0))), 2),
+                        "sim": round(float(sim), 4),
+                    })
+    pairs.sort(key=lambda item: (-item["sim"], str(item["clip_a"]), str(item["clip_b"])))
+    return pairs[: max(0, int(top_k))]
+
+
+def encode_folder(clip_dir, ffmpeg, allow_low=True, force=False, root=None, log=None, device="auto"):
     """Scan handle frames and write embed.json beside each clip. Frames are not kept."""
     from .media import VIDEO
 
@@ -564,5 +844,5 @@ def encode_folder(clip_dir, ffmpeg, allow_low=True, force=False, root=None, log=
         raise RuntimeError(f"No videos in {clip_dir}")
     return encode_clips(
         videos, ffmpeg, allow_low=allow_low, force=force,
-        root=root, set_name=clip_dir.name, log=log,
+        root=root, set_name=clip_dir.name, log=log, device=device,
     )

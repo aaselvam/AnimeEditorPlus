@@ -1,0 +1,54 @@
+{
+	Tools = ordered() {
+		AEP_BehindSubjectText = GroupOperator {
+			Inputs = ordered() {
+				MainInput1 = InstanceInput { SourceOp = "BGPlate", Source = "Input", },
+				MainInput2 = InstanceInput { SourceOp = "FGPlate", Source = "Input", },
+				Title = InstanceInput { SourceOp = "TitleText", Source = "StyledText", Name = "Title", },
+				TextSize = InstanceInput { SourceOp = "TitleText", Source = "Size", Name = "Size", Default = 0.118, },
+			},
+			Outputs = { MainOutput1 = InstanceOutput { SourceOp = "Merge2", Source = "Output", } },
+			ViewInfo = GroupInfo { Pos = { 0, 0 } },
+			Tools = ordered() {
+				TextPunch = LUTLookup { Inputs = { Source = Input { Value = FuID { "Duration" }, }, Curve = Input { Value = FuID { "Easing" }, }, EaseIn = Input { Value = FuID { "Expo" }, }, EaseOut = Input { Value = FuID { "Expo" }, }, Scale = Input { Value = -0.12, }, Offset = Input { Value = 1.12, }, }, },
+				BGPlate = Transform { Inputs = {
+					Edges = Input { Value = 3, },
+				}, ViewInfo = OperatorInfo { Pos = { 0, 0 } }, },
+				FGPlate = Transform { Inputs = {
+					Edges = Input { Value = 3, },
+				}, ViewInfo = OperatorInfo { Pos = { 0, 80 } }, },
+				TitleText = TextPlus { Inputs = {
+					StyledText = Input { Value = "AMV", },
+					Font = Input { Value = "Open Sans", },
+					Style = Input { Value = "Bold", },
+					Size = Input { Value = 0.118, },
+					Red1 = Input { Value = 1, },
+					Green1 = Input { Value = 1, },
+					Blue1 = Input { Value = 1, },
+					Center = Input { Value = { 0.5, 0.5 }, },
+				}, ViewInfo = OperatorInfo { Pos = { 110, -40 } }, },
+				TextGlow = SoftGlow { Inputs = {
+					Input = Input { SourceOp = "TitleText", Source = "Output", },
+					Gain = Input { Value = 1.35, },
+					XGlowSize = Input { Value = 18.0, },
+				}, ViewInfo = OperatorInfo { Pos = { 220, -40 } }, },
+				TextPunchXform = Transform { Inputs = {
+					Input = Input { SourceOp = "TextGlow", Source = "Output", },
+					Size = Input { SourceOp = "TextPunch", Source = "Value", },
+					Edges = Input { Value = 3, },
+				}, ViewInfo = OperatorInfo { Pos = { 330, -40 } }, },
+				Merge1 = Merge { Inputs = {
+					Background = Input { SourceOp = "BGPlate", Source = "Output", },
+					Foreground = Input { SourceOp = "TextPunchXform", Source = "Output", },
+					PerformDepthMerge = Input { Value = 0, },
+				}, ViewInfo = OperatorInfo { Pos = { 440, 0 } }, },
+				Merge2 = Merge { Inputs = {
+					Background = Input { SourceOp = "Merge1", Source = "Output", },
+					Foreground = Input { SourceOp = "FGPlate", Source = "Output", },
+					PerformDepthMerge = Input { Value = 0, },
+				}, ViewInfo = OperatorInfo { Pos = { 550, 0 } }, },
+			},
+		}
+	},
+	ActiveTool = "AEP_BehindSubjectText"
+}

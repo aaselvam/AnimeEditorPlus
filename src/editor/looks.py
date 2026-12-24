@@ -52,6 +52,9 @@ _TRANSITION_AXIS = {
     "swoosh_right": "x",
     "swoosh_up": "y",
     "swoosh_down": "y",
+    "fisheye_punch": "x",
+    "lens_zoom": "x",
+    "displace_warp": "x",
 }
 
 # Derived from transitions.BRIDGE_SPECS so one registry drives Resolve XML & catalog metadata.
@@ -147,6 +150,8 @@ STYLE_BUDGETS = {
         "cam_shake_hard": 2, "cam_shake_soft": 2, "cam_shake_hit": 3,
         "glitch": 2, "rgb_split": 2, "glitch_tear": 2,
         "leak": 2, "warm_leak": 2, "neon_leak": 2, "dip_black": 1, "dip_white": 1,
+        "fisheye_punch": 2, "lens_zoom": 2, "displace_warp": 2,
+        "impact_frame_bw": 3, "impact_invert": 2, "breath_blackout": 2,
     },
     "ink": {
         "flash": 6, "exposure_flash": 4, "impact": 5, "optical_flash": 5,
@@ -154,17 +159,20 @@ STYLE_BUDGETS = {
         "glitch": 3, "rgb_split": 2, "glitch_tear": 3,
         "dip_black": 2, "dip_white": 2, "whip_zoom_in": 2, "zoom_through": 2,
         "dissolve": 2, "fast_dissolve": 2,
+        "impact_frame_bw": 4, "impact_invert": 3, "breath_blackout": 2,
     },
     "leak": {
         "leak": 6, "warm_leak": 6, "neon_leak": 3, "exposure_flash": 4, "optical_flash": 4, "glow_match": 3,
         "flash": 3, "dip_white": 2, "cam_shake_soft": 3, "zoom_through": 2,
         "dissolve": 4, "fast_dissolve": 3, "blur_dissolve": 3,
         "whip_left": 3, "whip_right": 3, "whip_up": 2, "whip_down": 2,
+        "displace_warp": 2, "fisheye_punch": 1, "breath_blackout": 1,
     },
     "zoom": {
         "zoom": 5, "zoom_through": 5, "whip_zoom_in": 5, "whip_zoom_out": 4, "spin_cw": 2, "spin_ccw": 2,
         "cam_shake_hard": 2, "cam_shake_soft": 2, "cam_shake_hit": 2,
         "flash": 2, "optical_flash": 2, "glow_match": 2, "impact": 2, "dissolve": 3, "fast_dissolve": 2,
+        "lens_zoom": 3, "fisheye_punch": 2, "impact_frame_bw": 2,
     },
     "whip": {
         "whip_left": 6, "whip_right": 6, "whip_up": 4, "whip_down": 4,
@@ -172,6 +180,7 @@ STYLE_BUDGETS = {
         "spin_cw": 3, "spin_ccw": 3, "blur_dissolve": 4, "fast_dissolve": 3,
         "cam_shake_hard": 2, "cam_shake_soft": 3, "cam_shake_hit": 2,
         "zoom_through": 3, "neon_leak": 2, "flash": 2, "optical_flash": 2, "glow_match": 2,
+        "displace_warp": 2, "fisheye_punch": 2, "lens_zoom": 2,
     },
     "mix": {
         "dissolve": 3, "fast_dissolve": 3, "blur_dissolve": 2,
@@ -182,6 +191,8 @@ STYLE_BUDGETS = {
         "spin_cw": 2, "spin_ccw": 2, "glitch": 2, "rgb_split": 2, "glitch_tear": 2,
         "flash": 2, "exposure_flash": 2, "optical_flash": 2, "glow_match": 2, "impact": 2,
         "leak": 2, "warm_leak": 2, "neon_leak": 2, "dip_black": 1, "dip_white": 1,
+        "fisheye_punch": 2, "lens_zoom": 2, "displace_warp": 2,
+        "impact_frame_bw": 2, "impact_invert": 2, "breath_blackout": 2,
     },
 }
 # Per 30 seconds.
@@ -195,6 +206,8 @@ LIMITS = {
     "whip_left": 5, "whip_right": 5, "whip_up": 3, "whip_down": 3,
     "slide_left": 3, "slide_right": 3, "slide_up": 2, "slide_down": 2,
     "swoosh_left": 2, "swoosh_right": 2, "swoosh_up": 1, "swoosh_down": 1,
+    "fisheye_punch": 2, "lens_zoom": 2, "displace_warp": 2,
+    "impact_frame_bw": 3, "impact_invert": 2, "breath_blackout": 2,
     "punch_in": 4, "punch_out": 3, "zoom_settle": 5, "zoom_punch": 4,
     "impact_shake": 4, "exposure_pop": 4, "slow_push": 3, "slow_pull": 3,
     "handheld_drift": 6, "beat_breathe": 6, "push": 4, "contrast": 3,
@@ -241,6 +254,12 @@ FUSION = {
     "neon_leak": "AEP Neon Leak",
     "glitch_tear": "AEP Glitch Tear",
     "zoom_through": "AEP Zoom Through",
+    "fisheye_punch": "AEP Fisheye Punch",
+    "lens_zoom": "AEP Lens Zoom",
+    "displace_warp": "AEP Displace Warp",
+    "impact_frame_bw": "AEP Impact Frame Manga",
+    "impact_invert": "AEP Impact Frame Manga",
+    "breath_blackout": "AEP Breath Blackout",
 }
 
 
@@ -441,13 +460,34 @@ def speed_setpts_filter(speed, slot_seconds, lead_seconds=0.0):
     return f"setpts='({expr})/TB'"
 
 
-def base():
-    return "scale=1920:1080:force_original_aspect_ratio=increase,crop=1920:1080,setsar=1,fps=24"
+def _norm_crop_rect(crop_rect):
+    if not isinstance(crop_rect, (list, tuple)) or len(crop_rect) < 4:
+        return None
+    try:
+        x, y, w, h = (float(crop_rect[0]), float(crop_rect[1]), float(crop_rect[2]), float(crop_rect[3]))
+    except (TypeError, ValueError):
+        return None
+    if w >= 0.995 and h >= 0.995 and x <= 0.005 and y <= 0.005:
+        return None
+    x = max(0.0, min(0.45, x))
+    y = max(0.0, min(0.45, y))
+    w = max(0.20, min(1.0 - x, w))
+    h = max(0.20, min(1.0 - y, h))
+    return (x, y, w, h)
+
+
+def base(crop_rect=None):
+    scale = "scale=1920:1080:force_original_aspect_ratio=increase,crop=1920:1080,setsar=1,fps=24"
+    rect = _norm_crop_rect(crop_rect)
+    if not rect:
+        return scale
+    x, y, w, h = rect
+    return f"crop=iw*{w:.4f}:ih*{h:.4f}:iw*{x:.4f}:ih*{y:.4f},{scale}"
 
 
 def blur(axis, first, last, sigma):
-    vertical = 0 if axis == "x" else sigma
-    horizontal = sigma if axis == "x" else 0.01
+    vertical = 0.50 if axis == "x" else sigma
+    horizontal = sigma if axis == "x" else 0.50
     return f"gblur=sigma={horizontal}:sigmaV={vertical}:enable='between(n,{first},{last})'"
 
 
@@ -600,7 +640,8 @@ def bounce_tail_filtergraph(pre_vf, post_vf, slot_frames, lead_frames=0, handle_
 def shot_filter(effect, frames, blur_in=None, blur_out=None, tint_in=False, tint_out=False, blur_sigma=28,
                 correct=None, look=None, speed=None, slot_seconds=None, lead_seconds=0.0,
                 edge_in=None, edge_out=None, normalize=None, slowmo_blend=True, motion_blur=True,
-                focus_xy=None, skip_setpts=False, slot_frames=None, preroll_frames=0, transform=None):
+                focus_xy=None, skip_setpts=False, slot_frames=None, preroll_frames=0, transform=None,
+                crop_rect=None):
     parts = []
     tx = transform if isinstance(transform, dict) else {}
     if tx.get("reverse"):
@@ -621,9 +662,13 @@ def shot_filter(effect, frames, blur_in=None, blur_out=None, tint_in=False, tint
         if need_slowmo_blend:
             parts.append("minterpolate=fps=24:mi_mode=blend")
     if need_slowmo_blend:
+        rect = _norm_crop_rect(crop_rect)
+        if rect:
+            x, y, w, h = rect
+            parts.append(f"crop=iw*{w:.4f}:ih*{h:.4f}:iw*{x:.4f}:ih*{y:.4f}")
         parts.append("scale=1920:1080:force_original_aspect_ratio=increase,crop=1920:1080,setsar=1")
     else:
-        parts.append(base())
+        parts.append(base(crop_rect))
     parts.extend(shot_transform_spatial_filters(
         tx, slot_seconds=slot_s, preroll_frames=preroll_frames, fps=24,
     ))

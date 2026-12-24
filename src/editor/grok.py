@@ -158,6 +158,13 @@ def _extract_gemini_text(payload):
     return "".join(parts)
 
 
+def _image_mime(data):
+    raw = data or b""
+    if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    return "image/jpeg"
+
+
 def run_gemini_prompt(text, images=None, model=None):
     """Call Google Gemini Interactions v1 REST API using pure stdlib."""
     key = gemini_api_key()
@@ -169,7 +176,7 @@ def run_gemini_prompt(text, images=None, model=None):
             {
                 "type": "image",
                 "data": base64.b64encode(image).decode("ascii"),
-                "mime_type": "image/jpeg",
+                "mime_type": _image_mime(image),
             }
             for image in images[:5]
         ]
@@ -235,7 +242,7 @@ def _run_grok_prompt(text, images=None, name="AnimeEditor brief"):
         raise ValueError("Add grok_api_key to .env.")
     prompt = {"text": text}
     if images:
-        prompt["images"] = [{"data": base64.b64encode(image).decode("ascii"), "mimeType": "image/jpeg"}
+        prompt["images"] = [{"data": base64.b64encode(image).decode("ascii"), "mimeType": _image_mime(image)}
                             for image in images[:5]]
     created = call(key, "POST", "/agents", {
         "name": name,

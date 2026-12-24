@@ -1,6 +1,7 @@
 """Cut on the song, ride continuous action, and join shots that share motion and framing."""
 import json
 import re
+import subprocess
 from pathlib import Path
 
 from . import audio as audio_mod, compositor as compositor_mod, grok as grok_mod, limits, velocity as velocity_mod, watch as watch_mod
@@ -475,7 +476,7 @@ def pick_join(style, left, right, mark, carry, hard, quiet, action=False, index=
     if style == "ink":
         if kick:
             if hard or mark.get("accent", 0) >= 0.88:
-                return "impact"
+                return "impact_frame_bw" if index % 2 == 0 else "impact"
             return ("flash", "exposure_flash", "glitch")[index % 3] if index > 1 else "flash"
         if matched:
             return "match"
@@ -544,6 +545,8 @@ def pick_join(style, left, right, mark, carry, hard, quiet, action=False, index=
     soft = _is_soft_look_or_emotional(emotional, treatment)
     look_name = str((treatment or {}).get("look") or "").lower()
     recent_set = set(recent or ())
+    if mark.get("in_breath") and not soft:
+        return "breath_blackout"
     out_cam = _camera_of(left_sample, left)
     in_cam = _camera_of(right_sample, right)
     try:
@@ -592,7 +595,10 @@ def pick_join(style, left, right, mark, carry, hard, quiet, action=False, index=
             if look_name == "cyberpunk_neon":
                 return _pick_unused(("neon_leak", "optical_flash", "cam_shake_hard", "impact"), recent_set)
             return _pick_unused(("optical_flash", "warm_leak", "cam_shake_hard", "impact"), recent_set)
-        return _pick_unused(("cam_shake_hard", "cam_shake_hit", "whip_zoom_in", "optical_flash"), recent_set)
+        return _pick_unused(
+            ("fisheye_punch", "impact_frame_bw", "cam_shake_hard", "lens_zoom", "whip_zoom_in", "optical_flash"),
+            recent_set,
+        )
     if speed < 6 and not kick and not snare and not action and not quiet and mark.get("accent", 0) < 0.45:
         return "cut"
     if snare and snare_strength >= 0.50:
@@ -604,7 +610,10 @@ def pick_join(style, left, right, mark, carry, hard, quiet, action=False, index=
             if look_name == "cyberpunk_neon":
                 return _pick_unused(("neon_leak", "optical_flash", "exposure_flash"), recent_set)
             return _pick_unused(("optical_flash", "exposure_flash", "warm_leak"), recent_set)
-        return _pick_unused(("cam_shake_hit", "whip_zoom_in", "rgb_split", "glitch_tear", "optical_flash"), recent_set)
+        return _pick_unused(
+            ("impact_frame_bw", "cam_shake_hit", "whip_zoom_in", "rgb_split", "glitch_tear", "optical_flash"),
+            recent_set,
+        )
     if kick:
         if soft:
             if look_name == "cyberpunk_neon":
@@ -614,7 +623,10 @@ def pick_join(style, left, right, mark, carry, hard, quiet, action=False, index=
             if look_name == "cyberpunk_neon":
                 return _pick_unused(("neon_leak", "optical_flash", "exposure_flash"), recent_set)
             return _pick_unused(("optical_flash", "exposure_flash", "warm_leak"), recent_set)
-        return _pick_unused(("whip_zoom_in", "cam_shake_hit", "rgb_split", "whip_zoom_out", "optical_flash"), recent_set)
+        return _pick_unused(
+            ("impact_frame_bw", "whip_zoom_in", "fisheye_punch", "cam_shake_hit", "rgb_split", "optical_flash"),
+            recent_set,
+        )
     if mark.get("bar") and (speed >= 8 or action):
         if soft:
             return _pick_unused(("blur_dissolve", "dissolve", "fast_dissolve"), recent_set)
@@ -1265,7 +1277,11 @@ def local_treatment(note, tracks, phrases, climax, style="flow", brief=None,
         chosen_framing = fo
     elif duration < 10.0:
         chosen_framing = "full"
-    elif len(phrases or ()) >= 2 and (has_phrase_drop or drops or style in {"flow", "whip", "mix"} or (brief or {}).get("pacing") in {"emotional", "kinetic"}):
+    elif chosen_look in {"cinema_halation", "dark_trance"} and style in {"flow", "whip", "mix"}:
+        chosen_framing = "cinema_235"
+    elif style in {"flow", "whip", "mix"} or (brief or {}).get("pacing") in {"emotional", "kinetic"}:
+        chosen_framing = "dynamic"
+    elif len(phrases or ()) >= 2 and (has_phrase_drop or drops):
         chosen_framing = "dynamic"
     else:
         chosen_framing = "full"
@@ -1412,7 +1428,7 @@ def _merge_treatment(remote, local, tracks, phrases, climax, duration,
                      look_override="auto", framing_override="auto"):
     """Validate remote treatment JSON against real clip data and merge onto local_treatment."""
     merged = dict(local or {
-        "source": "local", "look": "ember", "framing": "full",
+        "source": "local", "look": "ember", "framing": "dynamic",
         "velocity_style": "balanced", "camera_rig": "locked",
         "set_pieces": [], "act_choreography": [],
     })
@@ -1544,6 +1560,12 @@ def _soften_transition(choice, index=0):
         "spin_ccw": "dissolve",
         "zoom": "fast_dissolve",
         "glow_match": "warm_leak",
+        "fisheye_punch": "fast_dissolve",
+        "lens_zoom": "blur_dissolve",
+        "displace_warp": "blur_dissolve",
+        "impact_frame_bw": "exposure_flash",
+        "impact_invert": "exposure_flash",
+        "breath_blackout": "dip_black",
     }
     if choice in mapping:
         alts = ("warm_leak", "dissolve", "blur_dissolve", "fast_dissolve", "exposure_flash", "cam_shake_soft")
@@ -1640,12 +1662,46 @@ def accent_shots(plan, style, marks, brief=None, tracks=None, treatment=None):
                 shot["effect"] = "slow_push" if i % 2 == 0 else "slow_pull"
             else:
                 shot["effect"] = "handheld_drift"
-        elif dur >= 1.5 and shot.get("effect", "none") == "none" and rig != "locked":
-            shot["effect"] = "handheld_drift"
+        elif dur >= 0.9 and shot.get("effect", "none") == "none" and rig != "locked":
+            if is_drop_cut and i:
+                shot["effect"] = "impact_shake"
+            elif rig == "beat_breathe" and energy >= 10:
+                shot["effect"] = "beat_breathe"
+            elif i and tr in {"dissolve", "fast_dissolve", "blur_dissolve", "whip_zoom_out", "match"}:
+                shot["effect"] = "zoom_settle"
+            else:
+                shot["effect"] = "handheld_drift"
         if shot.get("effect") in {"slow_push", "slow_pull"}:
             fxy = _incoming_focus_xy(shot, tracks)
             if fxy:
                 shot["focus_xy"] = fxy
+
+
+def _shot_inside_set_piece(shot, piece):
+    """True when shot['start'] falls inside the set piece's [start, end] window."""
+    if not isinstance(shot, dict) or not isinstance(piece, dict):
+        return False
+    start = piece.get("start")
+    end = piece.get("end")
+    if start is None:
+        start = piece.get("at_time")
+    if end is None:
+        end = piece.get("target_beat")
+    if start is None or end is None:
+        return False
+    try:
+        t0 = float(shot.get("start") or 0.0)
+        start_f = float(start)
+        end_f = float(end)
+    except (TypeError, ValueError):
+        return False
+    if end_f < start_f:
+        start_f, end_f = end_f, start_f
+    return start_f - 1e-6 <= t0 <= end_f + 1e-6
+
+
+def _quantize_time(seconds, fps=24.0):
+    return round(round(float(seconds) * float(fps)) / float(fps), 3)
 
 
 def _source_headroom(shot, tracks):
@@ -1659,6 +1715,74 @@ def _source_headroom(shot, tracks):
     seconds = float(track.get("seconds") or 0)
     limit = live_end(track.get("card") or {}, seconds) if track.get("card") else seconds
     return max(0.0, limit - float(excerpt.get("start") or 0))
+
+
+def _shot_source_need(shot, slot):
+    speed = shot.get("speed") or shot.get("velocity_curve")
+    if speed:
+        try:
+            return float(speed_source_seconds(speed, slot))
+        except (TypeError, ValueError, KeyError):
+            pass
+    excerpt = shot.get("excerpt") or {}
+    try:
+        return float(excerpt.get("dur") or slot)
+    except (TypeError, ValueError):
+        return float(slot)
+
+
+def _refresh_planned_speed(shot):
+    slot = max(0.05, float(shot.get("end") or 0.0) - float(shot.get("start") or 0.0))
+    excerpt = shot.get("excerpt") or {}
+    try:
+        src = float(excerpt.get("dur") or slot)
+    except (TypeError, ValueError):
+        src = slot
+    shot["planned_speed"] = round(src / slot, 4)
+
+
+def _track_available_seconds(track):
+    seconds = float((track or {}).get("seconds") or 0.0)
+    card = (track or {}).get("card") if isinstance((track or {}).get("card"), dict) else None
+    if card:
+        try:
+            return max(0.0, float(live_end(card, seconds)))
+        except (TypeError, ValueError):
+            return seconds
+    return seconds
+
+
+def _swap_shot_excerpt(shot, pick_tr, need):
+    """Replace a shot's clip and clear stale clip-specific fields."""
+    avail = _track_available_seconds(pick_tr)
+    src_dur = min(float(need), max(0.4, avail if avail > 0.0 else float(need)))
+    pick = window(pick_tr, 0.0, src_dur)
+    shot["excerpt"] = pick
+    card = pick_tr.get("card") if isinstance(pick_tr.get("card"), dict) else {}
+    if card.get("crop_rect"):
+        shot["crop_rect"] = list(card["crop_rect"])
+    else:
+        shot.pop("crop_rect", None)
+    shot.pop("transform", None)
+    shot.pop("composite", None)
+    shot.pop("clip_sim", None)
+    shot.pop("match_cut_score", None)
+    slot = max(0.05, float(need))
+    speed = shot.get("speed") or shot.get("velocity_curve")
+    need_src = _shot_source_need(shot, slot) if speed else src_dur
+    if src_dur + 0.04 < slot or (speed and need_src > avail + 0.04):
+        rate = max(0.35, min(4.0, src_dur / slot))
+        spec = {
+            "kind": "constant",
+            "rate": round(rate, 4),
+            "preset": "normal" if abs(rate - 1.0) < 0.02 else f"scale_{round(rate * 100)}",
+        }
+        shot["speed"] = spec
+        shot["velocity_curve"] = spec
+        shot["planned_speed"] = round(rate, 4)
+    else:
+        _refresh_planned_speed(shot)
+    return pick
 
 
 def _solve_apex_curve_for_shot(shot, slot, headroom, emotional, interp_enabled=False):
@@ -1735,6 +1859,7 @@ def assign_speed(plan, tracks, marks, style="flow", phrases=None, brief=None, tr
                 shot["speed"] = speed_spec("normal")
             else:
                 shot["speed"] = speed_spec(planned) if abs(planned - 1.0) >= 0.04 else speed_spec("normal")
+        velocity_mod.couple_plan_velocity(plan)
         return
 
     target_cap = max(1, round(len(plan) * 0.75))
@@ -1884,6 +2009,8 @@ def assign_speed(plan, tracks, marks, style="flow", phrases=None, brief=None, tr
         shot["speed"] = speed_spec("normal")
         last_preset = ""
 
+    velocity_mod.couple_plan_velocity(plan)
+
 
 def _label_presets(plan):
     for index, shot in enumerate(plan):
@@ -1940,7 +2067,13 @@ def _fallback_transition(choice, style, duration, counts, prev_tr, emotional=Fal
         "neon_leak": ("optical_flash", "rgb_split", "blur_dissolve"),
         "flash": ("optical_flash", "exposure_flash", "impact", "glitch"),
         "exposure_flash": ("optical_flash", "flash", "warm_leak", "dip_white"),
-        "impact": ("cam_shake_hard", "optical_flash", "exposure_flash", "glitch"),
+        "impact": ("impact_frame_bw", "cam_shake_hard", "optical_flash", "exposure_flash", "glitch"),
+        "fisheye_punch": ("lens_zoom", "whip_zoom_in", "cam_shake_hard", "optical_flash"),
+        "lens_zoom": ("fisheye_punch", "whip_zoom_in", "zoom_through", "fast_dissolve"),
+        "displace_warp": ("blur_dissolve", "whip_zoom_out", "fast_dissolve"),
+        "impact_frame_bw": ("impact_invert", "impact", "cam_shake_hit", "optical_flash"),
+        "impact_invert": ("impact_frame_bw", "rgb_split", "optical_flash"),
+        "breath_blackout": ("dip_black", "cam_shake_soft", "dissolve"),
         "glitch": ("glitch_tear", "rgb_split", "exposure_flash", "fast_dissolve"),
         "glitch_tear": ("rgb_split", "glitch", "fast_dissolve"),
         "rgb_split": ("glitch_tear", "glitch", "blur_dissolve", "fast_dissolve"),
@@ -2246,7 +2379,7 @@ def _pick_split_sync_composite(left_shot, right_shot, tracks, cur_ph, emotional,
 
 def dress(plan, beats, start, duration, flow=None, kicks=None, downbeats=None, style="flow",
           tracks=None, drops=None, brief=None, snares=None, risers=None, treatment=None, cuts=None,
-          interp_enabled=False):
+          interp_enabled=False, mattes=None, lyrics=None):
     """Keep true visual matches hard-cut; choreograph physics transitions, V2 composites, and continuous speed curves."""
     if style not in STYLE_LOOK:
         style = "flow"
@@ -2267,6 +2400,7 @@ def dress(plan, beats, start, duration, flow=None, kicks=None, downbeats=None, s
                      interp_enabled=interp_enabled)
         _label_presets(plan)
         accent_shots(plan, style, marks, brief=brief, tracks=tracks, treatment=treatment)
+        compositor_mod.apply_signature_set_pieces(plan, mattes, lyrics=lyrics, beats=beats)
         return plan
     peak = max(item.get("energy", 0) for item in marks) or 1
     hardest = max(marks, key=lambda item: (item.get("accent", 0), item.get("energy", 0)))
@@ -2405,10 +2539,29 @@ def dress(plan, beats, start, duration, flow=None, kicks=None, downbeats=None, s
                     local = "warm_leak" if prev_tr != "warm_leak" else "exposure_flash"
                 else:
                     local = _soften_transition(local, index=i)
-            elif has_planned and is_drop_cut and local == "cut":
+            elif has_planned and (is_drop_cut or float(mark.get("snare_strength") or 0.0) >= 0.65) and local in {"cut", "match"}:
                 look_name = str((treatment or {}).get("look") or "").lower()
-                cands = ("cam_shake_hard", "neon_leak", "optical_flash", "whip_zoom_in") if look_name == "cyberpunk_neon" else ("cam_shake_hard", "optical_flash", "whip_zoom_in", "glitch_tear")
+                cands = ("fisheye_punch", "impact_frame_bw", "cam_shake_hard", "neon_leak", "optical_flash", "whip_zoom_in", "rgb_split") if look_name == "cyberpunk_neon" else ("fisheye_punch", "impact_frame_bw", "cam_shake_hard", "optical_flash", "whip_zoom_in", "neon_leak", "rgb_split")
                 local = _pick_unused(cands, recent_heavy[-3:])
+            if (
+                has_planned and not emotional and style == "flow" and local == "match"
+                and len(recent_heavy) >= 2 and recent_heavy[-1] == "match" and recent_heavy[-2] == "match"
+            ):
+                clip_sim = shot.get("clip_sim")
+                montage = any(
+                    str(sp.get("kind") or "") == "motif_montage"
+                    and _shot_inside_set_piece(shot, sp)
+                    for sp in ((treatment or {}).get("set_pieces") or ())
+                    if isinstance(sp, dict)
+                )
+                verified_twin = False
+                try:
+                    verified_twin = clip_sim is not None and float(clip_sim) >= 0.78
+                except (TypeError, ValueError):
+                    verified_twin = False
+                if not (montage and verified_twin and float(mark.get("snare_strength") or 0.0) >= 0.50):
+                    dir_whip = speed_whip(left, right) or whip_name(left, right)
+                    local = _pick_unused((dir_whip, "whip_zoom_in", "cam_shake_hard", "blur_dissolve"), recent_heavy[-3:])
         else:
             local = pick_join(
                 style, left, right, mark, "",
@@ -2426,7 +2579,14 @@ def dress(plan, beats, start, duration, flow=None, kicks=None, downbeats=None, s
                     if emotional:
                         cands = ("cam_shake_soft", "neon_leak", "exposure_flash", "dissolve") if look_name == "cyberpunk_neon" else ("cam_shake_soft", "warm_leak", "exposure_flash", "dissolve")
                     else:
-                        cands = ("cam_shake_hard", "neon_leak", "optical_flash", "whip_zoom_in") if look_name == "cyberpunk_neon" else ("cam_shake_hard", "optical_flash", "whip_zoom_in", "glitch_tear")
+                        cands = ("fisheye_punch", "lens_zoom", "cam_shake_hard", "neon_leak", "optical_flash", "whip_zoom_in") if look_name == "cyberpunk_neon" else ("fisheye_punch", "impact_frame_bw", "cam_shake_hard", "optical_flash", "whip_zoom_in", "glitch_tear")
+                    local = _pick_unused(cands, recent_heavy[-3:])
+                elif (is_drop_cut or float(mark.get("snare_strength") or 0.0) >= 0.65) and local in {"match", "cut"}:
+                    look_name = str((treatment or {}).get("look") or "").lower()
+                    if emotional:
+                        cands = ("cam_shake_soft", "neon_leak", "exposure_flash", "dissolve") if look_name == "cyberpunk_neon" else ("cam_shake_soft", "warm_leak", "exposure_flash", "dissolve")
+                    else:
+                        cands = ("fisheye_punch", "impact_frame_bw", "cam_shake_hard", "neon_leak", "optical_flash", "whip_zoom_in", "rgb_split") if look_name == "cyberpunk_neon" else ("fisheye_punch", "impact_frame_bw", "cam_shake_hard", "optical_flash", "whip_zoom_in", "neon_leak", "rgb_split")
                     local = _pick_unused(cands, recent_heavy[-3:])
                 elif local == "match" and len(recent_heavy) >= 2 and recent_heavy[-1] == "match" and recent_heavy[-2] == "match":
                     # Keep flow cuts kinetic after 2 consecutive hard matches so edits stay varied and electric.
@@ -2446,6 +2606,12 @@ def dress(plan, beats, start, duration, flow=None, kicks=None, downbeats=None, s
                     local = "warm_leak" if prev_tr != "warm_leak" else "exposure_flash"
                 else:
                     local = _soften_transition(local, index=i)
+        if (not emotional) and style == "flow" and mark.get("in_breath"):
+            local = "breath_blackout"
+        elif local == "breath_blackout" and not mark.get("in_breath"):
+            local = "cut"
+        elif (not emotional) and local in {"cut", "match"} and background_gap(left, right) >= 48 and float(mark.get("accent") or 0.0) >= 0.55:
+            local = "displace_warp"
         choice = local
         shot["transition"] = "cut"
         # Try attaching a verified Phase 5 V2 composite on eligible non-match joins
@@ -2544,6 +2710,7 @@ def dress(plan, beats, start, duration, flow=None, kicks=None, downbeats=None, s
                  interp_enabled=interp_enabled)
     _label_presets(plan)
     accent_shots(plan, style, marks, brief=brief, tracks=tracks, treatment=treatment)
+    compositor_mod.apply_signature_set_pieces(plan, mattes, lyrics=lyrics, beats=beats)
     return plan
 
 
@@ -3113,6 +3280,100 @@ def polish_plan(plan, tracks, marks, phrases, brief=None, treatment=None, climax
                             shot["speed"] = curve
                             shot["velocity_curve"] = curve
                             changed = True
+            elif kind == "transition_monotony":
+                kinetic_pool = (
+                    "cam_shake_soft", "warm_leak", "exposure_flash", "blur_dissolve", "dissolve",
+                ) if emotional else (
+                    "cam_shake_hard", "whip_zoom_in", "optical_flash", "whip_left", "whip_right",
+                    "spin_cw", "rgb_split", "neon_leak", "blur_dissolve",
+                    "fisheye_punch", "displace_warp", "impact_frame_bw", "lens_zoom",
+                )
+                streak = 0
+                prev = None
+                for j in range(1, len(cand)):
+                    shot = cand[j]
+                    tr = str(shot.get("transition") or "cut")
+                    if tr in {"", "cut", "match"} and not shot.get("composite"):
+                        streak += 1
+                    else:
+                        streak = 0
+                    if shot.get("anchor"):
+                        prev = tr
+                        continue
+                    if streak >= 3 or (tr in {"", "cut", "match"} and (j % 2 == 0)):
+                        picked = kinetic_pool[j % len(kinetic_pool)]
+                        if picked == prev:
+                            picked = kinetic_pool[(j + 1) % len(kinetic_pool)]
+                        shot["transition"] = picked
+                        shot["preset"] = fusion_name(picked)
+                        used_trs.add(picked)
+                        changed = True
+                        streak = 0
+                        prev = picked
+                    else:
+                        prev = tr
+            elif kind == "excessive_clip_reuse":
+                counts = {}
+                for shot in cand:
+                    cid = (shot.get("excerpt") or {}).get("clip")
+                    counts[cid] = counts.get(cid, 0) + 1
+                used_now = {cid for cid, n in counts.items() if n}
+                unused = unused_ready(tracks, {cid: 1 for cid in used_now}) if tracks else []
+                for j, shot in enumerate(cand):
+                    if shot.get("anchor"):
+                        continue
+                    cid = (shot.get("excerpt") or {}).get("clip")
+                    if counts.get(cid, 0) < 3:
+                        continue
+                    if not unused:
+                        break
+                    need = max(0.45, float(shot.get("end", 0)) - float(shot.get("start", 0)))
+                    pick_tr = unused.pop(0)
+                    pick = _swap_shot_excerpt(shot, pick_tr, need)
+                    shot["transition"] = "cut" if j == 0 else shot.get("transition") or "cut"
+                    counts[cid] = counts.get(cid, 1) - 1
+                    counts[pick["clip"]] = counts.get(pick["clip"], 0) + 1
+                    changed = True
+            elif kind in {"rhythm_collapse", "off_beat_cut"} and marks:
+                target_times = []
+                for mark in marks:
+                    try:
+                        target_times.append(float(mark["t"]))
+                    except (TypeError, ValueError, KeyError):
+                        continue
+                target_times.sort()
+                if target_times and len(cand) >= 2:
+                    for j in range(1, len(cand)):
+                        if cand[j].get("anchor") or cand[j - 1].get("anchor"):
+                            continue
+                        cut_t = float(cand[j].get("start") or 0.0)
+                        nearest = min(target_times, key=lambda t: abs(t - cut_t))
+                        err = abs(nearest - cut_t)
+                        prev_start = float(cand[j - 1].get("start") or 0.0)
+                        next_end = float(cand[j].get("end") or nearest + 0.4)
+                        prev_slot = max(0.05, cut_t - prev_start)
+                        cur_slot = max(0.05, next_end - cut_t)
+                        snap_limit = min(0.28, max(0.12, 0.45 * min(prev_slot, cur_slot)))
+                        if err <= 0.001 or err > snap_limit:
+                            continue
+                        nearest = _quantize_time(nearest)
+                        if nearest - prev_start < 0.40 or next_end - nearest < 0.40:
+                            continue
+                        prev_new_slot = nearest - prev_start
+                        cur_new_slot = next_end - nearest
+                        prev_need = _shot_source_need(cand[j - 1], prev_new_slot)
+                        cur_need = _shot_source_need(cand[j], cur_new_slot)
+                        prev_room = _source_headroom(cand[j - 1], tracks)
+                        cur_room = _source_headroom(cand[j], tracks)
+                        if prev_room is not None and prev_need > prev_room + 0.04:
+                            continue
+                        if cur_room is not None and cur_need > cur_room + 0.04:
+                            continue
+                        cand[j - 1]["end"] = nearest
+                        cand[j]["start"] = nearest
+                        _refresh_planned_speed(cand[j - 1])
+                        _refresh_planned_speed(cand[j])
+                        changed = True
             elif kind == "off_beat_apex" and 0 <= idx < len(cand):
                 shot = cand[idx]
                 if shot.get("anchor") and isinstance(climax, dict) and climax.get("peak_at") is not None:
@@ -3206,6 +3467,9 @@ def cut_record(plan, planner, director, phrases=None, brief=None, climax=None,
             "match_cut_score": shot.get("match_cut_score"),
             "shared_motifs": list(shot.get("shared_motifs") or ()),
             "composite": comp,
+            "behind_subject_text": shot.get("behind_subject_text"),
+            "parallax_cutout": shot.get("parallax_cutout"),
+            "cutout_carry_transition": shot.get("cutout_carry_transition"),
             "transform": shot.get("transform"),
             "transform_lift": shot.get("transform_lift"),
             "action_type": shot.get("action_type") or "",
@@ -3426,14 +3690,33 @@ def direct(ffmpeg, clips, beats, duration=60, start=0, work=None, kicks=None, do
     plan, score_before, score_after = polish_plan(
         plan, tracks, marks, phrases, brief=brief, treatment=treatment, climax=climax, max_iters=2,
     )
+    mattes = compositor_mod.load_matte_index(work)
+    lyric_pack = None
+    if mattes:
+        from .lyrics import load_lyrics_from_work
+        lyric_pack = load_lyrics_from_work(work)
+        compositor_mod.apply_signature_set_pieces(plan, mattes, lyrics=lyric_pack, beats=beats)
+    try:
+        from . import judge as judge_mod
+        join_audit = judge_mod.run_pre_render_join_audit(
+            ffmpeg, clips, plan, work, enabled=bool(use_model),
+        )
+    except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
+        join_audit = {"skipped": True, "reason": "audit_error", "joins": []}
     resolved_look = treatment.get("look") or STYLE_LOOK.get(style, "ember")
-    resolved_framing = treatment.get("framing") or "full"
+    resolved_framing = treatment.get("framing") or "dynamic"
     record = cut_record(
         plan, "beam", source, phrases=phrases, brief=brief, climax=climax,
         treatment=treatment, score_before=score_before, score_after=score_after,
         look=resolved_look, framing=resolved_framing, fx_intensity=fx_intensity,
     )
     record.update({"style": style, "note": note, "start": start, "duration": duration, "error": error})
+    if join_audit:
+        record["join_audit"] = {
+            "skipped": bool(join_audit.get("skipped")),
+            "reason": join_audit.get("reason") or "",
+            "sheet": join_audit.get("sheet") or "",
+        }
     work.mkdir(parents=True, exist_ok=True)
     (work / "cuts.json").write_text(json.dumps(record, indent=2), encoding="utf-8")
     joins = review_joins(ffmpeg, clips, plan, work / "joins", tracks) if save_joins else []

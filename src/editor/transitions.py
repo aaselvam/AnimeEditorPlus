@@ -77,6 +77,13 @@ BRIDGE_SPECS = {
     "swoosh_right": _spec(5, "swoosh", "overlap", "Edge Wipe", None),
     "swoosh_up": _spec(5, "swoosh", "overlap", "Edge Wipe", None),
     "swoosh_down": _spec(5, "swoosh", "overlap", "Edge Wipe", None),
+    # Phase 3 optical AMV primitives
+    "fisheye_punch": _spec(6, "lens", "overlap", "Cross Dissolve", None),
+    "lens_zoom": _spec(6, "lens", "overlap", "Cross Dissolve", None),
+    "displace_warp": _spec(6, "displace", "overlap", "Cross Dissolve", None),
+    "impact_frame_bw": _spec(2, "impact_frame", "butt", "Cross Dissolve", "bright"),
+    "impact_invert": _spec(2, "impact_frame", "butt", "Cross Dissolve", "bright"),
+    "breath_blackout": _spec(4, "blackout", "butt", "Dip to Color Dissolve", None),
 }
 
 _NON_BRIDGE = frozenset((None, "", "cut", "match"))
@@ -112,17 +119,22 @@ def _even_floor(val):
     return n - (n & 1)
 
 
-def _clamp_anchor(anchor_xy):
-    """Clamp normalized (cx, cy) transition anchor safely inside [0.18, 0.82]."""
+def _clamp_anchor(anchor_xy, lo=0.18, hi=0.82):
+    """Clamp normalized (cx, cy) transition anchor safely inside [lo, hi]."""
     if isinstance(anchor_xy, (list, tuple)) and len(anchor_xy) == 2:
         try:
             cx = float(anchor_xy[0])
             cy = float(anchor_xy[1])
             if math.isfinite(cx) and math.isfinite(cy):
-                return (max(0.18, min(0.82, cx)), max(0.18, min(0.82, cy)))
+                return (max(lo, min(hi, cx)), max(lo, min(hi, cy)))
         except (TypeError, ValueError):
             pass
     return (0.5, 0.5)
+
+
+def _clamp_lens_anchor(anchor_xy):
+    """Keep lens punch anchors inside [0.15, 0.85] so off-center hits stay usable."""
+    return _clamp_anchor(anchor_xy, lo=0.15, hi=0.85)
 
 
 def is_bridge_transition(name):
@@ -273,6 +285,25 @@ def overscan_bounds(name, width=DEFAULT_WIDTH, height=DEFAULT_HEIGHT):
         pad_x = _even(max_dx + 6.0) if max_dx else 0
         return {"os_w": w + 2 * pad_x, "os_h": h, "max_dx": max_dx, "max_dy": 0, "max_deg": 0.0}
 
+    if kind == "lens":
+        # Barrel/pincushion punch needs mirrored overscan so corners never go black.
+        # Positive pincushion (lens_zoom) at anchors in [0.15, 0.85] needs extra pad.
+        frac = 0.28 if name == "lens_zoom" else 0.18
+        pad_x = _even(w * frac)
+        pad_y = _even(h * frac)
+        return {"os_w": w + 2 * pad_x, "os_h": h + 2 * pad_y, "max_dx": 0, "max_dy": 0, "max_deg": 0.0}
+
+    if kind == "displace":
+        pad_x = _even(max(32.0, w * 0.06))
+        pad_y = _even(max(24.0, h * 0.06))
+        return {
+            "os_w": w + 2 * pad_x,
+            "os_h": h + 2 * pad_y,
+            "max_dx": pad_x,
+            "max_dy": pad_y,
+            "max_deg": 0.0,
+        }
+
     if kind in ("slide", "swoosh"):
         # Subtle parallax drift on outgoing clip underneath incoming slide.
         if name.endswith(("left", "right")):
@@ -326,12 +357,64 @@ def _mirror_pad_chains(in_lbl, out_lbl, pad_x, pad_y, width, height, tag):
     return chains
 
 
+def _peak_blur_sigma(peak_blur, default=32.0):
+    """Clamp an optional kinetic peak-blur sigma, defaulting to the whip look."""
+    if peak_blur is None:
+        return float(default)
+    try:
+        value = float(peak_blur)
+    except (TypeError, ValueError):
+        return float(default)
+    if not math.isfinite(value):
+        return float(default)
+    return max(8.0, min(32.0, value))
+
+
 def _gblur_axis(axis, sigma, first, last):
+    """Strictly 1-axis anisotropic blur. Orthogonal sigma stays at 0.5, never circular."""
+    sig = max(0.50, float(sigma))
     if axis == "x":
-        return f"gblur=sigma={sigma:.2f}:sigmaV=0:enable='between(n,{first},{last})'"
+        return f"gblur=sigma={sig:.2f}:sigmaV=0.50:enable='between(n,{first},{last})'"
     if axis == "y":
-        return f"gblur=sigma=0.01:sigmaV={sigma:.2f}:enable='between(n,{first},{last})'"
-    return f"gblur=sigma={sigma:.2f}:enable='between(n,{first},{last})'"
+        return f"gblur=sigma=0.50:sigmaV={sig:.2f}:enable='between(n,{first},{last})'"
+    return f"gblur=sigma={sig:.2f}:enable='between(n,{first},{last})'"
+
+
+def _tmix_trail(total):
+    """Micro-frame trail that preserves exact output frame count."""
+    n = max(2, int(total))
+    return (
+        f"tpad=stop_mode=clone:stop=2,"
+        f"tmix=frames=3:weights='1 2 1',"
+        f"trim=end_frame={n},setpts=PTS-STARTPTS"
+    )
+
+
+def _radial_zoom_streak_chains(src_lbl, out_lbl, w, h, cx, cy, first, last, tag):
+    """Blend 3 concentrically scaled copies [1.00, 1.04, 1.08] on peak cut frames."""
+    z1_w = _even(w * 1.04)
+    z1_h = _even(h * 1.04)
+    z2_w = _even(w * 1.08)
+    z2_h = _even(h * 1.08)
+    x1 = max(0, int(round((z1_w - w) * cx)) & ~1)
+    y1 = max(0, int(round((z1_h - h) * cy)) & ~1)
+    x2 = max(0, int(round((z2_w - w) * cx)) & ~1)
+    y2 = max(0, int(round((z2_h - h) * cy)) & ~1)
+    x1 = min(x1, max(0, z1_w - w))
+    y1 = min(y1, max(0, z1_h - h))
+    x2 = min(x2, max(0, z2_w - w))
+    y2 = min(y2, max(0, z2_h - h))
+    return [
+        f"[{src_lbl}]split=4[{tag}_base][{tag}_z0][{tag}_z1][{tag}_z2]",
+        f"[{tag}_z1]scale={z1_w}:{z1_h},crop={w}:{h}:{x1}:{y1},setsar=1[{tag}_c1]",
+        f"[{tag}_z2]scale={z2_w}:{z2_h},crop={w}:{h}:{x2}:{y2},setsar=1[{tag}_c2]",
+        f"[{tag}_z0][{tag}_c1]blend=all_mode=average:all_opacity=0.55[{tag}_m1]",
+        f"[{tag}_m1][{tag}_c2]blend=all_mode=average:all_opacity=0.40[{tag}_st]",
+        (
+            f"[{tag}_base][{tag}_st]overlay=x=0:y=0:eof_action=pass:shortest=1:format=auto:"
+            f"enable='between(n,{first},{last})',format=yuv420p[{out_lbl}]"
+        ),
+    ]
 
 
 def _build_shake(name, a_frames, b_frames, fps, w, h):
@@ -401,7 +484,7 @@ def _build_shake(name, a_frames, b_frames, fps, w, h):
     return ";".join(chains)
 
 
-def _build_whip(name, total, fps, w, h):
+def _build_whip(name, total, fps, w, h, peak_blur=None):
     bounds = overscan_bounds(name, w, h)
     pad_x = (bounds["os_w"] - w) // 2
     pad_y = (bounds["os_h"] - h) // 2
@@ -435,17 +518,22 @@ def _build_whip(name, total, fps, w, h):
         by_expr = f"clip({pad_y}-{sign * shift}*pow(max(0,1-max(0,n-{lead_b})/{denom_b:.2f}),2.2),0,{2 * pad_y})"
         axis = "y"
 
-    # Stepped directional motion blur rising into cut and decaying out.
+    # Stepped 1-axis anisotropic blur + micro-frame trail along the motion vector.
+    peak_sig = _peak_blur_sigma(peak_blur, default=32.0)
+    shoulder_sig = min(14.0, peak_sig)
+    a_peak0 = max(0, half - 1)
     a_blur = [
-        _gblur_axis(axis, 14.0, max(0, half - 2), max(0, half - 2)),
-        _gblur_axis(axis, 34.0, max(0, half - 1), total - 1),
+        _gblur_axis(axis, shoulder_sig, max(0, half - 2), max(0, half - 2)),
+        _gblur_axis(axis, peak_sig, a_peak0, total - 1),
+        _tmix_trail(total),
     ]
     b_blur = [
-        _gblur_axis(axis, 34.0, 0, half),
-        _gblur_axis(axis, 14.0, min(total - 1, half + 1), min(total - 1, half + 1)),
+        _gblur_axis(axis, peak_sig, 0, half),
+        _tmix_trail(total),
+        _gblur_axis(axis, shoulder_sig, min(total - 1, half + 1), min(total - 1, half + 1)),
     ]
     if total - 1 <= half + 1:
-        b_blur = [_gblur_axis(axis, 32.0, 0, half)]
+        b_blur = [_gblur_axis(axis, peak_sig, 0, half), _tmix_trail(total)]
 
     chains.append(f"[a_mp]crop=w={w}:h={h}:x='{ax_expr}':y='{ay_expr}',{','.join(a_blur)},format=yuv420p[a_fx]")
     chains.append(
@@ -473,13 +561,18 @@ def _build_whip_zoom(name, total, fps, w, h, anchor_xy=None):
     chains = [_norm_chain("0:v", "an", total, fps, w, h),
               _norm_chain("1:v", "bn", total, fps, w, h)]
 
+    peak_a0 = max(0, half - 1)
+    peak_a1 = total - 1
+    peak_b0 = 0
+    peak_b1 = min(total - 1, half + 1)
+    use_radial = name in ("whip_zoom_in", "whip_zoom_out", "zoom_through")
     a_blur = [
-        _gblur_axis("xy", 10.0, max(0, half - 2), max(0, half - 2)),
-        _gblur_axis("xy", 24.0, max(0, half - 1), total - 1),
+        _gblur_axis("xy", 8.0, max(0, half - 2), max(0, half - 2)),
+        _gblur_axis("xy", 16.0, peak_a0, peak_a1),
     ]
     b_blur = [
-        _gblur_axis("xy", 24.0, 0, half),
-        _gblur_axis("xy", 10.0, min(total - 1, half + 1), min(total - 1, half + 1)),
+        _gblur_axis("xy", 16.0, peak_b0, half),
+        _gblur_axis("xy", 8.0, min(total - 1, half + 1), min(total - 1, half + 1)),
     ]
 
     if name in ("whip_zoom_in", "zoom_through"):
@@ -490,7 +583,7 @@ def _build_whip_zoom(name, total, fps, w, h, anchor_xy=None):
             f"[an]zoompan=z='1+0.75*pow(min(1,on/{denom_a:.2f}),2.2)':"
             f"x='{ax_expr}':y='{ay_expr}':d=1:s={w}x{h}:fps={fps},"
             f"setsar=1,settb=1/{fps},setpts=PTS-STARTPTS,"
-            f"{','.join(a_blur)},format=yuv420p[a_fx]"
+            f"{','.join(a_blur)},format=yuv420p[a_z]"
         )
         chains.extend(_mirror_pad_chains("bn", "b_mp", pad_x, pad_y, w, h, "bzm"))
         z_start = round(base_scale * 0.68, 4)
@@ -510,7 +603,7 @@ def _build_whip_zoom(name, total, fps, w, h, anchor_xy=None):
             f"[b_mp]zoompan=z='{z_start}+{z_delta}*(1-{decay_b})':"
             f"x='{bx_expr}':y='{by_expr}':d=1:s={w}x{h}:fps={fps},"
             f"setsar=1,settb=1/{fps},setpts=PTS-STARTPTS,"
-            f"{','.join(b_blur)},format=yuva420p,fade=t=in:st={st_s:.5f}:d={dur_s:.5f}:alpha=1[b_fx]"
+            f"{','.join(b_blur)},format=yuv420p[b_z]"
         )
     elif name == "whip_zoom_out":
         # A expo-zooms OUT 1.00 -> 0.65 (mirrored canvas); B pulls OUT 1.65 -> 1.00.
@@ -521,13 +614,13 @@ def _build_whip_zoom(name, total, fps, w, h, anchor_xy=None):
             f"[a_mp]zoompan=z='{z_a0}-{z_ad}*pow(min(1,on/{denom_a:.2f}),2.2)':"
             f"x='iw/2-iw/zoom/2':y='ih/2-ih/zoom/2':d=1:s={w}x{h}:fps={fps},"
             f"setsar=1,settb=1/{fps},setpts=PTS-STARTPTS,"
-            f"{','.join(a_blur)},format=yuv420p[a_fx]"
+            f"{','.join(a_blur)},format=yuv420p[a_z]"
         )
         chains.append(
             f"[bn]zoompan=z='1+0.65*pow(max(0,1-max(0,on-{lead_b})/{denom_b:.2f}),2.4)':"
             f"x='iw/2-iw/zoom/2':y='ih/2-ih/zoom/2':d=1:s={w}x{h}:fps={fps},"
             f"setsar=1,settb=1/{fps},setpts=PTS-STARTPTS,"
-            f"{','.join(b_blur)},format=yuva420p,fade=t=in:st={st_s:.5f}:d={dur_s:.5f}:alpha=1[b_fx]"
+            f"{','.join(b_blur)},format=yuv420p[b_z]"
         )
     else:
         # "zoom": punch zoom-in (1.0 -> 1.60) settling into 1.55 -> 1.00.
@@ -535,13 +628,25 @@ def _build_whip_zoom(name, total, fps, w, h, anchor_xy=None):
             f"[an]zoompan=z='1+0.60*pow(min(1,on/{denom_a:.2f}),2.2)':"
             f"x='iw/2-iw/zoom/2':y='ih/2-ih/zoom/2':d=1:s={w}x{h}:fps={fps},"
             f"setsar=1,settb=1/{fps},setpts=PTS-STARTPTS,"
-            f"{','.join(a_blur)},format=yuv420p[a_fx]"
+            f"{','.join(a_blur)},format=yuv420p[a_z]"
         )
         chains.append(
             f"[bn]zoompan=z='1+0.55*pow(max(0,1-max(0,on-{lead_b})/{denom_b:.2f}),2.4)':"
             f"x='iw/2-iw/zoom/2':y='ih/2-ih/zoom/2':d=1:s={w}x{h}:fps={fps},"
             f"setsar=1,settb=1/{fps},setpts=PTS-STARTPTS,"
-            f"{','.join(b_blur)},format=yuva420p,fade=t=in:st={st_s:.5f}:d={dur_s:.5f}:alpha=1[b_fx]"
+            f"{','.join(b_blur)},format=yuv420p[b_z]"
+        )
+
+    if use_radial:
+        chains.extend(_radial_zoom_streak_chains("a_z", "a_fx", w, h, cx, cy, peak_a0, peak_a1, "arz"))
+        chains.extend(_radial_zoom_streak_chains("b_z", "b_st", w, h, cx, cy, peak_b0, peak_b1, "brz"))
+        chains.append(
+            f"[b_st]format=yuva420p,fade=t=in:st={st_s:.5f}:d={dur_s:.5f}:alpha=1[b_fx]"
+        )
+    else:
+        chains.append("[a_z]null[a_fx]")
+        chains.append(
+            f"[b_z]format=yuva420p,fade=t=in:st={st_s:.5f}:d={dur_s:.5f}:alpha=1[b_fx]"
         )
 
     chains.append("[a_fx][b_fx]overlay=x=0:y=0:eof_action=pass:shortest=1:format=auto,format=yuv420p[out]")
@@ -835,8 +940,149 @@ def _build_glow_match(total, fps, w, h, anchor_xy=None):
     ])
 
 
+def _lens_k_expr(name, total, fps):
+    """Peak barrel (fisheye) or pincushion (lens_zoom) on the cut, easing in/out."""
+    peak = -0.28 if name == "fisheye_punch" else 0.22
+    k2 = -0.08 if name == "fisheye_punch" else 0.06
+    half = max(1, total // 2)
+    # Hold peak across the 2-frame cut window.
+    return peak, k2, half
+
+
+def _build_lens(name, total, fps, w, h, anchor_xy=None):
+    cx, cy = _clamp_lens_anchor(anchor_xy)
+    bounds = overscan_bounds(name, w, h)
+    pad_x = (bounds["os_w"] - w) // 2
+    pad_y = (bounds["os_h"] - h) // 2
+    peak, k2, half = _lens_k_expr(name, total, fps)
+    os_w, os_h = bounds["os_w"], bounds["os_h"]
+    cx_os = (pad_x + cx * w) / float(os_w)
+    cy_os = (pad_y + cy * h) / float(os_h)
+    st_s = max(0.0, ((half - 1.0) if (total % 2 == 1) else (half - 1.5)) / float(fps))
+    dur_s = max(1.0 / float(fps), 2.0 / float(fps))
+    # Punch hardest on the 3 peak cut frames; milder on the shoulders.
+    a_k = (
+        f"lenscorrection=cx={cx_os:.4f}:cy={cy_os:.4f}:k1={peak * 0.45:.3f}:k2={k2 * 0.45:.3f}:"
+        f"i=bilinear:fc=black:enable='between(n,{max(0, half - 2)},{max(0, half - 2)})',"
+        f"lenscorrection=cx={cx_os:.4f}:cy={cy_os:.4f}:k1={peak:.3f}:k2={k2:.3f}:"
+        f"i=bilinear:fc=black:enable='between(n,{max(0, half - 1)},{total - 1})'"
+    )
+    b_k = (
+        f"lenscorrection=cx={cx_os:.4f}:cy={cy_os:.4f}:k1={peak:.3f}:k2={k2:.3f}:"
+        f"i=bilinear:fc=black:enable='between(n,0,{half})',"
+        f"lenscorrection=cx={cx_os:.4f}:cy={cy_os:.4f}:k1={peak * 0.45:.3f}:k2={k2 * 0.45:.3f}:"
+        f"i=bilinear:fc=black:enable='between(n,{min(total - 1, half + 1)},{min(total - 1, half + 1)})'"
+    )
+    zoom_a = ""
+    zoom_b = ""
+    if name == "lens_zoom":
+        denom_a = max(1.0, half + 0.5)
+        denom_b = max(1.0, total - half + 0.5)
+        lead_b = max(0, half - 1)
+        zoom_a = (
+            f",zoompan=z='1+0.18*pow(min(1,on/{denom_a:.2f}),2.0)':"
+            f"x='iw/2-iw/zoom/2':y='ih/2-ih/zoom/2':d=1:s={w}x{h}:fps={fps},"
+            f"setsar=1,settb=1/{fps},setpts=PTS-STARTPTS"
+        )
+        zoom_b = (
+            f",zoompan=z='1+0.18*pow(max(0,1-max(0,on-{lead_b})/{denom_b:.2f}),2.0)':"
+            f"x='iw/2-iw/zoom/2':y='ih/2-ih/zoom/2':d=1:s={w}x{h}:fps={fps},"
+            f"setsar=1,settb=1/{fps},setpts=PTS-STARTPTS"
+        )
+
+    chains = [_norm_chain("0:v", "an", total, fps, w, h),
+              _norm_chain("1:v", "bn", total, fps, w, h)]
+    chains.extend(_mirror_pad_chains("an", "a_mp", pad_x, pad_y, w, h, "aln"))
+    chains.extend(_mirror_pad_chains("bn", "b_mp", pad_x, pad_y, w, h, "bln"))
+    chains.append(
+        f"[a_mp]{a_k},crop={w}:{h}:{pad_x}:{pad_y},setsar=1{zoom_a},format=yuv420p[a_fx]"
+    )
+    chains.append(
+        f"[b_mp]{b_k},crop={w}:{h}:{pad_x}:{pad_y},setsar=1{zoom_b},"
+        f"format=yuva420p,fade=t=in:st={st_s:.5f}:d={dur_s:.5f}:alpha=1[b_fx]"
+    )
+    chains.append("[a_fx][b_fx]overlay=x=0:y=0:eof_action=pass:shortest=1:format=auto,format=yuv420p[out]")
+    return ";".join(chains)
+
+
+def _build_displace(total, fps, w, h):
+    bounds = overscan_bounds("displace_warp", w, h)
+    pad_x = (bounds["os_w"] - w) // 2
+    pad_y = (bounds["os_h"] - h) // 2
+    os_w, os_h = bounds["os_w"], bounds["os_h"]
+    half = max(1, total // 2)
+    st_s = max(0.0, ((half - 1.0) if (total % 2 == 1) else (half - 1.5)) / float(fps))
+    dur_s = max(1.0 / float(fps), 2.0 / float(fps))
+    src_d = (total / float(fps)) + 0.25
+    amp = 28.0
+
+    chains = [_norm_chain("0:v", "an", total, fps, w, h),
+              _norm_chain("1:v", "bn", total, fps, w, h)]
+    chains.extend(_mirror_pad_chains("an", "a_mp", pad_x, pad_y, w, h, "adw"))
+    chains.extend(_mirror_pad_chains("bn", "b_mp", pad_x, pad_y, w, h, "bdw"))
+    chains.extend([
+        (
+            f"color=c=gray:s={os_w}x{os_h}:r={fps}:d={src_d:.4f},format=gray,"
+            f"geq=lum='128+{amp:.1f}*sin(2*PI*Y/{os_h}*3.0+N*0.55)',"
+            f"trim=end_frame={total},setpts=PTS-STARTPTS,split=2[a_xmap][b_xmap]"
+        ),
+        (
+            f"color=c=gray:s={os_w}x{os_h}:r={fps}:d={src_d:.4f},format=gray,"
+            f"geq=lum='128+{amp:.1f}*sin(2*PI*X/{os_w}*2.4+N*0.48)',"
+            f"trim=end_frame={total},setpts=PTS-STARTPTS,split=2[a_ymap][b_ymap]"
+        ),
+    ])
+    chains.append("[a_mp][a_xmap][a_ymap]displace=edge=mirror,format=yuv420p[a_wp]")
+    chains.append("[b_mp][b_xmap][b_ymap]displace=edge=mirror,format=yuv420p[b_wp]")
+    chains.append(f"[a_wp]crop={w}:{h}:{pad_x}:{pad_y},setsar=1,format=yuv420p[a_fx]")
+    chains.append(
+        f"[b_wp]crop={w}:{h}:{pad_x}:{pad_y},setsar=1,"
+        f"format=yuva420p,fade=t=in:st={st_s:.5f}:d={dur_s:.5f}:alpha=1[b_fx]"
+    )
+    chains.append("[a_fx][b_fx]overlay=x=0:y=0:eof_action=pass:shortest=1:format=auto,format=yuv420p[out]")
+    return ";".join(chains)
+
+
+def _impact_vf(name):
+    if name == "impact_invert":
+        return (
+            "lutrgb=r=negval:g=negval:b=negval,"
+            "eq=contrast=1.55:brightness=0.02:saturation=1.10"
+        )
+    return (
+        "hue=s=0,eq=contrast=1.92:brightness=0.03,"
+        "lutrgb=r='if(gt(val,138),min(255,val*1.12),val*0.42)':"
+        "g='if(gt(val,138),min(255,val*1.12),val*0.42)':"
+        "b='if(gt(val,138),min(255,val*1.12),val*0.42)'"
+    )
+
+
+def _build_impact_frame(name, a_frames, b_frames, fps, w, h):
+    vf = _impact_vf(name)
+    chains = [
+        _norm_chain("0:v", "an", a_frames, fps, w, h),
+        _norm_chain("1:v", "bn", b_frames, fps, w, h),
+        f"[an]{vf},format=yuv420p[a_fx]",
+        f"[bn]{vf},format=yuv420p[b_fx]",
+        "[a_fx][b_fx]concat=n=2:v=1:a=0,format=yuv420p[out]",
+    ]
+    return ";".join(chains)
+
+
+def _build_breath_blackout(a_frames, b_frames, fps, w, h):
+    # Consume both inputs so the graph contract stays valid, then paint pitch black.
+    chains = [
+        _norm_chain("0:v", "an", a_frames, fps, w, h),
+        _norm_chain("1:v", "bn", b_frames, fps, w, h),
+        "[an][bn]concat=n=2:v=1:a=0,"
+        f"drawbox=x=0:y=0:w={w}:h={h}:color=black:t=fill,format=yuv420p[out]",
+    ]
+    return ";".join(chains)
+
+
 def build_bridge_graph(name, overlap_frames=None, fps=DEFAULT_FPS,
-                       width=DEFAULT_WIDTH, height=DEFAULT_HEIGHT, anchor_xy=None):
+                       width=DEFAULT_WIDTH, height=DEFAULT_HEIGHT, anchor_xy=None,
+                       peak_blur=None):
     """Build an FFmpeg ``filter_complex`` graph taking ``[0:v]`` and ``[1:v]`` to ``[out]``.
 
     Frame contract (see :func:`split_frames`):
@@ -857,7 +1103,7 @@ def build_bridge_graph(name, overlap_frames=None, fps=DEFAULT_FPS,
     if kind == "shake":
         return _build_shake(name, a_frames, b_frames, fps, w, h)
     if kind == "whip":
-        return _build_whip(name, out_frames, fps, w, h)
+        return _build_whip(name, out_frames, fps, w, h, peak_blur=peak_blur)
     if kind == "whip_zoom":
         return _build_whip_zoom(name, out_frames, fps, w, h, anchor_xy=anchor_xy)
     if kind == "glow_match":
@@ -874,6 +1120,14 @@ def build_bridge_graph(name, overlap_frames=None, fps=DEFAULT_FPS,
         return _build_dip(name, out_frames, fps, w, h)
     if kind in ("slide", "swoosh"):
         return _build_slide(name, out_frames, fps, w, h)
+    if kind == "lens":
+        return _build_lens(name, out_frames, fps, w, h, anchor_xy=anchor_xy)
+    if kind == "displace":
+        return _build_displace(out_frames, fps, w, h)
+    if kind == "impact_frame":
+        return _build_impact_frame(name, a_frames, b_frames, fps, w, h)
+    if kind == "blackout":
+        return _build_breath_blackout(a_frames, b_frames, fps, w, h)
     raise ValueError(f"Unsupported transition kind {kind!r} for {name!r}")
 
 
@@ -882,7 +1136,7 @@ bridge_filtergraph = build_bridge_graph
 
 def render_bridge(run_fn, shot_a_path, shot_b_path, name, overlap_frames, dest, enc_args,
                   fps=DEFAULT_FPS, width=DEFAULT_WIDTH, height=DEFAULT_HEIGHT,
-                  a_start_frame=None, b_start_frame=0, anchor_xy=None):
+                  a_start_frame=None, b_start_frame=0, anchor_xy=None, peak_blur=None):
     """Render a tiny micro-bridge clip between ``shot_a_path`` and ``shot_b_path``.
 
     Pass explicit ``a_start_frame`` (and ``b_start_frame``) for guaranteed
@@ -891,7 +1145,8 @@ def render_bridge(run_fn, shot_a_path, shot_b_path, name, overlap_frames, dest, 
     """
     mode, a_frames, b_frames, out_frames = split_frames(name, overlap_frames)
     graph = build_bridge_graph(
-        name, out_frames, fps=fps, width=width, height=height, anchor_xy=anchor_xy
+        name, out_frames, fps=fps, width=width, height=height, anchor_xy=anchor_xy,
+        peak_blur=peak_blur,
     )
 
     if a_start_frame is None:

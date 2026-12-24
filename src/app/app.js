@@ -1413,6 +1413,7 @@ $("generate").onclick = () => {
                      framing: ($("framing") && $("framing").value) || "auto",
                      fx_intensity: ($("fxIntensity") && $("fxIntensity").value) || "balanced",
                      interp: ($("interp") && $("interp").value) || "off",
+                     sfx_mode: ($("sfxMode") && $("sfxMode").value) || "auto",
                      direction: ($("direction") && $("direction").value || "").trim(), track: track.id,
                      markers: userCuts.slice(),
                      clips: Object.fromEntries(selected.map(c => [c.id, c.motion]))};

@@ -165,7 +165,7 @@ def clip_tags(root, entry):
             data = json.loads(sidecar.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             return []
-        if data.get("model") == "clip-vit-b-32":
+        if data.get("model") in ("clip-vit-b-32", "ViT-B-32/openai", "ViT-B-16/openai", "ViT-L-14/openai"):
             return []
         return _tag_values(data.get("tags"))
     return []

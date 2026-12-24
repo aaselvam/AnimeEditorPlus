@@ -234,5 +234,134 @@ class InterpolatePipelineIntegrationTest(unittest.TestCase):
             self.assertIn("<effectid>timeremap</effectid>", text)
 
 
+class InterpolateDedupTest(unittest.TestCase):
+    def test_dedup_segment_frames_collapses_runs_and_flags_static_holds(self):
+        sz = interpolate.eye.SCALE_W * interpolate.eye.SCALE_H
+        lum_a = bytes([20] * sz)
+        lum_b = bytes([110] * sz)
+        lum_c = bytes([210] * sz)
+        lum_h = bytes([60] * sz)
+
+        # [A, A, B, B, C, C, C] -> [(A, 2), (B, 2), (C, 3)]
+        frames = [Path(f"f{i}.jpg") for i in range(7)]
+        lumas = [lum_a, lum_a, lum_b, lum_b, lum_c, lum_c, lum_c]
+        groups = interpolate.dedup_segment_frames(frames, lumas, threshold=2.2, max_interp_run=6)
+        self.assertEqual([(g.frame, g.run) for g in groups], [(frames[0], 2), (frames[2], 2), (frames[4], 3)])
+        self.assertTrue(all(not g.is_hold for g in groups))
+        self.assertEqual(sum(g.run for g in groups), len(frames))
+
+        # Static hold (> 6 frames) is flagged is_hold=True while <= 6 is not.
+        hold_frames = [Path(f"h{i}.jpg") for i in range(15)]
+        hold_lumas = [lum_h] * 7 + [lum_a] * 6 + [lum_b] * 2
+        hold_groups = interpolate.dedup_segment_frames(hold_frames, hold_lumas, threshold=2.2, max_interp_run=6)
+        self.assertEqual([(g.frame, g.run, g.is_hold) for g in hold_groups], [
+            (hold_frames[0], 7, True),
+            (hold_frames[7], 6, False),
+            (hold_frames[13], 2, False),
+        ])
+        self.assertEqual(sum(g.run for g in hold_groups), len(hold_frames))
+
+    def test_reconstruct_dedup_frames_evenly_spaced_and_holds(self):
+        # 3 unique cels with runs [2, 2, 3], factor=2, passes=3 (P=8) -> 14 output frames.
+        dense = list(range(24))  # 3 cels * 8 dense sub-frames
+        out = interpolate.reconstruct_dedup_frames(dense, runs=[2, 2, 3], factor=2, passes=3, max_interp_run=6)
+        self.assertEqual(len(out), (2 + 2 + 3) * 2)
+        # Cel 0 (run=2, factor=2, P=8) -> evenly-spaced [0, 2, 4, 6]
+        self.assertEqual(out[0:4], [0, 2, 4, 6])
+        # Cel 1 (run=2, factor=2, P=8) -> evenly-spaced [8, 10, 12, 14]
+        self.assertEqual(out[4:8], [8, 10, 12, 14])
+        # Final cel 2 (tail hold) -> U_2 (16) repeated 6 times
+        self.assertEqual(out[8:14], [16] * 6)
+
+        # Static hold in middle (run=8 > max_interp_run=6) repeats U_1 cleanly instead of smearing.
+        dense_hold = list(range(12))  # 3 cels * 4 dense sub-frames (passes=2)
+        out_hold = interpolate.reconstruct_dedup_frames(dense_hold, runs=[2, 8, 2], factor=2, passes=2, max_interp_run=6)
+        self.assertEqual(len(out_hold), (2 + 8 + 2) * 2)
+        self.assertEqual(out_hold[0:4], [0, 1, 2, 3])
+        self.assertEqual(out_hold[4:20], [4] * 16)
+        self.assertEqual(out_hold[20:24], [8] * 4)
+
+    def test_cache_key_differs_between_dedup_and_nondedup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            clip = Path(tmp) / "clip.mp4"
+            clip.write_bytes(b"mp4data")
+            k_true = interpolate.cache_key(clip, 1.0, 2.5, 2, "rife-v3.1", dedup=True)
+            k_false = interpolate.cache_key(clip, 1.0, 2.5, 2, "rife-v3.1", dedup=False)
+            self.assertNotEqual(k_true, k_false)
+
+    def test_extract_luma_stream_falls_back_on_count_mismatch(self):
+        sz = interpolate.eye.SCALE_W * interpolate.eye.SCALE_H
+        with mock.patch.object(media, "ffmpeg_stream_frames", return_value=iter([bytes(sz)] * 5)):
+            self.assertIsNone(interpolate._extract_luma_stream(Path("ffmpeg.exe"), Path("clip.mp4"), 0.0, 1.0, 6))
+        with mock.patch.object(media, "ffmpeg_stream_frames", return_value=iter([bytes(sz)] * 6)):
+            res = interpolate._extract_luma_stream(Path("ffmpeg.exe"), Path("clip.mp4"), 0.0, 1.0, 6)
+            self.assertIsNotNone(res)
+            self.assertEqual(len(res), 6)
+
+    def test_interpolate_window_dedup_runs_rife_on_unique_cels_and_reports_telemetry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ff_root = _make_fake_flowframes(Path(tmp) / "ff", with_models=True)
+            work = Path(tmp) / "work"
+            work.mkdir()
+            src = Path(tmp) / "src.mp4"
+            src.write_bytes(b"fake")
+            dest = work / "out.mp4"
+
+            sz = interpolate.eye.SCALE_W * interpolate.eye.SCALE_H
+            # 12 frames animated on 2s/3s -> 5 unique cels [A,A, B,B, C,C,C, D,D, E,E,E]
+            lumas = (
+                [bytes([10] * sz)] * 2
+                + [bytes([60] * sz)] * 2
+                + [bytes([120] * sz)] * 3
+                + [bytes([180] * sz)] * 2
+                + [bytes([240] * sz)] * 3
+            )
+            rife_input_counts = []
+            encoded_frame_counts = []
+
+            def fake_ffmpeg(argv, **kwargs):
+                out_arg = Path(argv[-1])
+                if out_arg.name == "%08d.jpg":
+                    for i in range(1, 13):
+                        (out_arg.parent / f"{i:08d}.jpg").write_bytes(b"\xff\xd8\xff\xd9")
+                else:
+                    in_pattern = Path(argv[argv.index("-i") + 1])
+                    encoded_frame_counts.append(len(list(in_pattern.parent.glob("*.jpg"))))
+                    out_arg.write_bytes(b"mp4")
+
+            def fake_rife(exe, in_dir, out_dir, model_dir, img_ext="jpg", **kwargs):
+                ins = sorted(Path(in_dir).glob(f"*.{img_ext}"))
+                rife_input_counts.append(len(ins))
+                seq = 1
+                for f in ins:
+                    data = f.read_bytes()
+                    (Path(out_dir) / f"{seq:08d}.{img_ext}").write_bytes(data)
+                    seq += 1
+                    (Path(out_dir) / f"{seq:08d}.{img_ext}").write_bytes(data)
+                    seq += 1
+
+            fake_clip = edit.Clip(dest, 1920, 1080, 24, 48.0)
+            with mock.patch.object(media, "ffmpeg", return_value=Path("ffmpeg.exe")), \
+                 mock.patch.object(media, "ffmpeg_run", side_effect=fake_ffmpeg), \
+                 mock.patch.object(media, "inspect_mp4", return_value=fake_clip), \
+                 mock.patch.object(interpolate, "_extract_luma_stream", return_value=lumas), \
+                 mock.patch.object(interpolate, "_run_rife_ncnn", side_effect=fake_rife):
+                info = interpolate.interpolate_window(
+                    clip_path=src, clip_seconds=5.0, src_start=1.0, src_dur=0.5,
+                    dest_mp4=dest, factor=2, base_dir=ff_root, device="gpu",
+                    scratch_root=work, dedup=True,
+                )
+
+            # Max active run is 3, factor is 2 -> needed_sub=6 -> 3 passes on 5 unique cels (5 -> 10 -> 20)!
+            self.assertEqual(rife_input_counts, [5, 10, 20])
+            # Reconstructed exact 12 * 2 = 24 frames!
+            self.assertEqual(encoded_frame_counts, [24])
+            self.assertEqual(info["in_frames"], 12)
+            self.assertEqual(info["out_frames"], 24)
+            self.assertTrue(info["dedup"])
+            self.assertEqual(info["unique_cels"], 5)
+            self.assertAlmostEqual(info["dedup_ratio"], round(1.0 - 5 / 12, 3), places=3)
+
+
 if __name__ == "__main__":
     unittest.main()

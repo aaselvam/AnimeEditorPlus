@@ -36,6 +36,46 @@ def uid():
     return secrets.token_hex(10)
 
 
+def _gui_creationflags(breakaway=True):
+    """Hide helper consoles and, when allowed, keep GUI apps out of the Job Object."""
+    if os.name != "nt":
+        return 0
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    if breakaway:
+        flags |= getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0)
+    return flags
+
+
+def open_browser(url):
+    """Open the companion UI without attaching Chrome/Edge to run.py's Job Object."""
+    if os.name == "nt":
+        try:
+            subprocess.Popen(
+                ["rundll32.exe", "url.dll,FileProtocolHandler", str(url)],
+                creationflags=_gui_creationflags(True),
+            )
+            return
+        except OSError:
+            pass
+    webbrowser.open(url)
+
+
+def open_folder(path):
+    """Open a folder in Explorer without attaching it to run.py's Job Object."""
+    path = str(path)
+    if os.name == "nt":
+        try:
+            subprocess.Popen(
+                ["explorer.exe", path],
+                creationflags=_gui_creationflags(True),
+            )
+            return
+        except OSError:
+            os.startfile(path)
+            return
+    os.startfile(path)
+
+
 def focus_dialog(titles, timeout=3):
     """Bring a native picker in front of the browser. Background Python cannot rely on TopMost alone."""
     if os.name != "nt":
@@ -69,9 +109,23 @@ def focus_dialog(titles, timeout=3):
 
 
 def run_dialog(script, titles, error):
+    command = ["powershell", "-NoProfile", "-STA", "-Command", script]
+    pipes = {"stdout": subprocess.PIPE, "stderr": subprocess.PIPE}
     try:
-        proc = subprocess.Popen(["powershell", "-NoProfile", "-STA", "-Command", script],
-                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        if os.name == "nt":
+            try:
+                proc = subprocess.Popen(
+                    command, creationflags=_gui_creationflags(True), **pipes)
+            except PermissionError:
+                proc = subprocess.Popen(
+                    command, creationflags=_gui_creationflags(False), **pipes)
+            except OSError as exc:
+                if getattr(exc, "winerror", None) != 5:
+                    raise
+                proc = subprocess.Popen(
+                    command, creationflags=_gui_creationflags(False), **pipes)
+        else:
+            proc = subprocess.Popen(command, **pipes)
     except OSError as exc:
         raise ValueError(f"{error} {exc}") from exc
     focus_dialog(titles)
@@ -419,7 +473,7 @@ class Project:
 
     def action(self, route, data):
         if route == "/folder" and self.last_export:
-            os.startfile(str(self.last_video.parent if self.last_video else self.last_export.parent))
+            open_folder(self.last_video.parent if self.last_video else self.last_export.parent)
             return {}
         if route == "/edits/open":
             name = data.get("name")
@@ -428,11 +482,11 @@ class Project:
                 listing = self.list_edits()
                 found = next((e for e in listing["edits"] if e["name"] == name), None)
                 if found and found.get("xml_dir") and Path(found["xml_dir"]).is_dir():
-                    os.startfile(found["xml_dir"])
+                    open_folder(found["xml_dir"])
                     return {}
             target = self.master / "edits"
             target.mkdir(parents=True, exist_ok=True)
-            os.startfile(str(target))
+            open_folder(target)
             return {}
         if route == "/edits/delete":
             return self.delete_edit(data)
@@ -509,6 +563,8 @@ class Project:
         framing = raw_framing if raw_framing in finishing.FRAMINGS else "auto"
         raw_fx = str(options.get("fx_intensity") or "balanced").strip().lower()
         fx_intensity = raw_fx if raw_fx in finishing.FX_INTENSITIES else "balanced"
+        raw_sfx = str(options.get("sfx_mode") or options.get("sfx") or "auto").strip().lower()
+        sfx_mode = raw_sfx if raw_sfx in ("auto", "subtle", "bold", "off") else "auto"
         raw_interp = str(options.get("interp") or "off").strip().lower()
         if raw_interp == "4x":
             interp_mode, interp_max_factor = "auto", 4
@@ -548,7 +604,8 @@ class Project:
                                             start=start, interp_mode=interp_mode,
                                             interp_max_factor=interp_max_factor,
                                             interp_cache_dir=self.master / "work" / "_interp_cache",
-                                            interp_report=interp_report)
+                                            interp_report=interp_report,
+                                            sfx_mode=sfx_mode, risers=track.get("risers"))
             verdict = review(media.ffmpeg(), video, plan, clips, report.get("tracks") or [],
                              seconds, dest, brief=report.get("brief"),
                              phrases=report.get("phrases"), treatment=report.get("treatment"),
@@ -580,6 +637,7 @@ class Project:
             "duration": seconds, "shots": len(shots),
             "style": style, "look": resolved_look, "adjustment_look": resolved_look,
             "framing": resolved_framing, "fx_intensity": fx_intensity,
+            "sfx_mode": sfx_mode,
             "interp": interp_report,
             "direction": note,
             "climax": report.get("climax"),
@@ -754,7 +812,7 @@ def main():
         server.project = Project(folder, OUT)
         url = f"http://{server.address}/"
         print(f"AnimeEditor+ is ready: {url}\nKeep this window open. Press Ctrl+C to stop.")
-        webbrowser.open(url)
+        open_browser(url)
         try:
             server.serve_forever()
         except KeyboardInterrupt:

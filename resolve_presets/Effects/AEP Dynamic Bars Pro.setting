@@ -1,0 +1,38 @@
+{
+	Tools = ordered() {
+		AEP_DynamicBarsPro = GroupOperator {
+			Inputs = ordered() {
+				MainInput1 = InstanceInput { SourceOp = "FrameTransform", Source = "Input", },
+				BarHeight = InstanceInput { SourceOp = "BarsMask", Source = "Height", Name = "Bar Height", Default = 0.7556, },
+			},
+			Outputs = { MainOutput1 = InstanceOutput { SourceOp = "BarsMerge", Source = "Output", } },
+			ViewInfo = GroupInfo { Pos = { 0, 0 } },
+			Tools = ordered() {
+				BarOpen = LUTLookup { Inputs = { Source = Input { Value = FuID { "Duration" }, }, Curve = Input { Value = FuID { "Easing" }, }, EaseIn = Input { Value = FuID { "Sine" }, }, EaseOut = Input { Value = FuID { "Sine" }, }, Scale = Input { Value = -0.2444, }, Offset = Input { Value = 1, }, }, },
+				FrameTransform = Transform { Inputs = {
+					Edges = Input { Value = 3, },
+				}, ViewInfo = OperatorInfo { Pos = { 0, 0 } }, },
+				BarsMask = RectangleMask { Inputs = {
+					Filter = Input { Value = FuID { "Fast Gaussian" }, },
+					Width = Input { Value = 1, },
+					Height = Input { SourceOp = "BarOpen", Source = "Value", },
+					Center = Input { Value = { 0.5, 0.5 }, },
+				}, ViewInfo = OperatorInfo { Pos = { 0, 60 } }, },
+				BarsMatte = Background { Inputs = {
+					UseFrameFormatSettings = Input { Value = 1, },
+					TopLeftRed = Input { Value = 0, },
+					TopLeftGreen = Input { Value = 0, },
+					TopLeftBlue = Input { Value = 0, },
+					TopLeftAlpha = Input { Value = 1, },
+				}, ViewInfo = OperatorInfo { Pos = { 220, 80 } }, },
+				BarsMerge = Merge { Inputs = {
+					Background = Input { SourceOp = "BarsMatte", Source = "Output", },
+					Foreground = Input { SourceOp = "FrameTransform", Source = "Output", },
+					EffectMask = Input { SourceOp = "BarsMask", Source = "Mask", },
+					PerformDepthMerge = Input { Value = 0, },
+				}, ViewInfo = OperatorInfo { Pos = { 180, 0 } }, },
+			},
+		}
+	},
+	ActiveTool = "AEP_DynamicBarsPro"
+}

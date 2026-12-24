@@ -198,32 +198,89 @@ def _infer_portal_hint(track, start, end):
     return best_hint
 
 
-def _infer_local_motifs(window, tags, mag, contrast, y_max, portal_hint):
-    motifs = []
-    if "close_up" in set(tags or []):
-        motifs.append("portrait_face")
-    edges = []
+def _verified_portal_score(track, start, end, hint, min_score=0.65):
+    """Return the best overlapping portal score for `hint` when it clears min_score."""
+    portals = ((track or {}).get("card") or {}).get("portals") or []
+    if not isinstance(portals, (list, tuple)):
+        return 0.0
+    want = _norm_portal_kind(hint)
+    best = 0.0
+    for p in portals:
+        if not isinstance(p, dict):
+            continue
+        kind = _norm_portal_kind(p.get("hint") or p.get("kind") or p.get("type") or p.get("portal"))
+        if kind != want:
+            continue
+        pt = p.get("t", p.get("start"))
+        pend = p.get("end", pt)
+        if pt is not None:
+            try:
+                pt_f = float(pt)
+                pend_f = float(pend if pend is not None else pt_f)
+            except (TypeError, ValueError):
+                continue
+            if pend_f < start - 0.15 or pt_f > end + 0.15:
+                continue
+        try:
+            score = float(p.get("score", p.get("strength", p.get("confidence", 0.5))) or 0.5)
+        except (TypeError, ValueError):
+            score = 0.5
+        if score > best:
+            best = score
+    return best if best >= float(min_score) else 0.0
+
+
+def _window_glow_and_diag_eoh(window):
+    """Return (peak glow area, peak diagonal EOH mass) across a local window."""
+    glow_peak = 0.0
+    diag_peak = 0.0
     for item in window or []:
         look = item.get("look") or {}
-        for key in ("edge", "edges", "edge_density", "sharp"):
-            val = look.get(key)
-            if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val):
-                edges.append(float(val))
-                break
-    edge_peak = max(edges) if edges else 0.0
-    strong_edge = edge_peak >= 0.25 or contrast >= 40.0
-    if mag >= 18.0 and strong_edge:
-        if y_max >= 185.0 or portal_hint == "bright_blast":
-            motifs.append("energy_beam")
-            if mag >= 26.0 and contrast >= 48.0:
-                motifs.append("explosion_cloud")
-        else:
-            motifs.append("blade_arc")
-    if portal_hint == "dark_cavity":
+        try:
+            glow_peak = max(glow_peak, float(look.get("br_area") or look.get("br_all") or 0.0))
+        except (TypeError, ValueError):
+            pass
+        eoh = look.get("eoh")
+        if isinstance(eoh, (list, tuple)) and len(eoh) >= 8:
+            try:
+                # Bins 1/2 and 5/6 sit on the 45° / 135° diagonals of an 8-bin [0, pi) hist.
+                diag = float(eoh[1]) + float(eoh[2]) + float(eoh[5]) + float(eoh[6])
+            except (TypeError, ValueError):
+                diag = 0.0
+            diag_peak = max(diag_peak, diag)
+    return glow_peak, diag_peak
+
+
+def _infer_local_motifs(window, tags, mag, contrast, y_max, portal_hint,
+                        track=None, start=0.0, end=0.0):
+    """Emit only high-confidence structural motifs from verified local cues.
+
+    Weak close-up / slash heuristics stay out of `motifs` so they cannot flood
+    match-cut scoring. Vision remains the source of portrait_face / blade_arc.
+    """
+    motifs = []
+    glow_peak, diag_peak = _window_glow_and_diag_eoh(window)
+    verified_dark = _verified_portal_score(track, start, end, "dark_cavity")
+    verified_blast = _verified_portal_score(track, start, end, "bright_blast")
+    # energy_beam only when a real glow blob and a directional diagonal edge peak agree.
+    if glow_peak >= 0.018 and diag_peak >= 0.42 and (mag >= 12.0 or y_max >= 170.0):
+        motifs.append("energy_beam")
+    if verified_dark > 0.0:
         motifs.append("mouth_open")
-    elif portal_hint == "bright_blast" and "energy_beam" not in motifs:
+    if verified_blast > 0.0 and "energy_beam" not in motifs:
         motifs.append("explosion_cloud")
     return _norm_motifs(motifs)
+
+
+def _infer_local_motif_hints(window, tags, mag, contrast, portal_hint):
+    """Weak local heuristic hints. Never used as match-cut verification."""
+    hints = []
+    tagset = set(tags or [])
+    if "close_up" in tagset and contrast >= 48.0 and mag < 10.0:
+        hints.append("portrait_face")
+    if mag >= 28.0 and contrast >= 52.0 and portal_hint not in {"dark_cavity", "bright_blast"}:
+        hints.append("blade_arc")
+    return _norm_motifs(hints)
 
 
 def _grid_dims(count):
@@ -607,8 +664,8 @@ def local_moments(track):
     seconds = float(track.get("seconds") or 0.0)
     if not samples:
         portal_hint = _infer_portal_hint(track, 0.0, seconds)
-        motifs = _norm_motifs(["mouth_open"] if portal_hint == "dark_cavity"
-                              else ["explosion_cloud"] if portal_hint == "bright_blast" else [])
+        motifs = _infer_local_motifs([], ["scene"], 0.0, 0.0, 0.0, portal_hint,
+                                     track=track, start=0.0, end=seconds)
         return [{
             "id": "m1",
             "t": 0.0,
@@ -618,6 +675,7 @@ def local_moments(track):
             "mood": "calm",
             "tags": ["scene"],
             "motifs": motifs,
+            "local_motifs": [],
             "camera_axis": "static",
             "portal_hint": portal_hint,
             "role": "setup",
@@ -721,7 +779,11 @@ def local_moments(track):
             is_jitter=is_jitter, is_dynamic_cam=is_dynamic_cam,
         )
         portal_hint = _infer_portal_hint(track, t_out, end_out)
-        motifs = _infer_local_motifs(window, tags, mag, contrast, y_max, portal_hint)
+        motifs = _infer_local_motifs(
+            window, tags, mag, contrast, y_max, portal_hint,
+            track=track, start=t_out, end=end_out,
+        )
+        local_hints = _infer_local_motif_hints(window, tags, mag, contrast, portal_hint)
         moments.append({
             "id": f"m{idx}",
             "t": t_out,
@@ -731,6 +793,7 @@ def local_moments(track):
             "mood": mood,
             "tags": tags,
             "motifs": motifs,
+            "local_motifs": local_hints,
             "camera_axis": camera_axis,
             "portal_hint": portal_hint,
             "role": role,
@@ -795,6 +858,7 @@ def _normalize_moment(moment, idx, seconds, frame_map=None, id_prefix="m"):
         "mood": _norm_mood(moment.get("mood"), "neutral"),
         "tags": _norm_tags(moment.get("tags")),
         "motifs": _norm_motifs(moment.get("motifs")),
+        "local_motifs": _norm_motifs(moment.get("local_motifs")),
         "camera_axis": _norm_camera_axis(moment.get("camera_axis"), "static"),
         "portal_hint": _norm_portal_hint(moment.get("portal_hint"), "none"),
         "role": _norm_role(moment.get("role"), "build"),
@@ -827,6 +891,7 @@ def _normalize_legacy_story(data):
             "mood": _norm_mood(item.get("mood"), "neutral"),
             "tags": _norm_tags(item.get("tags")),
             "motifs": _norm_motifs(item.get("motifs")),
+            "local_motifs": _norm_motifs(item.get("local_motifs")),
             "camera_axis": _norm_camera_axis(item.get("camera_axis"), "static"),
             "portal_hint": _norm_portal_hint(item.get("portal_hint"), "none"),
             "role": _norm_role(item.get("role"), "build"),
@@ -1009,6 +1074,16 @@ def _needs_local_refresh(cached, seconds):
         return False
     moments = cached.get("moments") or []
     if not moments:
+        return True
+    tagged = 0
+    for m in moments:
+        names = set()
+        raw = m.get("motifs") or []
+        if isinstance(raw, (list, tuple, set, frozenset)):
+            names.update(str(x).strip().lower() for x in raw if str(x).strip())
+        if names & {"portrait_face", "blade_arc"}:
+            tagged += 1
+    if tagged / max(1, len(moments)) >= 0.60:
         return True
     if seconds > 25.0:
         if len(moments) < seconds / 6.0:

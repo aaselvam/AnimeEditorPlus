@@ -1184,17 +1184,146 @@ def min_speed(curve, window_s=0.15):
     return round(best, 4)
 
 
-def recommended_interp_factor(curve, max_factor=2, slow_threshold=0.90, deep_threshold=0.48):
-    """Return recommended Flowframes interpolation factor (1, 2, or 4) for a velocity curve."""
+def recommended_interp_factor(curve, max_factor=2, slow_threshold=0.80, deep_threshold=0.48):
+    """Return recommended Flowframes interpolation factor (1, 2, or 4) for a velocity curve.
+
+    Every U-curve / spline slow-mo trough with ``min_speed <= 0.80`` recommends 48 fps
+    (factor 2). Deeper troughs may request 4x when ``max_factor`` allows.
+    """
     if not isinstance(curve, dict):
         return 1
     low = min_speed(curve)
-    if low >= float(slow_threshold):
+    if low > float(slow_threshold) + 1e-9:
         return 1
     cap = 4 if int(max_factor or 2) >= 4 else 2
     if low < float(deep_threshold) and cap >= 4:
         return 4
     return 2
+
+
+COUPLE_EDGE_SPEED = 2.40
+_KINETIC_COUPLE_TRANSITIONS = frozenset({
+    "whip_left", "whip_right", "whip_up", "whip_down",
+    "whip_zoom_in", "whip_zoom_out", "zoom_through", "zoom",
+    "spin_cw", "spin_ccw", "fisheye_punch", "lens_zoom", "displace_warp",
+    "cam_shake_hard", "cam_shake_hit",
+})
+
+
+def _is_spline_curve(curve):
+    return isinstance(curve, dict) and curve.get("kind") == "spline" and bool(curve.get("points"))
+
+
+def lock_boundary_speed(curve, head_speed=None, tail_speed=None):
+    """Rebuild a spline so entry/exit speeds meet ``head_speed`` / ``tail_speed``.
+
+    Integral ``src_dur`` is conserved by redistributing the interior trough.
+    """
+    if not _is_spline_curve(curve):
+        return curve
+    slot_dur = _normalize_duration(curve.get("slot_dur", 1.0))
+    min_rate, max_rate = _curve_bounds(curve)
+    src_dur = float(curve.get("src_dur", slot_dur))
+    target_avg = _clamp(src_dur / slot_dur, min_rate, max_rate)
+    head = None if head_speed is None else _clamp(float(head_speed), min_rate, max_rate)
+    tail = None if tail_speed is None else _clamp(float(tail_speed), min_rate, max_rate)
+    if head is None and tail is None:
+        return curve
+
+    steps = _QUAD_STEPS
+    speeds = [eval_speed(curve, (i + 0.5) / steps * slot_dur) for i in range(steps)]
+    wing = max(2, int(round(steps * 0.16)))
+    if head is not None:
+        for i in range(wing):
+            w = 1.0 - (i / float(wing))
+            speeds[i] = speeds[i] * (1.0 - w) + head * w
+    if tail is not None:
+        for i in range(wing):
+            w = 1.0 - (i / float(wing))
+            speeds[steps - 1 - i] = speeds[steps - 1 - i] * (1.0 - w) + tail * w
+    speeds = [_clamp(v, min_rate, max_rate) for v in speeds]
+    speeds = _integrate_profile(speeds, target_avg, min_rate, max_rate)
+    # Re-assert boundary targets after water-fill if headroom remains.
+    if head is not None:
+        speeds[0] = _clamp(head, min_rate, max_rate)
+    if tail is not None:
+        speeds[-1] = _clamp(tail, min_rate, max_rate)
+    actual = sum(speeds) / float(steps)
+    if abs(actual - target_avg) > 1e-6:
+        err = target_avg - actual
+        interior = list(range(wing, max(wing, steps - wing)))
+        if not interior:
+            interior = list(range(steps))
+        room = [(max_rate - speeds[i]) if err > 0 else (speeds[i] - min_rate) for i in interior]
+        total_room = sum(room)
+        if total_room > 1e-12:
+            scale = min(1.0, abs(err) * len(interior) / total_room)
+            sign = 1.0 if err > 0 else -1.0
+            for idx, r in zip(interior, room):
+                speeds[idx] = _clamp(speeds[idx] + sign * scale * r, min_rate, max_rate)
+
+    t_grid, s_grid = _cumulative_from_speeds(speeds, slot_dur)
+    if s_grid[-1] > 1e-12:
+        scale = src_dur / s_grid[-1]
+        s_grid = [s * scale for s in s_grid]
+    points = _resample_adaptive(t_grid, s_grid, speeds, samples=max(12, len(curve.get("points") or ())))
+    rebuilt = _build_curve(
+        preset=str(curve.get("preset") or "whip_u_curve"),
+        slot_dur=slot_dur,
+        points=points,
+        min_rate=min_rate,
+        max_rate=max_rate,
+        kind="spline",
+        easing=str(curve.get("easing") or "cubic_hermite"),
+        apex_tl=curve.get("apex_tl"),
+        apex_src=curve.get("apex_src"),
+    )
+    prev_head = curve.get("coupled_head")
+    prev_tail = curve.get("coupled_tail")
+    rebuilt["coupled_head"] = round(head, 4) if head is not None else prev_head
+    rebuilt["coupled_tail"] = round(tail, 4) if tail is not None else prev_tail
+    blur_head = head if head is not None else (prev_head if prev_head is not None else 1.0)
+    blur_tail = tail if tail is not None else (prev_tail if prev_tail is not None else 1.0)
+    rebuilt["peak_blur"] = round(
+        min(32.0, 10.0 + 9.0 * max(float(blur_head), float(blur_tail)) / COUPLE_EDGE_SPEED),
+        2,
+    )
+    return rebuilt
+
+
+def couple_join_velocity(out_curve, in_curve, transition, target=COUPLE_EDGE_SPEED):
+    """Match outgoing tail speed to incoming head speed across a kinetic cut."""
+    name = str(transition or "")
+    if name not in _KINETIC_COUPLE_TRANSITIONS:
+        return out_curve, in_curve
+    tgt = float(target)
+    out2 = lock_boundary_speed(out_curve, tail_speed=tgt) if _is_spline_curve(out_curve) else out_curve
+    in2 = lock_boundary_speed(in_curve, head_speed=tgt) if _is_spline_curve(in_curve) else in_curve
+    return out2, in2
+
+
+def couple_plan_velocity(plan, target=COUPLE_EDGE_SPEED):
+    """Walk a dressed plan and couple whip-u tails/heads across kinetic joins."""
+    if not plan or len(plan) < 2:
+        return plan
+    for i in range(1, len(plan)):
+        prev, cur = plan[i - 1], plan[i]
+        tr = str(cur.get("transition") or "")
+        out_c, in_c = couple_join_velocity(prev.get("speed"), cur.get("speed"), tr, target=target)
+        if out_c is not prev.get("speed"):
+            prev["speed"] = out_c
+            prev["velocity_curve"] = out_c
+        if in_c is not cur.get("speed"):
+            cur["speed"] = in_c
+            cur["velocity_curve"] = in_c
+        if tr in _KINETIC_COUPLE_TRANSITIONS:
+            peak = 32.0
+            if isinstance(out_c, dict) and out_c.get("peak_blur"):
+                peak = float(out_c["peak_blur"])
+            elif isinstance(in_c, dict) and in_c.get("peak_blur"):
+                peak = float(in_c["peak_blur"])
+            cur["transition_peak_blur"] = round(peak, 2)
+    return plan
 
 
 def slowmo_source_spans(curve, threshold=0.92, pad_s=0.08):

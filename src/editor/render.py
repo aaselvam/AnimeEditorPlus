@@ -1,13 +1,16 @@
-"""Render a directed plan to a 1080p24 MP4 and an editable XML timeline."""
+"""Render a directed plan to a 1080p24 MP4 plus XML, OTIO, and Resolve manifest."""
+import subprocess
 from pathlib import Path
 
-from . import compositor, finishing, interpolate, limits, transitions, velocity
+from . import compositor, finishing, interpolate, limits, lyrics, sfx, transitions, velocity
 from .edit import FPS, Shot, normalize_transform
 from .looks import (LOOKS, base as looks_base, bounce_tail_filtergraph, reverse_prefix_filter,
                     shot_filter, shot_transform_spatial_filters, speed_is_active, speed_keyframes,
                     speed_source_seconds, speed_spec)
 from .media import ffmpeg, ffmpeg_run
 from src.resolve.xml import export
+from src.resolve.otio import export as export_otio
+from src.resolve.resolve_bridge import write_resolve_manifest
 
 # Fixed codec/timescale params so shot clips and xfade clusters concat cleanly via -c copy.
 _TIMESCALE = "12288"
@@ -38,8 +41,8 @@ def _apply_normalize_to_vf(vf, norm_filter):
     return f"{vf},{norm_filter}"
 
 
-def _build_norm_map(tracks):
-    """Map 1-based clip index -> gentle finishing pre-normalization filter."""
+def _build_norm_map(tracks, look=None):
+    """Map 1-based clip index -> look-aware finishing pre-normalization filter."""
     norm_map = {}
     if not tracks:
         return norm_map
@@ -52,7 +55,7 @@ def _build_norm_map(tracks):
             continue
         stats = finishing.compute_clip_stats(samples)
         if stats:
-            filt = finishing.shot_normalize_filter(stats)
+            filt = finishing.shot_normalize_filter(stats, look=look)
             if filt:
                 norm_map[clip_id] = filt
     return norm_map
@@ -147,9 +150,31 @@ def _shot_source_window(clip, item, preroll=0, handle=0):
     return start, source_len, slot, lead, is_spline, active_speed, spd, source_body, visible
 
 
+def _crop_rect_of(item, clip=None, tracks=None):
+    if isinstance(item, dict) and item.get("crop_rect"):
+        return item.get("crop_rect")
+    if clip is not None:
+        card = getattr(clip, "card", None)
+        if isinstance(card, dict) and card.get("crop_rect"):
+            return card.get("crop_rect")
+    if tracks:
+        try:
+            idx = int((item.get("excerpt") or {}).get("clip") or 0) - 1
+        except (TypeError, ValueError):
+            idx = -1
+        if 0 <= idx < len(tracks):
+            track = tracks[idx] or {}
+            card = track.get("card") or {}
+            if card.get("crop_rect"):
+                return card.get("crop_rect")
+            if track.get("crop_rect"):
+                return track.get("crop_rect")
+    return None
+
+
 def render_shot(clips, item, dest, preroll=0, handle=0, blur_in=None, blur_out=None,
                 tint_in=False, tint_out=False, look="native", edge_in=None, edge_out=None,
-                normalize=None, interp_proxy=None):
+                normalize=None, interp_proxy=None, crop_rect=None, tracks=None):
     excerpt = item["excerpt"]
     clip = clips[excerpt["clip"] - 1]
     start, source_len, slot, lead, is_spline, active_speed, spd, source_body, visible = (
@@ -164,6 +189,7 @@ def render_shot(clips, item, dest, preroll=0, handle=0, blur_in=None, blur_out=N
     use_proxy = bool(interp_proxy and interp_proxy.get("path"))
     filter_speed = active_speed
     tx = normalize_transform(item.get("transform"))
+    crop_rect = crop_rect if crop_rect is not None else _crop_rect_of(item, clip, tracks)
 
     if use_proxy:
         input_path = interp_proxy["path"]
@@ -173,17 +199,17 @@ def render_shot(clips, item, dest, preroll=0, handle=0, blur_in=None, blur_out=N
         input_start = start
 
     if tx and tx.get("bounce_tail_s") and slot >= 4:
-        pre_parts = [looks_base(), *shot_transform_spatial_filters(
+        pre_parts = [looks_base(crop_rect), *shot_transform_spatial_filters(
             tx, slot_seconds=slot_seconds, preroll_frames=lead, fps=FPS,
         )]
         if norm_filter:
             pre_parts.append(norm_filter)
-        base_str = looks_base()
+        base_str = looks_base(crop_rect)
         post_full = shot_filter(
             item.get("effect", "none"), total, blur_in, blur_out, tint_in, tint_out,
             correct=item.get("correct"), look=look,
             edge_in=edge_in, edge_out=edge_out, normalize="",
-            slot_seconds=slot_seconds, preroll_frames=lead,
+            slot_seconds=slot_seconds, preroll_frames=lead, crop_rect=crop_rect,
         )
         post_vf = ""
         if post_full.startswith(base_str + ","):
@@ -206,7 +232,7 @@ def render_shot(clips, item, dest, preroll=0, handle=0, blur_in=None, blur_out=N
             speed=filter_speed, slot_seconds=slot_seconds, lead_seconds=lead_seconds,
             edge_in=edge_in, edge_out=edge_out,
             normalize=norm_filter, slowmo_blend=not use_proxy, skip_setpts=is_spline,
-            slot_frames=slot, preroll_frames=lead, transform=tx,
+            slot_frames=slot, preroll_frames=lead, transform=tx, crop_rect=crop_rect,
         )
     except TypeError:
         vf = shot_filter(
@@ -235,6 +261,95 @@ def render_shot(clips, item, dest, preroll=0, handle=0, blur_in=None, blur_out=N
     run(["-ss", f"{input_start:.3f}", "-t", f"{decode_len:.3f}", "-i", str(input_path), "-an",
          "-vf", vf, "-frames:v", str(total), *_ENC_ARGS, str(dest)])
     return clip, slot, lead, spd, source_body
+
+
+def _shot_wh():
+    return 1920, 1080
+
+
+def _replace_encoded(src, dest_path, frames):
+    """Re-encode src onto dest_path with exact frame count (in-place safe)."""
+    dest_path = Path(dest_path)
+    tmp = dest_path.with_name(dest_path.stem + "._fx.mp4")
+    run(["-i", str(src), "-an", "-frames:v", str(int(frames)), *_ENC_ARGS, str(tmp)])
+    tmp.replace(dest_path)
+    return dest_path
+
+
+def _apply_shot_cutout(item, shot_path, total_frames, matte_path, folder, index):
+    """Optional behind-subject type or 2.5D parallax on a rendered hero shot."""
+    if not matte_path:
+        return
+    width, height = _shot_wh()
+    n = max(1, int(total_frames))
+    tmp = Path(folder) / f"_cutout_{index:03d}.mp4"
+    behind = item.get("behind_subject_text") if isinstance(item.get("behind_subject_text"), dict) else None
+    parallax = item.get("parallax_cutout") if isinstance(item.get("parallax_cutout"), dict) else None
+    try:
+        if behind and behind.get("text"):
+            compositor.render_behind_subject_text(
+                run, shot_path, shot_path, matte_path, tmp, behind.get("text"),
+                _ENC_ARGS, n, fps=FPS, width=width, height=height,
+            )
+        elif parallax:
+            compositor.render_parallax_cutout(
+                run, shot_path, shot_path, matte_path, tmp, _ENC_ARGS, n,
+                fps=FPS, width=width, height=height,
+                bg_rate=float(parallax.get("bg_rate") or compositor.BG_PARALLAX_RATE),
+                fg_rate=float(parallax.get("fg_rate") or compositor.FG_PARALLAX_RATE),
+            )
+        else:
+            return
+        tmp.replace(shot_path)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        if tmp.exists():
+            tmp.unlink(missing_ok=True)
+
+
+def _apply_cutout_carries(plan, files, totals, folder):
+    """Carry a keyed outgoing character over the head of the incoming shot."""
+    for i, item in enumerate(plan):
+        spec = item.get("cutout_carry_transition")
+        if i < 1 or not isinstance(spec, dict):
+            continue
+        matte = spec.get("matte")
+        if not matte or not Path(matte).is_file():
+            continue
+        overlap = max(2, round(float(spec.get("overlap_s") or 0.25) * FPS))
+        n = min(overlap, int(totals[i]), int(totals[i - 1]))
+        if n < 2:
+            continue
+        width, height = _shot_wh()
+        carry = Path(folder) / f"_carry_{i:03d}.mp4"
+        rest = Path(folder) / f"_carry_rest_{i:03d}.mp4"
+        merged = Path(folder) / f"_carry_merged_{i:03d}.mp4"
+        try:
+            compositor.render_cutout_carry_transition(
+                run, files[i - 1], files[i], matte, carry, _ENC_ARGS, n,
+                fps=FPS, width=width, height=height,
+                out_start_frame=max(0, int(totals[i - 1]) - n),
+                in_start_frame=0,
+            )
+            remain = int(totals[i]) - n
+            if remain > 0:
+                _trim_shot_slice(files[i], n, remain, rest)
+                concat_list = Path(folder) / f"_carry_{i:03d}.txt"
+                concat_list.write_text(
+                    f"file '{_concat_quote(carry)}'\nfile '{_concat_quote(rest)}'\n",
+                    encoding="utf-8",
+                )
+                run(["-f", "concat", "-safe", "0", "-i", str(concat_list), "-c", "copy", str(merged)])
+                merged.replace(files[i])
+                concat_list.unlink(missing_ok=True)
+                rest.unlink(missing_ok=True)
+            else:
+                carry.replace(files[i])
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+        finally:
+            for path in (carry, rest, merged):
+                if path.exists() and path != Path(files[i]):
+                    path.unlink(missing_ok=True)
 
 
 def _concat_quote(path):
@@ -299,6 +414,7 @@ def _plan_cuts(plan, lengths):
                         "kind": "butt",
                         "name": tr_name,
                         "anchor_xy": item.get("transition_anchor_xy"),
+                        "peak_blur": item.get("transition_peak_blur"),
                         "take_r": a_frames,
                         "take_l": b_frames,
                         "out_frames": out_frames,
@@ -316,6 +432,7 @@ def _plan_cuts(plan, lengths):
                         "kind": "overlap",
                         "name": tr_name,
                         "anchor_xy": item.get("transition_anchor_xy"),
+                        "peak_blur": item.get("transition_peak_blur"),
                         "take_r": req_r,
                         "take_l": req_l,
                         "out_frames": out_frames,
@@ -425,6 +542,7 @@ def _stitch_timeline(shot_files, cuts, lengths, leads, totals, folder):
                     a_start_frame=a_start,
                     b_start_frame=b_start,
                     anchor_xy=cut.get("anchor_xy"),
+                    peak_blur=cut.get("peak_blur"),
                 )
                 segments.append(bridge_path)
                 temps.append(bridge_path)
@@ -438,7 +556,9 @@ def render(dest, clips, plan, music, duration, title, look=None, keep_shots=Fals
            fx_intensity="balanced", tracks=None, start=0.0,
            interp_mode="off", interp_model="auto", interp_device="auto",
            interp_max_factor=2, interp_img_ext="jpg", interp_cache_dir=None,
-           flowframes_base=None, interp_report=None):
+           flowframes_base=None, interp_report=None, title_card=None,
+           intro_s=0.75, outro_s=0.60, sfx_mode="auto", sfx_dir=None,
+           risers=None):
     limits.ensure_headroom()
     dest = Path(dest)
     parts = dest / "shots"
@@ -461,7 +581,9 @@ def render(dest, clips, plan, music, duration, title, look=None, keep_shots=Fals
         cursor += frames
 
     cuts, preroll, tail = _plan_cuts(plan, lengths)
-    norm_map = _build_norm_map(tracks)
+    look = look or next((item.get("look") for item in plan if item.get("look")), "native")
+    look_key = str(look or "native").strip().lower() or "native"
+    norm_map = _build_norm_map(tracks, look=look_key)
     cuts_map = _track_cuts_map(tracks)
 
     # Optional Flowframes optical-flow interpolation for budgeted slow-mo/speed-ramp shots.
@@ -488,21 +610,29 @@ def render(dest, clips, plan, music, duration, title, look=None, keep_shots=Fals
             )
 
     interp_dir = dest / "interp"
-    look = look or next((item.get("look") for item in plan if item.get("look")), "native")
-    look_key = str(look or "native").strip().lower() or "native"
     framing_key = str(framing or "full").strip().lower() or "full"
     local_drops = finishing.window_drops(drops, start, duration) if drops else []
+    intro_on = intro_s is not None and float(intro_s or 0.0) > 0.0
+    outro_on = outro_s is not None and float(outro_s or 0.0) > 0.0
     use_adjustment = (
         (look_key in finishing.ADJUSTMENT_LOOKS and look_key != "native")
         or framing_key != "full"
         or bool(local_drops)
+        or bool(title_card)
+        or intro_on
+        or outro_on
     )
     shot_look = "native" if use_adjustment else look_key
 
     files, xml_shots, leads, totals, cursor = [], [], [], [], 0
     temps = []
     silent = dest / "picture.mp4"
+    matte_index = compositor.load_matte_index(dest)
+    if matte_index:
+        lyric_pack = lyrics.load_lyrics_from_work(dest)
+        compositor.apply_signature_set_pieces(plan, matte_index, lyrics=lyric_pack)
     final = dest / "edit.mp4"
+    mixed_audio = None
     try:
         for i, item in enumerate(plan):
             shot = parts / f"shot-{i:03d}.mp4"
@@ -571,10 +701,13 @@ def render(dest, clips, plan, music, duration, title, look=None, keep_shots=Fals
                 look=shot_look,
                 normalize=norm_filter,
                 interp_proxy=interp_proxy,
+                tracks=tracks,
             )
             files.append(shot)
             leads.append(lead)
             totals.append(lead + frames + tail[i])
+            if matte_index:
+                _apply_shot_cutout(item, shot, totals[-1], matte_index.get(i), parts, i)
 
             # Prefer the compact trimmed interpolated proxy Clip for DaVinci Resolve XML
             # to keep Resolve RAM low and preserve smooth interpolated slow-mo.
@@ -644,6 +777,8 @@ def render(dest, clips, plan, music, duration, title, look=None, keep_shots=Fals
             ))
             cursor += frames
 
+        if matte_index:
+            _apply_cutout_carries(plan, files, totals, parts)
         segments, stitch_temps, _frame_counts = _stitch_timeline(
             files, cuts, lengths, leads, totals, parts
         )
@@ -670,16 +805,41 @@ def render(dest, clips, plan, music, duration, title, look=None, keep_shots=Fals
             drops=local_drops,
             climax=climax,
             fx_intensity=fx_intensity,
+            title=title_card,
+            intro_s=intro_s,
+            outro_s=outro_s,
         )
         if graph == "[0:v]null[out]" and not use_adjustment:
             run(["-i", str(raw_master), "-c", "copy", "-frames:v", str(target), str(silent)])
         else:
             finishing.apply_adjustment_pass(run, raw_master, silent, target, graph, _ENC_ARGS)
 
-        run(["-i", str(silent), "-i", str(music), "-c:v", "copy", "-c:a", "aac",
+        sfx_key = sfx.normalize_sfx_mode(sfx_mode)
+        sfx_events = sfx.plan_sfx_events(
+            plan, duration, drops=drops, risers=risers, phrases=phrases,
+            sfx_mode=sfx_key, start=start,
+        )
+        stems = sfx.render_audio_stems(sfx_events, dest, duration, sfx_dir=sfx_dir)
+        mixed_audio = dest / "master_mix.wav"
+        if sfx_key != "off" and stems.get("transitions") and stems.get("impacts"):
+            sfx.mix_master_audio(
+                music, mixed_audio,
+                transitions=stems.get("transitions"),
+                impacts=stems.get("impacts"),
+                eq_windows=sfx_events.get("eq_windows"),
+                sfx_mode=sfx_key,
+                duration=duration,
+            )
+            mux_audio = mixed_audio
+        else:
+            mux_audio = music
+            mixed_audio.unlink(missing_ok=True)
+        run(["-i", str(silent), "-i", str(mux_audio), "-c:v", "copy", "-c:a", "aac",
              "-b:a", "192k", "-shortest", "-movflags", "+faststart", str(final)])
     finally:
         silent.unlink(missing_ok=True)
+        if mixed_audio is not None and mixed_audio != music:
+            mixed_audio.unlink(missing_ok=True)
         if not keep_shots:
             for path in temps:
                 path.unlink(missing_ok=True)
@@ -695,8 +855,38 @@ def render(dest, clips, plan, music, duration, title, look=None, keep_shots=Fals
         interp_report.update(interp_stats)
 
     timeline = dest / "AnimeEditorPlus.xml"
+    trans_stem = dest / "sfx_transitions.wav"
+    impact_stem = dest / "sfx_impacts.wav"
+    sfx_key = sfx.normalize_sfx_mode(sfx_mode)
+    export_kwargs = {
+        "look": look_key,
+        "framing": framing_key,
+        "phrases": phrases,
+    }
+    if sfx_key != "off" and trans_stem.is_file() and impact_stem.is_file():
+        export_kwargs["sfx_transitions"] = trans_stem
+        export_kwargs["sfx_impacts"] = impact_stem
     try:
-        export(timeline, xml_shots, music, title, look=look_key, framing=framing_key, phrases=phrases)
+        export(timeline, xml_shots, music, title, **export_kwargs)
     except TypeError:
         export(timeline, xml_shots, music, title)
+    otio_path = dest / "AnimeEditorPlus.otio"
+    otio_kwargs = dict(export_kwargs)
+    otio_kwargs["drops"] = drops
+    otio_kwargs["risers"] = risers
+    try:
+        export_otio(otio_path, xml_shots, music, title, **otio_kwargs)
+    except Exception:
+        otio_path = None
+    try:
+        write_resolve_manifest(
+            dest, xml_shots, music, title,
+            look=look_key, framing=framing_key, phrases=phrases,
+            drops=drops, risers=risers,
+            sfx_transitions=export_kwargs.get("sfx_transitions"),
+            sfx_impacts=export_kwargs.get("sfx_impacts"),
+            xml_path=timeline, otio_path=otio_path or (dest / "AnimeEditorPlus.otio"),
+        )
+    except Exception:
+        pass
     return timeline, final, xml_shots

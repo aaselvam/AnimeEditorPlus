@@ -1,0 +1,64 @@
+{
+	Tools = ordered() {
+		AEP_3DCameraWhip = GroupOperator {
+			Inputs = ordered() {
+				MainInput1 = InstanceInput { SourceOp = "Outgoing", Source = "Input", },
+				MainInput2 = InstanceInput { SourceOp = "Incoming", Source = "Input", },
+			},
+			Outputs = { MainOutput1 = InstanceOutput { SourceOp = "WhipBlend", Source = "Output", } },
+			ViewInfo = GroupInfo { Pos = { 0, 0 } },
+			Tools = ordered() {
+				Progress = LUTLookup { Inputs = { Source = Input { Value = FuID { "Duration" }, }, Curve = Input { Value = FuID { "Easing" }, }, EaseIn = Input { Value = FuID { "Expo" }, }, EaseOut = Input { Value = FuID { "Expo" }, }, Scale = Input { Value = 1, }, Offset = Input { Value = 0, }, }, },
+				Outgoing = Transform { Inputs = { Center = Input { SourceOp = "OutgoingPath", Source = "Value", }, Size = Input { Value = 1.08, }, Edges = Input { Value = 3, }, }, ViewInfo = OperatorInfo { Pos = { 0, 0 } }, },
+				OutgoingPath = XYPath { ShowKeyPoints = false, DrawMode = "ModifyOnly", Inputs = {
+					X = Input { SourceOp = "OutgoingPathX", Source = "Value", },
+					Y = Input { Value = 0.5, },
+				}, },
+				OutgoingPathX = LUTLookup { Inputs = { Source = Input { Value = FuID { "Duration" }, }, Curve = Input { Value = FuID { "Easing" }, }, EaseIn = Input { Value = FuID { "Expo" }, }, EaseOut = Input { Value = FuID { "Expo" }, }, Scale = Input { Value = -0.08, }, Offset = Input { Value = 0.5, }, }, },
+				Incoming = Transform { Inputs = { Center = Input { SourceOp = "IncomingPath", Source = "Value", }, Size = Input { Value = 1.08, }, Edges = Input { Value = 3, }, }, ViewInfo = OperatorInfo { Pos = { 0, 0 } }, },
+				IncomingPath = XYPath { ShowKeyPoints = false, DrawMode = "ModifyOnly", Inputs = {
+					X = Input { SourceOp = "IncomingPathX", Source = "Value", },
+					Y = Input { Value = 0.5, },
+				}, },
+				IncomingPathX = LUTLookup { Inputs = { Source = Input { Value = FuID { "Duration" }, }, Curve = Input { Value = FuID { "Easing" }, }, EaseIn = Input { Value = FuID { "Expo" }, }, EaseOut = Input { Value = FuID { "Expo" }, }, Scale = Input { Value = -0.08, }, Offset = Input { Value = 0.58, }, }, },
+				CamZ = LUTLookup { Inputs = { Source = Input { Value = FuID { "Duration" }, }, Curve = Input { Value = FuID { "Easing" }, }, EaseIn = Input { Value = FuID { "Expo" }, }, EaseOut = Input { Value = FuID { "Expo" }, }, Scale = Input { Value = -1.35, }, Offset = Input { Value = 2.4, }, }, },
+				CamTilt = LUTLookup { Inputs = { Source = Input { Value = FuID { "Duration" }, }, Curve = Input { Value = FuID { "Easing" }, }, EaseIn = Input { Value = FuID { "Expo" }, }, EaseOut = Input { Value = FuID { "Expo" }, }, Scale = Input { Value = 18, }, Offset = Input { Value = -9, }, }, },
+				OutPlane = ImagePlane3D { Inputs = {
+					MaterialInput = Input { SourceOp = "Outgoing", Source = "Output", },
+					["Transform3DOp.Translate.Z"] = Input { Value = 0, },
+				}, ViewInfo = OperatorInfo { Pos = { 110, -20 } }, },
+				InPlane = ImagePlane3D { Inputs = {
+					MaterialInput = Input { SourceOp = "Incoming", Source = "Output", },
+					["Transform3DOp.Translate.Z"] = Input { Value = -0.35, },
+				}, ViewInfo = OperatorInfo { Pos = { 110, 40 } }, },
+				WhipCam = Camera3D { Inputs = {
+					["Transform3DOp.Translate.Z"] = Input { SourceOp = "CamZ", Source = "Value", },
+					["Transform3DOp.Rotate.X"] = Input { SourceOp = "CamTilt", Source = "Value", },
+					AoV = Input { Value = 24.0, },
+				}, ViewInfo = OperatorInfo { Pos = { 220, 80 } }, },
+				WhipMerge = Merge3D { Inputs = {
+					SceneInput1 = Input { SourceOp = "OutPlane", Source = "Output", },
+					SceneInput2 = Input { SourceOp = "InPlane", Source = "Output", },
+					SceneInput3 = Input { SourceOp = "WhipCam", Source = "Output", },
+				}, ViewInfo = OperatorInfo { Pos = { 330, 20 } }, },
+				WhipRender = Renderer3D { Inputs = {
+					SceneInput = Input { SourceOp = "WhipMerge", Source = "Output", },
+					CameraSelector = Input { Value = FuID { "WhipCam" }, },
+					Width = Input { Value = 1920, },
+					Height = Input { Value = 1080, },
+				}, ViewInfo = OperatorInfo { Pos = { 440, 20 } }, },
+				Mix = Dissolve { Inputs = {
+					Background = Input { SourceOp = "Outgoing", Source = "Output", },
+					Foreground = Input { SourceOp = "Incoming", Source = "Output", },
+					Mix = Input { SourceOp = "Progress", Source = "Value", },
+				}, ViewInfo = OperatorInfo { Pos = { 220, 20 } }, },
+				WhipBlend = Dissolve { Inputs = {
+					Background = Input { SourceOp = "Mix", Source = "Output", },
+					Foreground = Input { SourceOp = "WhipRender", Source = "Output", },
+					Mix = Input { Value = 0, Expression = "0.72*sin(pi*Progress.Value)", },
+				}, ViewInfo = OperatorInfo { Pos = { 550, 20 } }, },
+			},
+		}
+	},
+	ActiveTool = "AEP_3DCameraWhip"
+}

@@ -4,7 +4,7 @@ import math
 
 from . import handles as _handles
 from .audio import phrase_at, section_cuts, segment_phrases
-from .embed import cosine as vector_cosine, nearest_fg_vector, tag_jaccard
+from .embed import cosine as vector_cosine, mine_visual_links, nearest_fg_vector, tag_jaccard
 from .eye import cosine, eoh_cost, fg_grid_cost
 from .handles import highlight_segments, in_dead, live_end
 from .velocity import apex_lock_ramp, eval_src
@@ -438,6 +438,14 @@ HIGH_SPECIFICITY_MOTIFS = frozenset({
     "silhouette_moon",
     "energy_beam",
 })
+VISION_MATCH_MOTIFS = frozenset({
+    "eyes_closeup",
+    "chains_ribbons",
+    "grin_smile",
+    "hands_gesture",
+    "silhouette_moon",
+})
+GENERIC_LOCAL_MOTIFS = frozenset({"portrait_face", "blade_arc"})
 
 
 def _clip_enabled(tracks=None):
@@ -469,6 +477,24 @@ def _norm_motifs(seg):
 
 def _has_nonzero_eoh(eoh):
     return bool(eoh) and any(float(v) != 0.0 for v in eoh)
+
+
+def clip_repeat_penalty(clip_count, pool_n, unused_fraction, duration=60.0):
+    """Steep reuse cost used by search() and Phase 1 freshness tests."""
+    clip_count = int(clip_count or 0)
+    pool_n = int(pool_n or 0)
+    unused_fraction = float(unused_fraction or 0.0)
+    if clip_count <= 0:
+        return 0.0
+    repeat = 14.0 * clip_count
+    if pool_n >= 12:
+        if unused_fraction >= 0.25:
+            repeat = max(repeat, 65.0 * clip_count)
+        if clip_count >= 2 and pool_n >= 20:
+            repeat = max(repeat, 140.0 * (clip_count - 1) * max(1.0, pool_n / 20.0))
+    if duration <= 20.0 and pool_n >= 12:
+        repeat = max(repeat, 55.0 * clip_count)
+    return repeat
 
 
 def _motif_bonus_and_shared(left_motifs, right_motifs, gap):
@@ -571,15 +597,22 @@ def _match_cut_score_from_feats(out_feat, in_feat, gap, shared_motifs, use_clip,
     if or_ is not None and ir is not None and abs(float(or_)) >= 0.8 and abs(float(ir)) >= 0.8:
         score += 0.05 if float(or_) * float(ir) > 0 else -0.05
 
-    has_motif = bool(shared_motifs and gap < 0.22)
-    if has_motif:
-        hi_count = sum(1 for m in shared_motifs if m in HIGH_SPECIFICITY_MOTIFS)
-        if hi_count >= 2:
-            score += 0.26
-        elif hi_count >= 1:
-            score += 0.20
-        else:
-            score += 0.14
+    shared = tuple(shared_motifs or ())
+    vision_shared = tuple(m for m in shared if m in VISION_MATCH_MOTIFS)
+    generic_shared = tuple(m for m in shared if m in GENERIC_LOCAL_MOTIFS)
+    specific_shared = tuple(
+        m for m in shared if m in HIGH_SPECIFICITY_MOTIFS and m not in GENERIC_LOCAL_MOTIFS
+    )
+    has_motif = bool(shared and gap < 0.22)
+    if vision_shared and gap < 0.14:
+        score += 0.16 if len(vision_shared) >= 2 else 0.12
+    elif specific_shared and gap < 0.18:
+        score += 0.08
+    elif has_motif and not generic_shared:
+        score += 0.04
+    elif generic_shared:
+        # Generic local heuristics never drive a match-cut score to saturation.
+        score += 0.02
     elif not (has_grid or has_eoh or has_clip):
         # Unverified metadata-free joins stay below the rapid motif-montage gate unless moving tightly.
         score *= 0.82
@@ -597,6 +630,15 @@ def _match_cut_score_from_feats(out_feat, in_feat, gap, shared_motifs, use_clip,
             score *= 0.80
     if rgb_diff is not None and rgb_diff >= 75.0:
         score *= 0.72
+
+    raw_clip = None
+    if has_clip:
+        raw_clip = clip_sim if clip_sim is not None else vector_cosine(out_v, in_v)
+    # Cap below 1.0 unless CLIP itself confirms a real visual twin.
+    if raw_clip is None or raw_clip < 0.78:
+        score = min(score, 0.92)
+    if generic_shared and not vision_shared:
+        score = min(score, 0.84)
 
     return round(max(0.0, min(1.0, score)), 3)
 
@@ -1412,6 +1454,201 @@ def _hue_dist_12(h_a, h_b):
     return 12 - dh if dh > 6 else dh
 
 
+_WHIPLASH_PAIRS = frozenset({
+    ("vibrant_day", "dark_moody"),
+    ("dark_moody", "vibrant_day"),
+    ("warm_fire", "cool_cyan"),
+    ("cool_cyan", "warm_fire"),
+    ("vibrant_day", "monochrome"),
+    ("monochrome", "vibrant_day"),
+})
+_CAUSE_PAIRS = {
+    ("windup", "strike_slash"): -4.0,
+    ("strike_slash", "impact_blast"): -4.5,
+    ("windup", "impact_blast"): -3.0,
+    ("airborne_rise", "airborne_fall"): -4.5,
+    ("airborne_fall", "landing_crouch"): -4.5,
+    ("airborne_rise", "landing_crouch"): -3.0,
+    ("eye_reveal", "eye_reveal"): -5.0,
+    ("eye_reveal", "grin_pose"): -6.0,
+    ("grin_pose", "eye_reveal"): -5.0,
+    ("chase_dash", "chase_dash"): -3.0,
+    ("strike_slash", "strike_slash"): -2.0,
+}
+_CAUSE_TRIPLES = {
+    ("windup", "strike_slash", "impact_blast"): -8.0,
+    ("airborne_rise", "airborne_fall", "landing_crouch"): -9.0,
+}
+
+
+def _seg_key_class(seg):
+    key = (seg or {}).get("key_class")
+    if key:
+        return str(key)
+    sig = (seg or {}).get("enter_sig") or {}
+    if sig.get("key_class"):
+        return str(sig["key_class"])
+    r = float((seg or {}).get("r", sig.get("r", 80.0)) or 80.0)
+    g = float((seg or {}).get("g", sig.get("g", 90.0)) or 90.0)
+    b = float((seg or {}).get("b", sig.get("b", 110.0)) or 110.0)
+    from .eye import palette_from_mean_rgb
+    return palette_from_mean_rgb(r, g, b)["key_class"]
+
+
+def cluster_clip_palettes(tracks):
+    """Count key_class labels across tracks / link units / samples."""
+    counts = {}
+    for track in tracks or []:
+        units = track.get("link_units") or []
+        labels = []
+        for unit in units:
+            if unit.get("key_class"):
+                labels.append(str(unit["key_class"]))
+        if not labels:
+            for sample in track.get("samples") or []:
+                look = sample.get("look") or {}
+                if look.get("key_class"):
+                    labels.append(str(look["key_class"]))
+                elif "r" in look:
+                    from .eye import palette_from_mean_rgb
+                    labels.append(palette_from_mean_rgb(look.get("r", 0), look.get("g", 0), look.get("b", 0))["key_class"])
+        if not labels:
+            labels.append("cool_cyan")
+        # One vote per clip using the majority label, plus raw unit votes.
+        maj = {}
+        for lab in labels:
+            maj[lab] = maj.get(lab, 0) + 1
+            counts[lab] = counts.get(lab, 0) + 1
+        winner = max(maj, key=maj.get)
+        counts[winner] = counts.get(winner, 0) + 1
+    return counts
+
+
+def assign_phrase_palette_affinity(phrases, palette_counts):
+    """Assign each musical phrase a target key_class from the pool's actual clusters."""
+    available = [k for k, n in sorted((palette_counts or {}).items(), key=lambda kv: (-kv[1], kv[0])) if n > 0]
+    if not available:
+        available = ["cool_cyan", "warm_fire", "dark_moody"]
+    n = max(1, len(phrases or []))
+    assigned = []
+    openers = [k for k in ("dark_moody", "cool_cyan", "monochrome") if k in available] or available
+    mids = [k for k in ("warm_fire", "vibrant_day") if k in available] or available
+    climax = [k for k in ("warm_fire", "vibrant_day", "cool_cyan") if k in available] or available
+    for i, phrase in enumerate(phrases or [{"start": 0.0, "end": 1.0}]):
+        frac = i / max(1, n - 1) if n > 1 else 0.0
+        is_drop = bool(phrase.get("is_drop")) or phrase.get("mode") in {"flurry", "ride"}
+        if is_drop or frac >= 0.72:
+            target = climax[i % len(climax)]
+        elif frac >= 0.38:
+            target = mids[i % len(mids)]
+        else:
+            target = openers[i % len(openers)]
+        assigned.append({
+            "start": float(phrase.get("start", 0.0)),
+            "end": float(phrase.get("end", 0.0)),
+            "target": target,
+            "mode": phrase.get("mode"),
+            "is_drop": bool(phrase.get("is_drop")),
+        })
+    return assigned
+
+
+def _palette_chain_reward(run):
+    run = int(run)
+    if 3 <= run <= 5:
+        return -(5.0 + (run - 3) * 2.0)  # -5, -7, -9
+    if run == 2:
+        return -2.0
+    return 0.0
+
+
+def palette_chain_increment(prev_run, next_run):
+    """Incremental palette-chain cost when extending a same-key run.
+
+    Shot 6+ returns 0.0 so the previous -9.0 reward is not unwound into a +9.0 cliff.
+    """
+    nxt = int(next_run)
+    prev = int(prev_run)
+    if nxt > 5:
+        return 0.0
+    return _palette_chain_reward(nxt) - _palette_chain_reward(prev)
+
+
+def palette_join_cost(last_key, cur_key, chain_len, phrase_boundary=False, bridged=False,
+                      target_affinity=None):
+    """Whiplash penalty and 3-5 shot color-chain reward. Negative is a reward."""
+    cost = 0.0
+    last_key = str(last_key or "")
+    cur_key = str(cur_key or "")
+    if last_key and cur_key and last_key != cur_key:
+        if (last_key, cur_key) in _WHIPLASH_PAIRS and not phrase_boundary and not bridged:
+            cost += 14.0
+        elif not phrase_boundary and not bridged:
+            cost += 4.0
+    if last_key and cur_key and last_key == cur_key:
+        cost += _palette_chain_reward(int(chain_len) + 1)
+    if target_affinity and cur_key == target_affinity:
+        cost -= 3.0
+    elif target_affinity and cur_key and cur_key != target_affinity and not bridged:
+        cost += 1.5
+    return cost
+
+
+def cause_effect_chain_bonus(prev_roles, cur_role, phrase_mode=None, snare_montage=False):
+    """Reward cause-and-effect / gravity / eye chains. Negative is a reward."""
+    if not cur_role:
+        return 0.0
+    roles = [r for r in (prev_roles or ()) if r]
+    bonus = 0.0
+    if roles:
+        pair = (roles[-1], cur_role)
+        bonus += _CAUSE_PAIRS.get(pair, 0.0)
+        if snare_montage and pair[0] in {"eye_reveal", "grin_pose"} and pair[1] in {"eye_reveal", "grin_pose"}:
+            bonus -= 4.0  # pair already negative; extra toward -10 total with triple/snare
+        if len(roles) >= 2:
+            triple = (roles[-2], roles[-1], cur_role)
+            bonus += _CAUSE_TRIPLES.get(triple, 0.0)
+            if snare_montage and triple[0] == "eye_reveal" and triple[2] in {"eye_reveal", "grin_pose"}:
+                bonus -= 2.0
+    if snare_montage and cur_role in {"eye_reveal", "grin_pose"} and roles and roles[-1] in {"eye_reveal", "grin_pose"}:
+        # Ensure the named -10.0 snare eye/grin reward is reachable.
+        if bonus > -10.0:
+            bonus = -10.0
+    return bonus
+
+
+def directional_momentum_bonus(chain_len, same_dir):
+    """Reward sustained 3-4 shot directional momentum runs."""
+    if not same_dir:
+        return 0.0
+    n = int(chain_len)
+    if 3 <= n <= 4:
+        return -6.0 - (n - 3) * 1.5
+    if n == 2:
+        return -2.5
+    if n >= 5:
+        return -3.0
+    return 0.0
+
+
+def join_directional_momentum(chain_dir, chain_len, in_dir, out_dir, pacing="action"):
+    """Score directional continuation for a join.
+
+    ``in_dir`` must already be post-transform, including hflip. Returns
+    ``(momentum_cost, next_chain_len, next_chain_dir)`` where ``momentum_cost``
+    is the negative reward from :func:`directional_momentum_bonus`.
+    """
+    next_chain_len = 1 if out_dir else 0
+    next_chain_dir = out_dir or ""
+    momentum = 0.0
+    if pacing != "emotional" and chain_dir and in_dir == chain_dir:
+        cand_len = int(chain_len) + 1
+        momentum = directional_momentum_bonus(cand_len, True)
+        if out_dir == chain_dir:
+            next_chain_len = cand_len
+    return momentum, next_chain_len, next_chain_dir
+
+
 def plan_join_transition(out_feat, in_feat, transform=None, match_score=0.0, gap=0.0,
                          mark=None, phrase_mode="action", portals=None,
                          out_glow=None, in_glow=None, out_t=None, shared_motifs=()):
@@ -1436,11 +1673,12 @@ def plan_join_transition(out_feat, in_feat, transform=None, match_score=0.0, gap
     m_score = float(match_score or 0.0)
     gap_val = float(gap) if gap else abs(out_sc - in_sc)
 
-    has_shared_motif = bool(shared_motifs)
-    if not has_shared_motif and isinstance(out_feat, dict) and isinstance(in_feat, dict):
+    shared = tuple(shared_motifs or ())
+    if not shared and isinstance(out_feat, dict) and isinstance(in_feat, dict):
         om = set(out_feat.get("motifs") or ())
         im = set(in_feat.get("motifs") or ())
-        has_shared_motif = bool(om & im)
+        shared = tuple(sorted(om & im))
+    vision_shared = tuple(m for m in shared if m in VISION_MATCH_MOTIFS)
     clip_sim = vector_cosine(out_v, in_v) if (out_v and in_v) else None
 
     og = _extract_glow(out_feat, out_glow)
@@ -1483,17 +1721,36 @@ def plan_join_transition(out_feat, in_feat, transform=None, match_score=0.0, gap
 
     luma_diff, rgb_diff = _luma_rgb_diffs(out_t_feat, in_t_feat)
     luma_ok = (luma_diff is None or luma_diff < 45.0)
-    rgb_ok = (rgb_diff is None or rgb_diff < 50.0)
+    g_cost = None
+    e_cost = None
+    out_grid = out_t_feat[8] if len(out_t_feat) > 8 else None
+    in_grid = in_t_feat[8] if len(in_t_feat) > 8 else None
+    out_eoh = out_t_feat[9] if len(out_t_feat) > 9 else None
+    in_eoh = in_t_feat[9] if len(in_t_feat) > 9 else None
+    if out_grid and in_grid:
+        g_cost = fg_grid_cost(out_grid, in_grid)
+    if out_eoh and in_eoh:
+        e_cost = eoh_cost(out_eoh, in_eoh)
+    frame_dist = abs(out_cx - in_cx) + abs(out_cy - in_cy)
+    visual_converge = (
+        g_cost is not None and e_cost is not None
+        and g_cost <= 0.24 and e_cost <= 0.22
+        and luma_diff is not None and luma_diff < 32.0
+        and rgb_diff is not None and rgb_diff < 38.0
+    )
+    motif_converge = bool(vision_shared) and gap_val < 0.14 and frame_dist < 0.22
     match_verified = (
-        (clip_sim is not None and clip_sim >= 0.76)
-        or has_shared_motif
-        or (m_score >= 0.86 and gap_val < 0.14 and rgb_ok)
+        (clip_sim is not None and clip_sim >= 0.78)
+        or visual_converge
+        or motif_converge
     )
     if m_score >= 0.80 and luma_ok and match_verified:
         anchor = (
             round(_clamp01(0.5 * (out_cx + in_cx)), 4),
             round(_clamp01(0.5 * (out_cy + in_cy)), 4),
         )
+        # Cap the hard-match bonus so directional whips, zooms, spins, glow, and
+        # verified portals can still win on joins that are not true visual twins.
         return "match", -8.0, anchor
 
     if glow_strong and glow_aligned:
@@ -1581,8 +1838,20 @@ def plan_join_transition(out_feat, in_feat, transform=None, match_score=0.0, gap
         )
         return whip_dir, -4.5, (0.5, 0.5)
 
+    if isinstance(mark, dict) and mark.get("in_breath") and phrase_mode != "emotional":
+        return "breath_blackout", -5.5, (0.5, 0.5)
     if isinstance(mark, dict) and float(mark.get("drop") or 0.0) >= 0.45:
-        return ("cam_shake_soft" if phrase_mode == "emotional" else "cam_shake_hard"), -4.0, (0.5, 0.5)
+        if phrase_mode == "emotional":
+            return "cam_shake_soft", -4.0, (0.5, 0.5)
+        drop_anchor = (round(_clamp01(in_cx), 4), round(_clamp01(in_cy), 4))
+        if max(out_mag, in_mag) >= 16.0:
+            return "fisheye_punch", -5.0, drop_anchor
+        return "cam_shake_hard", -4.0, (0.5, 0.5)
+    if max(out_mag, in_mag) >= 18.0 and gap_val >= 0.12 and phrase_mode != "emotional":
+        return "displace_warp", -3.5, (
+            round(_clamp01(0.5 * (out_cx + in_cx)), 4),
+            round(_clamp01(0.5 * (out_cy + in_cy)), 4),
+        )
     if gap_val >= 0.18 or stopped:
         return ("dissolve" if phrase_mode == "emotional" else "blur_dissolve"), 0.0, (0.5, 0.5)
     return "cut", 0.0, (0.5, 0.5)
@@ -1951,20 +2220,37 @@ def _elastic_snap(state_t, dur, remain, duration, targets, target_times, allow_e
         speed_cand = dur / play_cand
         if not (min_speed <= speed_cand <= max_speed):
             continue
-        # Only retime for meaningful locks (phrase boundary or >= 7% intentional speed pull onto a hard kick).
+        # Retime onto beats/snares/kicks even for modest speed pulls so post-snap
+        # cuts stay inside a 60 ms lock instead of drifting 80-250 ms off-grid.
         dev = abs(speed_cand - 1.0)
-        if not is_bound and dev < 0.07:
+        dist_ms = abs((state_t + play_cand) - t_cand) * 1000.0
+        if not is_bound and dev < 0.025 and dist_ms > 60.0:
             continue
-        score = weight - dev * 16.0
+        score = weight - dev * 12.0
+        if dist_ms <= 60.0:
+            score += 2.4
         if best is None or score > best[0]:
             best = (score, play_cand, round(speed_cand, 4), is_bound, tkind)
 
     if best is not None and (
         best[3]
-        or best[0] >= 3.2
+        or best[0] >= 2.6
         or (phrase_mode == "flurry" and best[4] == "eighth" and best[0] >= 1.2)
+        or abs((state_t + best[1]) - natural_end) <= 0.18
     ):
-        return round(best[1], 4), dur, best[2], best[3]
+        play_out = round(best[1], 4)
+        # Keep the snapped out-point on the chosen target; never leave a >60 ms miss
+        # when a legal target was selected.
+        return play_out, dur, best[2], best[3]
+    # Last chance: if the natural end is within 60 ms of a strong target, keep 1.0x.
+    for check in (idx - 1, idx, idx + 1):
+        if 0 <= check < len(targets) and abs(targets[check][0] - natural_end) <= 0.06:
+            tkind = targets[check][3] if len(targets[check]) >= 4 else ""
+            if tkind == "eighth" and phrase_mode != "flurry":
+                continue
+            locked_play = round(targets[check][0] - state_t, 4)
+            if locked_play >= floor_play:
+                return locked_play, dur, round(dur / locked_play, 4) if locked_play else 1.0, targets[check][2]
     return dur, dur, 1.0, False
 
 
@@ -1990,6 +2276,53 @@ def excerpt_from(track, seg, source_dur):
         "quality": round(float(seg.get("quality", 0.5)), 3),
         "tier": seg.get("tier") or ("connector" if source_dur < 1.8 else ("action" if source_dur < 3.8 else "hero")),
     }
+
+
+def _lock_plan_to_beats(plan, duration, target_times, max_err=0.06):
+    """Nudge internal cut points onto nearby beats/snares/kicks without changing total duration."""
+    if not plan or not target_times:
+        return plan
+    target = max(1, int(round(float(duration) * FPS)))
+    locked = [dict(shot) for shot in plan]
+    locked[0]["start"] = 0.0
+    for i in range(1, len(locked)):
+        cut_t = float(locked[i].get("start") or 0.0)
+        idx = bisect_left(target_times, cut_t)
+        nearest = None
+        nearest_d = max_err + 1.0
+        for check in (idx - 1, idx):
+            if 0 <= check < len(target_times):
+                d = abs(float(target_times[check]) - cut_t)
+                if d < nearest_d:
+                    nearest_d = d
+                    nearest = float(target_times[check])
+        if nearest is None or nearest_d > max_err or nearest_d <= 1e-4:
+            continue
+        # Never nudge a climax apex anchor off its locked peak by moving either cut.
+        if locked[i].get("anchor") or locked[i - 1].get("anchor"):
+            continue
+        prev_start = float(locked[i - 1].get("start") or 0.0)
+        next_end = float(locked[i].get("end") or duration)
+        if nearest - prev_start < 0.40 or next_end - nearest < 0.40:
+            continue
+        locked[i - 1]["end"] = round(nearest, 3)
+        locked[i]["start"] = round(nearest, 3)
+        prev_slot = max(0.05, locked[i - 1]["end"] - locked[i - 1]["start"])
+        cur_slot = max(0.05, locked[i]["end"] - locked[i]["start"])
+        prev_src = float((locked[i - 1].get("excerpt") or {}).get("dur") or prev_slot)
+        cur_src = float((locked[i].get("excerpt") or {}).get("dur") or cur_slot)
+        locked[i - 1]["planned_speed"] = round(prev_src / prev_slot, 4)
+        locked[i]["planned_speed"] = round(cur_src / cur_slot, 4)
+    # Re-quantize onto the frame grid while preserving locked cut times within 1 frame.
+    cursor = 0
+    for i, shot in enumerate(locked):
+        want_end = target if i == len(locked) - 1 else min(target, max(cursor + 1, int(round(float(shot["end"]) * FPS))))
+        shot["start"] = round(cursor / FPS, 3)
+        shot["end"] = round(want_end / FPS, 3)
+        cursor = want_end
+    locked[0]["start"] = 0.0
+    locked[-1]["end"] = round(target / FPS, 3)
+    return locked
 
 
 def _fit(plan, duration):
@@ -2142,9 +2475,11 @@ _ACTION_FRAMINGS = frozenset({"medium_action", "wide_sakuga", "impact_flash"})
 _BRIDGE_TRANSITIONS = frozenset({
     "whip_zoom_out", "whip_zoom_in", "glow_match",
     "luma_portal_dark", "luma_portal_bright", "silhouette_wipe",
+    "fisheye_punch", "lens_zoom", "displace_warp",
 })
 _LINK_TRANSITIONS = _BRIDGE_TRANSITIONS | frozenset({
     "whip_left", "whip_right", "whip_up", "whip_down", "spin_cw", "spin_ccw", "match",
+    "impact_frame_bw", "impact_invert", "breath_blackout",
 })
 
 
@@ -2243,7 +2578,12 @@ def _infer_seg_meta(seg, track_times, track_samples, seg_in, seg_out):
     has_core = bool(seg.get("enter_sig") and seg.get("action_type"))
     has_comp = all(k in seg for k in ("framing_class", "unreadable_dark", "static_reaction"))
     if has_core and has_comp:
-        return seg
+        out = dict(seg)
+        out.setdefault("key_class", _seg_key_class(out))
+        out.setdefault("static_filler", bool(out.get("static_reaction")))
+        out.setdefault("kinetic_role", out.get("kinetic_role"))
+        out.setdefault("band_artifact_score", float(out.get("band_artifact_score") or 0.0))
+        return out
     out = dict(seg)
     if track_samples and track_times:
         i_a = bisect_left(track_times, float(seg_in) - 0.05)
@@ -2302,6 +2642,10 @@ def _infer_seg_meta(seg, track_times, track_samples, seg_in, seg_out):
     out.setdefault("framing_class", fc)
     out.setdefault("unreadable_dark", dark)
     out.setdefault("static_reaction", reaction)
+    out.setdefault("key_class", _seg_key_class(out))
+    out.setdefault("static_filler", bool(out.get("static_reaction")))
+    out.setdefault("kinetic_role", out.get("kinetic_role"))
+    out.setdefault("band_artifact_score", float(out.get("band_artifact_score") or 0.0))
     return out
 
 
@@ -2341,6 +2685,8 @@ def _unit_to_segment(unit, clip_id):
         "coherent_travel", "can_hflip", "can_reverse", "allow_vflip",
         "in_window", "out_window", "shot_bounds",
         "framing_class", "unreadable_dark", "static_reaction",
+        "key_class", "dom_hue_12", "dom_sat", "dom_val", "warmth",
+        "band_artifact_score", "static_filler", "kinetic_role",
     ):
         if key in unit:
             seg[key] = unit[key]
@@ -2394,6 +2740,8 @@ def _merge_track_candidates(track, base_segs, track_times, track_samples):
                     "coherent_travel", "can_hflip", "can_reverse", "allow_vflip",
                     "in_window", "out_window", "shot_bounds",
                     "framing_class", "unreadable_dark", "static_reaction",
+                    "key_class", "dom_hue_12", "dom_sat", "dom_val", "warmth",
+                    "band_artifact_score", "static_filler", "kinetic_role",
                 ):
                     if key in u:
                         enriched[key] = u[key]
@@ -2585,6 +2933,17 @@ def search(tracks, beats, duration, start, kicks=None, downbeats=None, note="", 
         set(mark_times) | set(strong_snare_times) | set(raw_kick_times) | set(drop_boundaries) | set(user_cuts)
     )
     use_clip = _clip_enabled(tracks)
+    visual_links = mine_visual_links(tracks, top_k=24, min_sim=0.80) if (tracks and use_clip) else []
+    visual_pair_keys = set()
+    visual_pair_sim = {}
+    visual_clip_pair_keys = set()
+    for link in visual_links:
+        a = (link["clip_a"], round(float(link["in_a"]), 2))
+        b = (link["clip_b"], round(float(link["in_b"]), 2))
+        visual_pair_keys.add(frozenset((a, b)))
+        visual_pair_sim[frozenset((a, b))] = float(link["sim"])
+        # Clip-only keys still mark a mined pair, but search only grants a small bonus.
+        visual_clip_pair_keys.add(frozenset((("clip", link["clip_a"]), ("clip", link["clip_b"]))))
 
     # Index sample timestamps once for O(log N) lookups without mutating caller tracks.
     track_times = {}
@@ -2710,6 +3069,9 @@ def search(tracks, beats, duration, start, kicks=None, downbeats=None, note="", 
                 "unreadable_dark": seg_dark,
                 "static_reaction": seg_reaction,
                 "motifs": _norm_motifs(seg),
+                "key_class": _seg_key_class(seg),
+                "kinetic_role": seg.get("kinetic_role"),
+                "static_filler": bool(seg.get("static_filler", seg.get("static_reaction", False))),
                 "shot_bounds": shot_bounds,
                 "pre_hflip": pre_hflip,
                 "pre_rev": pre_rev,
@@ -2721,6 +3083,20 @@ def search(tracks, beats, duration, start, kicks=None, downbeats=None, note="", 
 
     if not catalog:
         raise ValueError("Could not place any shots.")
+
+    palette_counts = cluster_clip_palettes(tracks)
+    if not any(palette_counts.values()):
+        palette_counts = cluster_clip_palettes([
+            {"clip": e["clip"], "link_units": [e["seg"]], "samples": e["track"].get("samples")}
+            for e in catalog
+        ])
+    phrase_affinities = assign_phrase_palette_affinity(phrases, palette_counts)
+
+    def _affinity_at(when):
+        for item in phrase_affinities:
+            if item["start"] - 1e-6 <= when < item["end"] + 1e-6:
+                return item["target"]
+        return phrase_affinities[-1]["target"] if phrase_affinities else None
 
     all_clip_ids = frozenset(tr["clip"] for tr in tracks)
     if brief:
@@ -2775,6 +3151,7 @@ def search(tracks, beats, duration, start, kicks=None, downbeats=None, note="", 
         "used": frozenset(),
         "used_spans": (),
         "clip_counts": {},
+        "clip_last_t": {},
         "recent_clips": (),
         "used_anchors": frozenset(),
         "used_moments": frozenset(),
@@ -2789,6 +3166,9 @@ def search(tracks, beats, duration, start, kicks=None, downbeats=None, note="", 
         "framing_run_len": 0,
         "used_reaction_clips": frozenset(),
         "recent_action_types": (),
+        "palette_chain": "",
+        "palette_run": 0,
+        "kinetic_roles": (),
         "shots": [],
     }]
     done = []
@@ -2802,6 +3182,7 @@ def search(tracks, beats, duration, start, kicks=None, downbeats=None, note="", 
             used = state["used"]
             used_spans = state["used_spans"]
             clip_counts = state["clip_counts"]
+            clip_last_t = state.get("clip_last_t") or {}
             recent_clips = state["recent_clips"]
             used_anchors = state["used_anchors"]
             used_moments = state["used_moments"]
@@ -2816,6 +3197,9 @@ def search(tracks, beats, duration, start, kicks=None, downbeats=None, note="", 
             framing_run_len = state["framing_run_len"]
             used_reaction_clips = state["used_reaction_clips"]
             recent_action_types = state["recent_action_types"]
+            palette_chain = state.get("palette_chain") or ""
+            palette_run = int(state.get("palette_run") or 0)
+            kinetic_roles = state.get("kinetic_roles") or ()
             has_unused = len(used & active_pool_clips) < len(active_pool_clips)
             last = state["last"]
             last_clip = last["clip"] if last else None
@@ -2891,9 +3275,19 @@ def search(tracks, beats, duration, start, kicks=None, downbeats=None, note="", 
                 seg_dark = entry["unreadable_dark"]
                 seg_reaction = entry["static_reaction"]
                 seg_motifs = entry["motifs"]
+                seg_key_class = entry.get("key_class") or _seg_key_class(seg)
+                seg_role = entry.get("kinetic_role")
+                seg_filler = bool(entry.get("static_filler"))
                 if not brief and has_unused and clip_id in used:
                     continue
                 if last_clip is not None and clip_id == last_clip:
+                    continue
+                if (
+                    len(active_pool_clips) >= 20
+                    and clip_counts.get(clip_id, 0) >= 2
+                    and clip_last_t.get(clip_id) is not None
+                    and (state_t - float(clip_last_t.get(clip_id))) < 12.0
+                ):
                     continue
                 reaction_repeat_pen = 0.0
                 if pacing != "emotional" and seg_reaction and (
@@ -3022,6 +3416,7 @@ def search(tracks, beats, duration, start, kicks=None, downbeats=None, note="", 
                         continue
                     overlap_pen = 220.0 if overlaps else 0.0
 
+                    join_mark = None
                     if last_feat is not None:
                         blocked = []
                         if rev_count >= max_rev_allowed or src_dur > 2.2:
@@ -3107,6 +3502,20 @@ def search(tracks, beats, duration, start, kicks=None, downbeats=None, note="", 
                         bonus = beat_bonus(state_t + play, marks, phase, mark_times)
                         link_quality = min(1.0, max(0.0, quality))
 
+                    clip_sim = None
+                    if last_feat is not None and use_clip:
+                        try:
+                            out_t_feat = _as_feat_tuple(eff_out_feat) if eff_out_feat is not None else None
+                            in_t_feat = _as_feat_tuple(eff_in_feat) if eff_in_feat is not None else None
+                            if (
+                                out_t_feat and in_t_feat
+                                and len(out_t_feat) > 7 and len(in_t_feat) > 7
+                                and out_t_feat[7] and in_t_feat[7]
+                            ):
+                                clip_sim = float(vector_cosine(out_t_feat[7], in_t_feat[7]))
+                        except (TypeError, ValueError, IndexError):
+                            clip_sim = None
+
                     step_reserved = (
                         {k: v for k, v in reserved_anchors.items() if k != seg_key}
                         if apex_in_reach
@@ -3154,6 +3563,10 @@ def search(tracks, beats, duration, start, kicks=None, downbeats=None, note="", 
                         internal_bonus = beat_bonus(peak_tl, marks, "impact", mark_times) * 0.75
 
                     clip_count = clip_counts.get(clip_id, 0)
+                    pool_n = len(active_pool_clips)
+                    unused_fraction = (
+                        1.0 - (len(used & active_pool_clips) / pool_n) if pool_n else 0.0
+                    )
                     if brief:
                         repeat = 10.0 * clip_count
                         if (
@@ -3169,9 +3582,14 @@ def search(tracks, beats, duration, start, kicks=None, downbeats=None, note="", 
                             repeat = 14.0 * clip_count
                             if clip_id in recent_clips:
                                 repeat += 28.0
-                    if duration <= 20.0 and len(active_pool_clips) >= 12 and clip_count > 0:
-                        if (len(used & active_pool_clips) / len(active_pool_clips)) < 0.70:
-                            repeat = max(repeat, 55.0 * clip_count)
+                    repeat = max(
+                        repeat,
+                        clip_repeat_penalty(clip_count, pool_n, unused_fraction, duration=duration),
+                    )
+                    if clip_count >= 2 and pool_n >= 20:
+                        last_used_t = clip_last_t.get(clip_id)
+                        if last_used_t is not None and (state_t - float(last_used_t)) < 12.0:
+                            continue
 
                     raw_cost = state_cost + flow - bonus + bias_by_clip[clip_id] + repeat + black_penalty
                     if last_feat is not None:
@@ -3190,9 +3608,11 @@ def search(tracks, beats, duration, start, kicks=None, downbeats=None, note="", 
                         if b_idx > 0:
                             min_dist = min(min_dist, abs(beat_snare_times[b_idx - 1] - end_t))
                         if min_dist > 0.15:
-                            offbeat_pen = 26.0
+                            offbeat_pen = 32.0
                         elif min_dist > 0.085:
-                            offbeat_pen = 16.0
+                            offbeat_pen = 22.0
+                        elif min_dist > 0.060:
+                            offbeat_pen = 14.0
                     snare_hit_near = _snare_near(state_t + play, strong_snare_times) or _snare_near(state_t, strong_snare_times)
                     dur_cost = _duration_cost(
                         play, quality, phase, short_streak,
@@ -3215,19 +3635,12 @@ def search(tracks, beats, duration, start, kicks=None, downbeats=None, note="", 
 
                     base_out_feat = out_feat if out_feat is not None else _get_out_feat(track, clip_id, out_t)
                     next_out_feat_tx, next_out_glow_tx = _apply_tx_to_out_feat(tx, in_feat, base_out_feat, out_glow)
+                    # eff_in_feat already has tx (including hflip) applied.
                     in_dir = _screen_travel_dir(eff_in_feat)
                     out_dir = _screen_travel_dir(next_out_feat_tx)
-                    momentum_bonus = 0.0
-                    next_chain_len = 1 if out_dir else 0
-                    next_chain_dir = out_dir
-                    if pacing != "emotional" and chain_dir and in_dir == chain_dir:
-                        cand_len = chain_len + 1
-                        if 2 <= cand_len <= 4:
-                            momentum_bonus = 4.0 + 2.0 * (cand_len - 2)
-                        else:
-                            momentum_bonus = 1.5
-                        if out_dir == chain_dir:
-                            next_chain_len = cand_len
+                    momentum_bonus, next_chain_len, next_chain_dir = join_directional_momentum(
+                        chain_dir, chain_len, in_dir, out_dir, pacing=pacing,
+                    )
                     diversity_cost = 0.0
                     jitter_pen = 0.0
                     if pacing != "emotional":
@@ -3296,10 +3709,69 @@ def search(tracks, beats, duration, start, kicks=None, downbeats=None, note="", 
                             comp_cost += 25.0
                         comp_cost += reaction_repeat_pen
 
+                    phrase_boundary = bool(
+                        cur_phrase and abs(state_t - float(cur_phrase.get("start", -9))) <= 0.12
+                    )
+                    bridged = planned_tr in {
+                        "optical_flash", "neon_leak", "flash", "luma_portal_dark",
+                        "luma_portal_bright", "silhouette_wipe", "whip_zoom_in",
+                    } or (isinstance(join_mark, dict) and join_mark.get("flash"))
+                    pal_cost = 0.0
+                    next_palette_run = 1
+                    next_palette_chain = seg_key_class
+                    if last_feat is not None:
+                        last_key = palette_chain or _seg_key_class(last_unit or {})
+                        if last_key and seg_key_class and last_key == seg_key_class:
+                            next_palette_run = palette_run + 1
+                        pal_cost = palette_join_cost(
+                            last_key, seg_key_class, 0,
+                            phrase_boundary=phrase_boundary, bridged=bridged,
+                            target_affinity=_affinity_at(state_t),
+                        )
+                        if last_key and seg_key_class and last_key == seg_key_class:
+                            # Incremental chain reward: 3-5 shot runs are not farmed,
+                            # and shot 6 does not unwind the previous -9.0 into +9.0.
+                            pal_cost += palette_chain_increment(palette_run, next_palette_run)
+                    else:
+                        pal_cost = palette_join_cost(
+                            "", seg_key_class, 0, target_affinity=_affinity_at(state_t),
+                        )
+                    snare_montage = bool(
+                        phrase_mode == "flurry"
+                        or (_snare_near(state_t, strong_snare_times) and phrase_mode in {"flurry", "action", "build"})
+                    )
+                    cause_bonus = cause_effect_chain_bonus(
+                        kinetic_roles, seg_role, phrase_mode=phrase_mode, snare_montage=snare_montage,
+                    )
+                    next_roles = (tuple(kinetic_roles) + ((seg_role,) if seg_role else ()))[-3:]
+                    visual_bonus = 0.0
+                    if last_clip is None and visual_links:
+                        if any(clip_id in (link["clip_a"], link["clip_b"]) for link in visual_links):
+                            visual_bonus = -8.0
+                    elif last_clip is not None:
+                        pair_units = frozenset((
+                            (last_clip, round(float(last_in), 2)),
+                            (clip_id, round(float(seg_in), 2)),
+                        ))
+                        pair_clips = frozenset((("clip", last_clip), ("clip", clip_id)))
+                        if pair_units in visual_pair_keys:
+                            sim = visual_pair_sim.get(pair_units, 0.84)
+                            visual_bonus = -22.0 - 12.0 * max(0.0, sim - 0.80)
+                        elif pair_clips in visual_clip_pair_keys:
+                            visual_bonus = -4.0
+                    filler_pen = 0.0
+                    if (seg_filler or seg_reaction) and pacing != "emotional" and phrase_mode in {
+                        "flurry", "action", "build", "ride", None,
+                    }:
+                        filler_pen = 26.0
+                    if float(seg.get("band_artifact_score") or 0.0) >= 0.58:
+                        filler_pen += 40.0
+
                     step_rank = (
                         cut_cost + dur_cost + phrase_cost + hero_save_cost + speed_reg
                         + diversity_cost + jitter_pen + offbeat_pen + comp_cost
-                        - quality_reward - momentum_bonus - bonus * 1.5 - internal_bonus
+                        + (0.35 * pal_cost) + filler_pen + cause_bonus + visual_bonus
+                        + momentum_bonus - quality_reward - bonus * 1.5 - internal_bonus
                         + bias_by_clip[clip_id] + repeat + black_penalty + overlap_pen + sem_cost
                     )
                     total_rank = state_rank + step_rank
@@ -3316,6 +3788,7 @@ def search(tracks, beats, duration, start, kicks=None, downbeats=None, note="", 
                         "sem_fit": sem_fit, "is_avoid": is_avoid,
                         "is_anchor": is_anchor, "anchor_key": anchor_key,
                         "match_score": match_score, "shared_motifs": shared_motifs,
+                        "clip_sim": clip_sim,
                         "seg_motifs": seg_motifs, "planned_apex": planned_apex,
                         "tx": tx, "tx_lift": tx_lift, "planned_tr": planned_tr,
                         "anchor_xy": [round(float(anchor_xy[0]), 4), round(float(anchor_xy[1]), 4)],
@@ -3327,6 +3800,9 @@ def search(tracks, beats, duration, start, kicks=None, downbeats=None, note="", 
                         "next_framing_run_len": next_framing_run_len,
                         "chain_dir": next_chain_dir, "chain_len": next_chain_len,
                         "portals": entry["portals"],
+                        "palette_chain": next_palette_chain,
+                        "palette_run": next_palette_run,
+                        "kinetic_roles": next_roles,
                     })
             step.sort(key=lambda item: (item["rate"], 0 if item["seg"]["phase"] == "follow" else 1, -item["play"]))
             top_five = step[:5]
@@ -3422,6 +3898,10 @@ def search(tracks, beats, duration, start, kicks=None, downbeats=None, note="", 
                     "portal_hint": seg_item.get("portal_hint") if seg_item.get("portal_hint") is not None else "",
                     "match_cut_score": round(float(item["match_score"]), 3),
                     "shared_motifs": list(item["shared_motifs"]),
+                    "clip_sim": (
+                        round(float(item["clip_sim"]), 4)
+                        if item.get("clip_sim") is not None else None
+                    ),
                     "planned_apex": item["planned_apex"],
                     "reason": reason,
                     "candidates": candidates,
@@ -3431,6 +3911,8 @@ def search(tracks, beats, duration, start, kicks=None, downbeats=None, note="", 
                 next_streak = (parent["short_streak"] + 1) if item["play"] < 1.15 else 0
                 next_counts = dict(parent["clip_counts"])
                 next_counts[clip_id] = next_counts.get(clip_id, 0) + 1
+                next_last_t = dict(parent.get("clip_last_t") or {})
+                next_last_t[clip_id] = round(float(parent["t"]), 3)
                 next_recent = (parent["recent_clips"] + (clip_id,))[-2:]
                 next_spans = parent["used_spans"] + ((clip_id, round(float(seg_item["in"]), 2), round(float(item["out"]), 2)),)
                 next_anchors = parent["used_anchors"] | ({item["anchor_key"]} if item["anchor_key"] else set())
@@ -3469,6 +3951,7 @@ def search(tracks, beats, duration, start, kicks=None, downbeats=None, note="", 
                     "used": parent["used"] | {clip_id},
                     "used_spans": next_spans,
                     "clip_counts": next_counts,
+                    "clip_last_t": next_last_t,
                     "recent_clips": next_recent,
                     "used_anchors": next_anchors,
                     "used_moments": next_moments,
@@ -3485,6 +3968,9 @@ def search(tracks, beats, duration, start, kicks=None, downbeats=None, note="", 
                         {clip_id} if item["static_reaction"] else frozenset()
                     ),
                     "recent_action_types": next_atypes,
+                    "palette_chain": item.get("palette_chain") or "",
+                    "palette_run": int(item.get("palette_run") or 0),
+                    "kinetic_roles": item.get("kinetic_roles") or (),
                     "shots": next_shots,
                 })
         if not pool:
@@ -3549,6 +4035,7 @@ def search(tracks, beats, duration, start, kicks=None, downbeats=None, note="", 
         if not item["shots"]:
             continue
         plan = _fit(item["shots"], duration)
+        plan = _lock_plan_to_beats(plan, duration, beat_snare_times, max_err=0.06)
         key = tuple(
             (shot["excerpt"]["clip"], round(shot["excerpt"]["start"], 1), round(shot["excerpt"]["dur"], 1))
             for shot in plan
@@ -3628,10 +4115,12 @@ def _sig_to_feat(sig, embed_source=None, shot_bounds=None, use_clip=False, t_ove
     raw_eoh = sig.get("eoh")
     eoh = raw_eoh if _has_nonzero_eoh(raw_eoh) else None
     t_val = float(sig.get("t", 0.0)) if t_override is None else float(t_override)
-    vec = (
-        nearest_fg_vector(embed_source, t_val, slack=0.45, shot_bounds=shot_bounds)
-        if (use_clip and embed_source) else None
-    )
+    vec = sig.get("fg_vector") or sig.get("vector")
+    if not vec:
+        vec = (
+            nearest_fg_vector(embed_source, t_val, slack=0.45, shot_bounds=shot_bounds)
+            if (use_clip and embed_source) else None
+        )
     return (mv, mag, scale, cx, cy, cam_feat, False, vec, grid, eoh)
 
 

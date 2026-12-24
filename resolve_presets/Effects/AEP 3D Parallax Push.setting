@@ -1,0 +1,38 @@
+{
+	Tools = ordered() {
+		AEP_3DParallaxPush = GroupOperator {
+			Inputs = ordered() {
+				MainInput1 = InstanceInput { SourceOp = "Plate", Source = "Input", },
+			},
+			Outputs = { MainOutput1 = InstanceOutput { SourceOp = "PushRender", Source = "Output", } },
+			ViewInfo = GroupInfo { Pos = { 0, 0 } },
+			Tools = ordered() {
+				PushZ = LUTLookup { Inputs = { Source = Input { Value = FuID { "Duration" }, }, Curve = Input { Value = FuID { "Easing" }, }, EaseIn = Input { Value = FuID { "Sine" }, }, EaseOut = Input { Value = FuID { "Sine" }, }, Scale = Input { Value = -0.85, }, Offset = Input { Value = 2.15, }, }, },
+				PushTilt = LUTLookup { Inputs = { Source = Input { Value = FuID { "Duration" }, }, Curve = Input { Value = FuID { "Easing" }, }, EaseIn = Input { Value = FuID { "Sine" }, }, EaseOut = Input { Value = FuID { "Cubic" }, }, Scale = Input { Value = 4.5, }, Offset = Input { Value = -1.2, }, }, },
+				Plate = Transform { Inputs = {
+					Edges = Input { Value = 3, },
+				}, ViewInfo = OperatorInfo { Pos = { 0, 0 } }, },
+				HeroPlane = ImagePlane3D { Inputs = {
+					MaterialInput = Input { SourceOp = "Plate", Source = "Output", },
+					["Transform3DOp.Translate.Z"] = Input { Value = 0, },
+				}, ViewInfo = OperatorInfo { Pos = { 110, 0 } }, },
+				PushCam = Camera3D { Inputs = {
+					["Transform3DOp.Translate.Z"] = Input { SourceOp = "PushZ", Source = "Value", },
+					["Transform3DOp.Rotate.X"] = Input { SourceOp = "PushTilt", Source = "Value", },
+					AoV = Input { Value = 22.0, },
+				}, ViewInfo = OperatorInfo { Pos = { 110, 70 } }, },
+				PushMerge = Merge3D { Inputs = {
+					SceneInput1 = Input { SourceOp = "HeroPlane", Source = "Output", },
+					SceneInput2 = Input { SourceOp = "PushCam", Source = "Output", },
+				}, ViewInfo = OperatorInfo { Pos = { 220, 20 } }, },
+				PushRender = Renderer3D { Inputs = {
+					SceneInput = Input { SourceOp = "PushMerge", Source = "Output", },
+					CameraSelector = Input { Value = FuID { "PushCam" }, },
+					Width = Input { Value = 1920, },
+					Height = Input { Value = 1080, },
+				}, ViewInfo = OperatorInfo { Pos = { 330, 20 } }, },
+			},
+		}
+	},
+	ActiveTool = "AEP_3DParallaxPush"
+}
