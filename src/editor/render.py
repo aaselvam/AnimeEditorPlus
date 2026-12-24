@@ -2,9 +2,10 @@
 from pathlib import Path
 
 from . import compositor, finishing, interpolate, limits, transitions, velocity
-from .edit import FPS, Shot
-from .looks import (LOOKS, shot_filter, speed_is_active, speed_keyframes,
-                    speed_source_seconds, speed_spec, transition_spec)
+from .edit import FPS, Shot, normalize_transform
+from .looks import (LOOKS, base as looks_base, bounce_tail_filtergraph, reverse_prefix_filter,
+                    shot_filter, shot_transform_spatial_filters, speed_is_active, speed_keyframes,
+                    speed_source_seconds, speed_spec)
 from .media import ffmpeg, ffmpeg_run
 from src.resolve.xml import export
 
@@ -57,11 +58,20 @@ def _build_norm_map(tracks):
     return norm_map
 
 
-def _make_shot(*args, composite=None, look=None, framing=None, interp=None, **kwargs):
+def _make_shot(*args, composite=None, look=None, framing=None, interp=None,
+               transform=None, transition_anchor_xy=None, **kwargs):
     try:
-        return Shot(*args, composite=composite, look=look, framing=framing, interp=interp, **kwargs)
+        return Shot(*args, composite=composite, look=look, framing=framing, interp=interp,
+                    transform=transform, transition_anchor_xy=transition_anchor_xy, **kwargs)
     except TypeError:
-        return Shot(*args, **kwargs)
+        try:
+            return Shot(*args, composite=composite, look=look, framing=framing, interp=interp,
+                        transform=transform, **kwargs)
+        except TypeError:
+            try:
+                return Shot(*args, composite=composite, look=look, framing=framing, interp=interp, **kwargs)
+            except TypeError:
+                return Shot(*args, **kwargs)
 
 
 def _track_cuts_map(tracks):
@@ -123,6 +133,10 @@ def _shot_source_window(clip, item, preroll=0, handle=0):
         needed_no_handle = (lead + visible) / FPS + 0.06
     source_len = needed_no_handle + (handle / FPS)
 
+    tx = normalize_transform(item.get("transform"))
+    if tx and tx.get("reverse"):
+        source_len = min(2.5, source_len)
+
     if available and start + source_len > available:
         if start + needed_no_handle <= available:
             source_len = available - start
@@ -149,6 +163,42 @@ def render_shot(clips, item, dest, preroll=0, handle=0, blur_in=None, blur_out=N
     # When backed by a Flowframes high-FPS proxy, disable FFmpeg frame-blending ghosting.
     use_proxy = bool(interp_proxy and interp_proxy.get("path"))
     filter_speed = active_speed
+    tx = normalize_transform(item.get("transform"))
+
+    if use_proxy:
+        input_path = interp_proxy["path"]
+        input_start = max(0.0, start - float(interp_proxy.get("trim_start", 0.0)))
+    else:
+        input_path = clip.path
+        input_start = start
+
+    if tx and tx.get("bounce_tail_s") and slot >= 4:
+        pre_parts = [looks_base(), *shot_transform_spatial_filters(
+            tx, slot_seconds=slot_seconds, preroll_frames=lead, fps=FPS,
+        )]
+        if norm_filter:
+            pre_parts.append(norm_filter)
+        base_str = looks_base()
+        post_full = shot_filter(
+            item.get("effect", "none"), total, blur_in, blur_out, tint_in, tint_out,
+            correct=item.get("correct"), look=look,
+            edge_in=edge_in, edge_out=edge_out, normalize="",
+            slot_seconds=slot_seconds, preroll_frames=lead,
+        )
+        post_vf = ""
+        if post_full.startswith(base_str + ","):
+            post_vf = post_full[len(base_str) + 1:]
+        elif post_full != base_str:
+            post_vf = post_full
+        graph = bounce_tail_filtergraph(
+            ",".join(pre_parts), post_vf,
+            slot_frames=slot, lead_frames=lead, handle_frames=handle,
+            bounce_s=tx["bounce_tail_s"], fps=FPS,
+        )
+        run(["-ss", f"{input_start:.3f}", "-t", f"{min(2.5, source_len):.3f}", "-i", str(input_path), "-an",
+             "-filter_complex", graph, "-map", "[outv]", "-frames:v", str(total), *_ENC_ARGS, str(dest)])
+        return clip, slot, lead, spd, source_body
+
     try:
         vf = shot_filter(
             item.get("effect", "none"), total, blur_in, blur_out, tint_in, tint_out,
@@ -156,7 +206,7 @@ def render_shot(clips, item, dest, preroll=0, handle=0, blur_in=None, blur_out=N
             speed=filter_speed, slot_seconds=slot_seconds, lead_seconds=lead_seconds,
             edge_in=edge_in, edge_out=edge_out,
             normalize=norm_filter, slowmo_blend=not use_proxy, skip_setpts=is_spline,
-            slot_frames=slot, preroll_frames=lead,
+            slot_frames=slot, preroll_frames=lead, transform=tx,
         )
     except TypeError:
         vf = shot_filter(
@@ -170,147 +220,25 @@ def render_shot(clips, item, dest, preroll=0, handle=0, blur_in=None, blur_out=N
     if is_spline and active_speed:
         pts = velocity.compile_setpts(active_speed, slot_seconds=slot_seconds, lead_seconds=lead_seconds)
         if pts:
-            vf = f"{pts},{vf}"
+            rev_prefix = reverse_prefix_filter(2.5)
+            if tx and tx.get("reverse") and vf.startswith(rev_prefix + ","):
+                vf = f"{rev_prefix},{pts},{vf[len(rev_prefix) + 1:]}"
+            else:
+                vf = f"{pts},{vf}"
 
     # Only pad with a cloned tail when the slot or outgoing transition handle needs extra frames.
-    if (not active_speed and slot > visible) or handle > 0:
+    if (not active_speed and slot > visible) or handle > 0 or (tx and tx.get("reverse")):
         pad = max(0.4, (max(0, slot - visible) + handle) / FPS + 0.5)
         vf += f",tpad=stop_mode=clone:stop_duration={pad:.3f}"
 
-    if use_proxy:
-        input_path = interp_proxy["path"]
-        input_start = max(0.0, start - float(interp_proxy.get("trim_start", 0.0)))
-    else:
-        input_path = clip.path
-        input_start = start
-
-    run(["-ss", f"{input_start:.3f}", "-t", f"{source_len:.3f}", "-i", str(input_path), "-an",
+    decode_len = min(2.5, source_len) if (tx and tx.get("reverse")) else source_len
+    run(["-ss", f"{input_start:.3f}", "-t", f"{decode_len:.3f}", "-i", str(input_path), "-an",
          "-vf", vf, "-frames:v", str(total), *_ENC_ARGS, str(dest)])
     return clip, slot, lead, spd, source_body
 
 
-def handles(plan):
-    """Split each overlap so the transition midpoint lands on the beat."""
-    lengths = [max(1, round((item["end"] - item["start"]) * FPS)) for item in plan]
-    preroll = [0] * len(plan)
-    tail = [0] * len(plan)
-    fade = [0] * len(plan)
-    for i in range(1, len(plan)):
-        preset = transition_spec(plan[i]["transition"])
-        if not preset:
-            continue
-        want = round(preset["seconds"] * FPS)
-        half = max(1, want // 2)
-        source_lead = max(0, round(plan[i]["excerpt"]["start"] * FPS))
-        can_center = source_lead >= half and lengths[i] > half + 1 and lengths[i - 1] > half + 1
-        if can_center:
-            tail[i - 1] = min(half, lengths[i - 1] - 2)
-            preroll[i] = min(half, lengths[i] - 2, source_lead)
-            fade[i] = preroll[i] + tail[i - 1]
-        else:
-            tail[i - 1] = max(0, min(want, lengths[i] - 2, lengths[i - 1]))
-            fade[i] = tail[i - 1]
-    return preroll, tail, fade
-
-
-def overlap_offsets(lengths, preroll, tail, plan):
-    """Place each overlap on the real stream, so fades do not eat the timeline."""
-    spans = [preroll[i] + lengths[i] + tail[i] for i in range(len(lengths))]
-    stream = spans[0]
-    offsets = [None]
-    for i in range(1, len(lengths)):
-        overlap = preroll[i] + tail[i - 1] if transition_spec(plan[i]["transition"]) else 0
-        if overlap and overlap < stream and overlap < spans[i]:
-            offsets.append(stream - overlap)
-            stream = stream + spans[i] - overlap
-        else:
-            offsets.append(None)
-            stream += spans[i]
-    return offsets, stream
-
-
-def cluster_ranges(plan, offsets):
-    """Group adjacent shots connected by an xfade; hard cuts stay standalone size-1 clusters."""
-    if not plan:
-        return []
-    clusters = [[0]]
-    for i in range(1, len(plan)):
-        if transition_spec(plan[i]["transition"]) and offsets[i] is not None:
-            clusters[-1].append(i)
-        else:
-            clusters.append([i])
-    return clusters
-
-
 def _concat_quote(path):
     return str(Path(path).resolve()).replace("\\", "/").replace("'", "'\\''")
-
-
-def _join_cluster(cluster, parts, plan, spans, preroll, tail, folder, cluster_id):
-    """Run xfade strictly inside one small transition cluster, never over the full timeline."""
-    temps = []
-    current = Path(parts[cluster[0]])
-    built = spans[cluster[0]]
-    for step_idx, shot_idx in enumerate(cluster[1:], 1):
-        preset = transition_spec(plan[shot_idx]["transition"])
-        overlap = preroll[shot_idx] + tail[shot_idx - 1]
-        out = folder / f"_cluster{cluster_id:03d}_{step_idx:02d}.mp4"
-        offset = max(0.0, (built - overlap) / FPS)
-        graph = (
-            f"[0:v]fps={FPS},settb=1/{FPS},format=yuv420p[a];"
-            f"[1:v]fps={FPS},settb=1/{FPS},format=yuv420p[b];"
-            f"[a][b]xfade=transition={preset['xfade']}:duration={overlap / FPS:.4f}:offset={offset:.4f}[out]"
-        )
-        run(["-i", str(current), "-i", str(parts[shot_idx]), "-filter_complex", graph,
-             "-map", "[out]", *_ENC_ARGS, str(out)])
-        if temps:
-            temps[-1].unlink(missing_ok=True)
-        temps.append(out)
-        built = built + spans[shot_idx] - overlap
-        current = out
-    return current, temps
-
-
-def join(parts, plan, lengths, preroll, tail, dest, target, look="native", already_graded=False):
-    """Join hard-cut shots with -c copy concat and localize xfades to small clusters (O(N))."""
-    if not parts:
-        raise ValueError("No shots to join.")
-    offsets, _stream = overlap_offsets(lengths, preroll, tail, plan)
-    spans = [preroll[i] + lengths[i] + tail[i] for i in range(len(lengths))]
-    clusters = cluster_ranges(plan, offsets)
-    folder = Path(dest).parent
-    segments = []
-    temps = []
-    try:
-        for cluster_id, cluster in enumerate(clusters):
-            if len(cluster) == 1:
-                segments.append(Path(parts[cluster[0]]))
-            else:
-                merged, created = _join_cluster(cluster, parts, plan, spans, preroll, tail, folder, cluster_id)
-                segments.append(merged)
-                temps.extend(created)
-        concat_list = folder / "_concat.txt"
-        concat_list.write_text(
-            "\n".join(f"file '{_concat_quote(seg)}'" for seg in segments) + "\n",
-            encoding="utf-8",
-        )
-        temps.append(concat_list)
-        grade = "" if already_graded else (LOOKS.get(look) or "")
-        if grade:
-            joined = folder / "_joined.mp4"
-            temps.append(joined)
-            run(["-f", "concat", "-safe", "0", "-i", str(concat_list), "-c", "copy", str(joined)])
-            graph = f"[0:v]{grade},tpad=stop_mode=clone:stop_duration=2[out]"
-            run(["-i", str(joined), "-filter_complex", graph, "-map", "[out]",
-                 "-frames:v", str(target), *_ENC_ARGS, str(dest)])
-        elif len(segments) == 1:
-            run(["-i", str(segments[0]), "-c", "copy", "-t", f"{target / FPS:.6f}", str(dest)])
-        else:
-            run(["-f", "concat", "-safe", "0", "-i", str(concat_list), "-c", "copy",
-                 "-t", f"{target / FPS:.6f}", str(dest)])
-    finally:
-        for path in temps:
-            path.unlink(missing_ok=True)
 
 
 def _plan_cuts(plan, lengths):
@@ -370,6 +298,7 @@ def _plan_cuts(plan, lengths):
                     cuts[i] = {
                         "kind": "butt",
                         "name": tr_name,
+                        "anchor_xy": item.get("transition_anchor_xy"),
                         "take_r": a_frames,
                         "take_l": b_frames,
                         "out_frames": out_frames,
@@ -386,6 +315,7 @@ def _plan_cuts(plan, lengths):
                     cuts[i] = {
                         "kind": "overlap",
                         "name": tr_name,
+                        "anchor_xy": item.get("transition_anchor_xy"),
                         "take_r": req_r,
                         "take_l": req_l,
                         "out_frames": out_frames,
@@ -494,6 +424,7 @@ def _stitch_timeline(shot_files, cuts, lengths, leads, totals, folder):
                     fps=FPS,
                     a_start_frame=a_start,
                     b_start_frame=b_start,
+                    anchor_xy=cut.get("anchor_xy"),
                 )
                 segments.append(bridge_path)
                 temps.append(bridge_path)
@@ -663,15 +594,23 @@ def render(dest, clips, plan, music, duration, title, look=None, keep_shots=Fals
             else:
                 source_in = round(item["excerpt"]["start"] * clip.fps)
 
+            tx = normalize_transform(item.get("transform"))
             spd_is_spline = _is_spline_speed(spd)
             spd_active = spd_is_spline or speed_is_active(spd)
             source_span = round(source_body * xml_clip.fps) if spd_active else round(frames * xml_clip.fps / FPS)
             source_out = min(xml_clip.frames, max(source_in + 1, source_in + source_span))
             effect_name = item.get("effect") or "none"
+            xml_speed_preset = str(spd.get("preset", "normal"))
             if spd_is_spline:
                 kfs = velocity.resolve_keyframes(spd, frames, source_in, xml_clip.fps, FPS)
             elif spd_active:
                 kfs = speed_keyframes(spd, frames, source_in, xml_clip.fps, FPS)
+            elif tx and tx.get("bounce_tail_s"):
+                b_curve = velocity.bounce_tail_curve(
+                    frames / FPS, source_body, bounce_s=tx["bounce_tail_s"], fps=FPS,
+                )
+                kfs = velocity.resolve_keyframes(b_curve, frames, source_in, xml_clip.fps, FPS)
+                xml_speed_preset = "bounce_tail"
             else:
                 kfs = ()
             executed = cuts[i] if i else {"kind": "cut", "out_frames": 0}
@@ -693,13 +632,15 @@ def render(dest, clips, plan, music, duration, title, look=None, keep_shots=Fals
                 xml_transition,
                 xml_fade,
                 speed=float(spd.get("rate", 1.0)),
-                speed_preset=str(spd.get("preset", "normal")),
+                speed_preset=xml_speed_preset,
                 speed_keyframes=kfs,
                 effect=effect_name,
                 composite=executed_comp,
                 look=look_key,
                 framing=framing_key,
                 interp=interp_meta,
+                transform=tx,
+                transition_anchor_xy=item.get("transition_anchor_xy"),
             ))
             cursor += frames
 

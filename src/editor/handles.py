@@ -3,31 +3,21 @@ import json
 import subprocess
 from pathlib import Path
 
-from .eye import (W, H, action_motion, cosine, describe, downsample_luma_2x, downsample_rgb_2x,
-                  edge_orientation_hist, fg_grid, foreground, held, held_luma, luma_bytes,
-                  split_motion, subject_fill)
+from .eye import (W, H, _rgb_to_hsv_bins, action_motion, cosine, describe, downsample_luma_2x,
+                  downsample_rgb_2x, edge_orientation_hist, fg_grid, foreground, glow_metrics,
+                  held, held_luma, luma_bytes, motion_coherence, rel_motion, split_motion,
+                  subject_fill)
 from .library import DEFAULT, lookup
 from .media import ffmpeg_run, ffmpeg_stream_frames
 
 MAX_SCAN_FRAMES = 3000  # 5 minutes at 10 fps hard cap per clip
 
 HANDLES = 4
-MOTION_SCHEMA = 10
+MOTION_SCHEMA = 11
 SCAN_FPS = 10
 PORTAL_KEYS = ("dk_in", "dk_all", "dk_bdr", "dk_cx", "dk_cy", "br_all")
 _EMPTY_FG_GRID = [[0, 0, 0, 0] for _ in range(12)]
 _EMPTY_EOH = [0.0] * 8
-LIVE = {"chase", "slash", "clash", "impact", "camera", "effects"}
-STILL = {"hold", "reaction", "dead"}
-FAMILY = {
-    "chase": "action", "slash": "action", "clash": "action", "camera": "action",
-    "impact": "hit", "effects": "hit",
-    "hold": "still", "reaction": "still", "dead": "dead",
-}
-
-
-def _round_look(look):
-    return {key: round(look[key], 3) for key in ("y", "cx", "cy", "contrast")}
 
 
 def _round_move(move):
@@ -143,7 +133,7 @@ def _analyze_frame(index, raw, large_raw, fps, state):
         look["act_fill"] = 0.0
         look["act_cx"] = look.get("fg_cx", 0.5)
         look["act_cy"] = look.get("fg_cy", 0.5)
-        move = {"dx": 0, "dy": 0, "mag": 0, "sad": 0}
+        move = {"dx": 0, "dy": 0, "mag": 0, "sad": 0, "rel_mag": 0.0, "coherence": 0.0}
         camera, subject, is_hold = dict(still_cam), dict(still), True
     else:
         # Avoid redundant 32x18 foreground/blob work when 64x36 immediately overrides it.
@@ -156,12 +146,14 @@ def _analyze_frame(index, raw, large_raw, fps, state):
             look["fg_grid"] = fg_grid(large_raw, mask=fg_mask, bg=fg_bg, width=SCALE_W, height=SCALE_H)
             look["eoh"] = edge_orientation_hist(cur_luma, mask=fg_mask, width=SCALE_W, height=SCALE_H)
             look.update(_portal_metrics(cur_luma, SCALE_W, SCALE_H))
+            look.update(glow_metrics(large_raw, luma_buf=cur_luma, width=SCALE_W, height=SCALE_H, mean_luma=look["y"]))
         else:
             look["fg_grid"] = [list(c) for c in _EMPTY_FG_GRID]
             look["eoh"] = list(_EMPTY_EOH)
             look.update(_portal_metrics(cur_luma, W, H))
+            look.update(glow_metrics(raw, luma_buf=cur_luma, width=W, height=H, mean_luma=look["y"]))
         if unique_luma is None:
-            move = {"dx": 0, "dy": 0, "mag": 0, "sad": 0}
+            move = {"dx": 0, "dy": 0, "mag": 0, "sad": 0, "rel_mag": 0.0, "coherence": 0.0}
             camera, subject = dict(still_cam), dict(still)
         elif has_large:
             move, camera, subject = split_motion(
@@ -180,6 +172,13 @@ def _analyze_frame(index, raw, large_raw, fps, state):
             move, camera, subject = split_motion(
                 None, None, prev_luma=unique_luma, curr_luma=cur_luma,
             )
+        if unique_luma is not None:
+            move["rel_mag"] = round(rel_motion(move.get("mag", 0.0), look.get("y", 0.0)), 4)
+            move["coherence"] = round(motion_coherence(
+                move, camera, subject, state.get("prev_camera"), state.get("prev_subject"),
+            ), 4)
+            state["prev_camera"] = dict(camera)
+            state["prev_subject"] = dict(subject)
         state["unique_luma"] = cur_luma
         state["unique_small"] = cur_small
         state["unique_look"] = look
@@ -196,6 +195,10 @@ def _analyze_frame(index, raw, large_raw, fps, state):
     look.setdefault("dk_cx", 0.5)
     look.setdefault("dk_cy", 0.5)
     look.setdefault("br_all", 0.0)
+    look.setdefault("br_cx", 0.5)
+    look.setdefault("br_cy", 0.5)
+    look.setdefault("br_area", 0.0)
+    look.setdefault("br_hue", 0)
     return {
         "t": round(index / fps, 2), "look": look, "move": move,
         "camera": camera, "subject": subject, "hold": is_hold,
@@ -205,28 +208,20 @@ def _analyze_frame(index, raw, large_raw, fps, state):
 def samples_from_raw(frames, fps=SCAN_FPS, large=None):
     """Motion is measured between unique cels. A held frame does not dilute the speed."""
     samples = []
-    state = {"unique_luma": None, "unique_small": None, "unique_look": None}
+    state = {"unique_luma": None, "unique_small": None, "unique_look": None,
+             "prev_camera": None, "prev_subject": None}
     for index, raw in enumerate(frames):
         large_raw = large[index] if (large and index < len(large)) else None
         samples.append(_analyze_frame(index, raw, large_raw, fps, state))
     return samples
 
 
-def decode_proxy(ffmpeg, path, fps=SCAN_FPS, width=W, height=H):
-    """Decode a tiny RGB proxy stream. Frames stay in memory only for this scan."""
-    frame_size = width * height * 3
-    return list(ffmpeg_stream_frames(
-        [str(ffmpeg), "-nostdin", "-v", "error", "-i", str(path),
-         "-vf", f"fps={fps},scale={width}:{height}", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
-        frame_size, timeout=180, max_frames=MAX_SCAN_FRAMES,
-    ))
-
-
 def scan_samples(ffmpeg, path, fps=SCAN_FPS):
     """Single-pass streamed 64x36 decode, deriving 32x18 in Python with O(1) RAM."""
     frame_size = SCALE_W * SCALE_H * 3
     samples = []
-    state = {"unique_luma": None, "unique_small": None, "unique_look": None}
+    state = {"unique_luma": None, "unique_small": None, "unique_look": None,
+             "prev_camera": None, "prev_subject": None}
     stream = ffmpeg_stream_frames(
         [str(ffmpeg), "-nostdin", "-v", "error", "-i", str(path),
          "-vf", f"fps={fps},scale={SCALE_W}:{SCALE_H}", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
@@ -463,6 +458,23 @@ def action_phases(samples):
     return phases
 
 
+def _sample_rel_mag(sample):
+    move = sample.get("move") or {}
+    if "rel_mag" in move and move["rel_mag"] is not None:
+        return float(move["rel_mag"])
+    look = sample.get("look") or {}
+    return rel_motion(move.get("mag", 0.0), look.get("y", 0.0))
+
+
+def _cam_kinetic(sample):
+    cam = sample.get("camera") or {}
+    cdx = abs(float(cam.get("dx") or 0.0))
+    cdy = abs(float(cam.get("dy") or 0.0))
+    cz = abs(float(cam.get("zoom") or 0.0))
+    cr = abs(float(cam.get("roll") or 0.0))
+    return (cdx * cdx + cdy * cdy) ** 0.5 + 1.4 * cz + 1.8 * cr
+
+
 def classify_span(samples):
     samples = _active(samples)
     if not samples:
@@ -470,6 +482,12 @@ def classify_span(samples):
     mags = [item["move"]["mag"] for item in samples]
     avg = _avg(mags)
     peak = max(mags) if mags else 0
+    rel_mags = [_sample_rel_mag(item) for item in samples]
+    avg_rel = _avg(rel_mags)
+    peak_rel = max(rel_mags) if rel_mags else 0.0
+    cam_kinetics = [_cam_kinetic(item) for item in samples]
+    avg_cam = _avg(cam_kinetics)
+    peak_cam = max(cam_kinetics) if cam_kinetics else 0.0
     dx = _avg([item["move"]["dx"] for item in samples])
     dy = _avg([item["move"]["dy"] for item in samples])
     ys = [item["look"]["y"] for item in samples]
@@ -480,24 +498,28 @@ def classify_span(samples):
     luma_jump = max(ys) - min(ys) if ys else 0
     centered = 0.32 <= cx <= 0.68 and 0.28 <= cy <= 0.72
     median = sorted(mags)[len(mags) // 2] if mags else 0
-    if _avg(ys) < 15 and avg < 10 and contrast <= 14:
+    strong_rel = avg_rel >= 0.28 or peak_rel >= 0.42
+    strong_cam = avg_cam >= 1.5 or peak_cam >= 2.2
+    if _avg(ys) < 15 and avg < 10 and contrast <= 14 and not strong_rel and not strong_cam:
         technique = "dead"
     elif peak >= 36 and luma_jump >= 30 and peak >= max(avg * 2.4, 36):
         technique = "impact"
-    elif (avg < 7 and peak < 14) or (median < 12 and avg < 14):
+    elif ((avg < 7 and peak < 14) or (median < 12 and avg < 14)) and not strong_rel and not strong_cam:
         technique = "hold" if contrast >= 12 else "reaction"
     elif luma_jump >= 36 and peak >= 28 and len(samples) <= 6:
         technique = "impact"
-    elif avg >= 18 and turns >= 2 and centered:
+    elif (avg >= 18 or avg_rel >= 0.45) and turns >= 2 and centered:
         technique = "chase"
     elif peak >= 34 and luma_jump >= 28:
         technique = "effects" if contrast >= 36 else "clash"
-    elif avg >= 12 and (abs(dx) >= 1.2 or abs(dy) >= 1.2) and turns <= 2:
+    elif (avg >= 12 or avg_rel >= 0.32) and (abs(dx) >= 1.2 or abs(dy) >= 1.2) and turns <= 2:
         technique = "slash"
-    elif abs(dx) >= 0.8 or abs(dy) >= 0.8:
+    elif strong_cam or abs(dx) >= 0.8 or abs(dy) >= 0.8:
         technique = "camera"
-    elif peak >= 22:
+    elif peak >= 22 or peak_rel >= 0.55:
         technique = "clash"
+    elif strong_rel:
+        technique = "slash"
     else:
         technique = "hold" if avg < 8 else "slash"
     return technique, avg, dx, dy
@@ -845,17 +867,6 @@ def card_from_samples(samples, seconds):
     }
 
 
-def card_from_track(track):
-    samples = []
-    for item in track.get("samples") or []:
-        samples.append({
-            "t": item["t"],
-            "look": item["look"],
-            "move": item.get("move") or {"dx": 0, "dy": 0, "mag": 0, "sad": 0},
-        })
-    return card_from_samples(samples, track.get("seconds") or 0)
-
-
 def cache_path(clip_path):
     entry = lookup(clip_path)
     if not entry:
@@ -908,7 +919,9 @@ def save_features(clip_path, samples):
             "y", "cx", "cy", "contrast", "r", "g", "b", "fill",
             "fg_cx", "fg_cy", "fg_fill", "bg_r", "bg_g", "bg_b",
             "act_fill", "act_cx", "act_cy", "blob",
-            "dk_in", "dk_all", "dk_bdr", "dk_cx", "dk_cy", "br_all")}
+            "dk_in", "dk_all", "dk_bdr", "dk_cx", "dk_cy", "br_all",
+            "br_cx", "br_cy", "br_area")}
+        slim_look["br_hue"] = int(look.get("br_hue", 0))
         raw_grid = look.get("fg_grid")
         slim_look["fg_grid"] = (
             [[int(v) for v in cell[:4]] for cell in raw_grid]
@@ -921,11 +934,16 @@ def save_features(clip_path, samples):
             if isinstance(raw_eoh, list) and len(raw_eoh) == 8
             else list(_EMPTY_EOH)
         )
+        move_in = item.get("move") or {}
+        slim_move = _round_move(move_in)
+        slim_move["rel_mag"] = round(float(move_in.get(
+            "rel_mag", 0.0 if item.get("hold") else rel_motion(move_in.get("mag", 0.0), look.get("y", 0.0)))), 4)
+        slim_move["coherence"] = round(float(move_in.get("coherence", 0.0)), 4)
         slim.append({
             "t": item["t"],
             "hold": bool(item.get("hold")),
             "look": slim_look,
-            "move": _round_move(item.get("move") or {}),
+            "move": slim_move,
             "camera": _round_move_cam(item.get("camera") or {}),
             "subject": _round_move(item.get("subject") or {}),
         })
@@ -934,8 +952,42 @@ def save_features(clip_path, samples):
     (folder / "motion.json").write_text(json.dumps(payload), encoding="utf-8")
 
 
-def load_features(clip_path, allow_legacy=False):
-    """Return schema-10 motion samples (with blob+fg_grid), or schema-9 when allow_legacy=True."""
+def _backfill_schema11_samples(samples):
+    """Synthesize schema-11 fields on schema-10 (or partial) cached motion samples."""
+    prev_cam = None
+    prev_subj = None
+    for item in samples:
+        look = item.setdefault("look", {})
+        move = item.setdefault("move", {})
+        cam = item.get("camera") or {}
+        subj = item.get("subject") or {}
+        if "br_cx" not in look:
+            look["br_cx"] = round(float(look.get("cx", 0.5)), 3)
+        if "br_cy" not in look:
+            look["br_cy"] = round(float(look.get("cy", 0.5)), 3)
+        if "br_area" not in look:
+            look["br_area"] = round(float(look.get("br_all", 0.0)), 3)
+        if "br_hue" not in look:
+            if float(look.get("br_area", 0.0)) > 0.0:
+                look["br_hue"] = int(_rgb_to_hsv_bins(
+                    float(look.get("r", 0.0)), float(look.get("g", 0.0)), float(look.get("b", 0.0)))[0])
+            else:
+                look["br_hue"] = 0
+        if item.get("hold"):
+            move.setdefault("rel_mag", 0.0)
+            move.setdefault("coherence", 0.0)
+            continue
+        if "rel_mag" not in move:
+            move["rel_mag"] = round(rel_motion(move.get("mag", 0.0), look.get("y", 0.0)), 4)
+        if "coherence" not in move:
+            move["coherence"] = round(motion_coherence(move, cam, subj, prev_cam, prev_subj), 4)
+        prev_cam = cam
+        prev_subj = subj
+    return samples
+
+
+def load_features(clip_path, allow_legacy=True):
+    """Return schema-11 motion samples, or backfilled schema-9/10 when allow_legacy=True."""
     entry = lookup(clip_path)
     if not entry:
         return None
@@ -947,7 +999,7 @@ def load_features(clip_path, allow_legacy=False):
     except (OSError, json.JSONDecodeError):
         return None
     schema = data.get("schema")
-    if schema != MOTION_SCHEMA and not (allow_legacy and schema == 9):
+    if schema != MOTION_SCHEMA and not (allow_legacy and schema in (9, 10)):
         return None
     source = Path(clip_path)
     try:
@@ -957,21 +1009,18 @@ def load_features(clip_path, allow_legacy=False):
         return None
     samples = data.get("samples") or []
     look = (samples[0].get("look") or {}) if samples else {}
-    if schema == MOTION_SCHEMA:
-        return samples if ("blob" in look and "fg_grid" in look) else None
-    return samples if "blob" in look else None
-
-
-def features_ready(clip_path):
-    """Scale is part of the cut score, so an older motion cache has to be scanned again."""
-    return load_features(clip_path) is not None
+    if schema in (MOTION_SCHEMA, 10):
+        if not ("blob" in look and "fg_grid" in look):
+            return None
+        return _backfill_schema11_samples(samples)
+    return _backfill_schema11_samples(samples) if "blob" in look else None
 
 
 def scan_card(ffmpeg, clip, track=None):
     """Load or scan a clip's handle card once, returning (card, motion_samples)."""
     cached = load_card(clip.path)
     if cached:
-        samples = load_features(clip.path)
+        samples = load_features(clip.path, allow_legacy=not bool(ffmpeg))
         if samples is not None:
             return cached, samples
     card = None
@@ -987,8 +1036,8 @@ def scan_card(ffmpeg, clip, track=None):
         legacy_samples = load_features(clip.path, allow_legacy=True)
         if legacy_card and legacy_samples is not None:
             return legacy_card, legacy_samples
-    if card is None and track:
-        card = card_from_track(track)
+    if card is None and track and track.get("samples"):
+        card = card_from_samples(track["samples"], track.get("seconds") or (clip.frames / clip.fps))
     if card is None:
         card = card_from_samples([], clip.frames / clip.fps)
         if not ffmpeg:
@@ -1003,23 +1052,6 @@ def card_for(ffmpeg, clip, track=None):
     return scan_card(ffmpeg, clip, track)[0]
 
 
-def attach_cards(ffmpeg, clips, tracks):
-    cards = []
-    for clip, track in zip(clips, tracks):
-        card = card_for(ffmpeg, clip, track)
-        track["card"] = card
-        cards.append(card)
-    return cards
-
-
-def handle_near(card, when, roles=None):
-    handles = [item for item in (card or {}).get("handles") or []
-               if not roles or item.get("role") in roles]
-    if not handles:
-        return None
-    return min(handles, key=lambda item: abs(item["t"] - when))
-
-
 def live_handles(card, after=0.0, roles=None):
     dead = (card or {}).get("dead") or []
     found = []
@@ -1032,63 +1064,6 @@ def live_handles(card, after=0.0, roles=None):
             continue
         found.append(item)
     return found
-
-
-def handle_score(left, right):
-    """Lower is better. Mid-action handles that share technique and direction win."""
-    if not left or not right:
-        return 80.0
-    family = 0 if FAMILY.get(left.get("technique")) == FAMILY.get(right.get("technique")) else 16
-    if left.get("technique") == right.get("technique"):
-        family -= 6
-    if left.get("technique") in STILL or right.get("technique") in STILL:
-        family += 18
-    if left.get("technique") == "dead" or right.get("technique") == "dead":
-        family += 40
-    direction = 18 * (1 - cosine(left, right))
-    energy = abs(left.get("mag", 0) - right.get("mag", 0)) * 0.35
-    framing = 28 * (abs(left.get("cx", 0.5) - right.get("cx", 0.5))
-                    + abs(left.get("cy", 0.5) - right.get("cy", 0.5)))
-    color = abs(left.get("y", 0) - right.get("y", 0)) * 0.25
-    action = 0
-    if left.get("role") in {"peak", "exit", "impact"} and right.get("role") in {"enter", "peak", "impact"}:
-        action -= 6
-    if left.get("mag", 0) >= 18 and right.get("mag", 0) >= 18:
-        action -= 4
-    return family + direction + energy + framing + color + action
-
-
-def best_handle_pair(left_card, right_card):
-    outgoing = live_handles(left_card, roles={"peak", "exit", "impact"}) or live_handles(left_card)
-    incoming = live_handles(right_card, roles={"enter", "peak", "impact"}) or live_handles(right_card)
-    best = None
-    for left in outgoing:
-        for right in incoming:
-            score = handle_score(left, right)
-            if best is None or score < best[0]:
-                best = (score, left, right)
-    return best
-
-
-def snap_in(card, when, seconds, need=0.4):
-    """Snap a source in-point onto a live handle, never into a dead tail."""
-    limit = live_end(card or {}, seconds)
-    when = max(0.0, min(float(when or 0), max(0.0, limit - need)))
-    handles = live_handles(card, after=0.0, roles={"enter", "peak", "impact"})
-    usable = [item for item in handles if item["t"] <= limit - need]
-    if not usable:
-        return round(when, 2)
-    moving = [item for item in usable if item.get("mag", 0) >= 10]
-    pool = moving or usable
-    chosen = min(pool, key=lambda item: abs(item["t"] - when))
-    if when < 0.12:
-        peaks = [item for item in pool if item.get("role") in {"peak", "impact"}
-                 and item.get("technique") in {"chase", "slash", "clash", "impact", "effects"}]
-        if peaks:
-            return round(peaks[0]["t"], 2)
-    if abs(chosen["t"] - when) <= 0.55 or when < 0.12:
-        return round(chosen["t"], 2)
-    return round(when, 2)
 
 
 def entry_points(card, used, need, seconds):
@@ -1127,42 +1102,6 @@ def entry_points(card, used, need, seconds):
     return clean[:4]
 
 
-def ride_limit(card, start, limit, seconds):
-    """Keep a chase or slash alive through a weak beat, stopping at the shot exit or dead tail."""
-    end = min(seconds, start + limit, live_end(card or {}, seconds))
-    shots = (card or {}).get("shots") or []
-    span = next((shot for shot in shots if shot["t"] <= start + 0.08 < shot["end"] + 0.02), None)
-    if span and span.get("technique") in LIVE:
-        end = min(end, span["end"], live_end(card or {}, seconds))
-        return max(0.4, end - start)
-    return max(0.35, min(limit, end - start, seconds - start))
-
-
-def slim_card(card, limit=8):
-    if not card:
-        return {}
-    chosen = [item for item in (card.get("handles") or [])
-              if item.get("role") in {"enter", "peak", "impact"}]
-    if len(chosen) > limit:
-        step = (len(chosen) - 1) / max(1, limit - 1)
-        chosen = [chosen[round(i * step)] for i in range(limit)]
-    handles = []
-    for item in chosen:
-        handles.append({key: item[key] for key in
-                        ("t", "role", "technique", "dx", "dy", "mag", "cx", "cy") if key in item})
-    shots = card.get("shots") or []
-    if len(shots) > 8:
-        shots = shots[:4] + shots[-4:]
-    return {
-        "technique": card.get("technique", ""),
-        "energy": card.get("energy", 0),
-        "shots": [{key: shot[key] for key in ("t", "end", "technique", "energy") if key in shot}
-                  for shot in shots],
-        "handles": handles,
-        "dead": card.get("dead") or [],
-    }
-
-
 def _travel_vec(sample):
     subject = sample.get("subject") or {}
     camera = sample.get("camera") or {}
@@ -1174,23 +1113,130 @@ def _travel_vec(sample):
     return move
 
 
-def frame_salience(samples):
-    """Score each sampled frame [0..1] for sakuga density, impact frames, and flowy action.
+def _window_motion_meta(sal, start_idx, end_idx):
+    """Aggregate in_place_jitter and coherent_travel metadata over a sample slice."""
+    chunk = sal[start_idx:end_idx + 1]
+    if not chunk:
+        return {"in_place_jitter": False, "coherent_travel": 0.0}
+    active = [item for item in chunk if not item.get("hold")] or chunk
+    jitter_frac = sum(1 for item in active if item.get("in_place_jitter")) / len(active)
+    mean_travel = sum(float(item.get("coherent_travel") or 0.0) for item in active) / len(active)
+    return {
+        "in_place_jitter": jitter_frac >= 0.5,
+        "coherent_travel": round(mean_travel, 3),
+    }
 
-    Works directly on cached schema-9 motion.json samples (and minimal synthetic samples)
-    without requiring a rescan. Bridges short anime 2s/3s cel holds while letting sustained
-    stillness fall toward zero so dead-air fat can be trimmed cleanly.
+
+def _window_composition_meta(samples, sal, start_idx, end_idx, dur=None, action_sal=None, motion_meta=None):
+    """Compute shot-composition framing_class, unreadable_dark, static_reaction, and look stats."""
+    win_samples = samples[start_idx:end_idx + 1]
+    k_chunk = sal[start_idx:end_idx + 1]
+    if not win_samples:
+        return {
+            "framing_class": "medium_action",
+            "unreadable_dark": False,
+            "static_reaction": False,
+            "y": 0.0, "r": 0.0, "g": 0.0, "b": 0.0, "contrast": 0.0,
+        }
+    active = [c for c in win_samples if not c.get("hold")] or win_samples
+    if motion_meta is None:
+        motion_meta = _window_motion_meta(sal, start_idx, end_idx)
+    jitter = bool(motion_meta["in_place_jitter"])
+    coh_travel = float(motion_meta["coherent_travel"])
+    if action_sal is None:
+        k_scores = sorted(float(x.get("score", 0.0)) for x in k_chunk)
+        k_mean = _avg([float(x.get("score", 0.0)) for x in k_chunk])
+        k_p90 = k_scores[min(len(k_scores) - 1, int(len(k_scores) * 0.9))] if k_scores else 0.0
+        action_sal = 0.55 * k_mean + 0.45 * k_p90
+    if dur is None:
+        dur = max(0.0, float(win_samples[-1].get("t", 0.0)) - float(win_samples[0].get("t", 0.0)) + (1.0 / SCAN_FPS))
+
+    mean_blob = _avg([float((c.get("look") or {}).get("blob", 0.0)) for c in active])
+    mean_fg_fill = _avg([float((c.get("look") or {}).get("fg_fill", 0.0)) for c in active])
+    cam_dxs = [float((c.get("camera") or {}).get("dx") or 0.0) for c in active]
+    cam_dys = [float((c.get("camera") or {}).get("dy") or 0.0) for c in active]
+    cam_zooms = [float((c.get("camera") or {}).get("zoom") or 0.0) for c in active]
+    cam_rolls = [float((c.get("camera") or {}).get("roll") or 0.0) for c in active]
+    cam_travel = abs(_avg(cam_dxs)) + abs(_avg(cam_dys)) + abs(_avg(cam_zooms)) + abs(_avg(cam_rolls))
+    mean_rel_mag = _avg([_sample_rel_mag(c) for c in active])
+    ys = [float((c.get("look") or {}).get("y", 0.0)) for c in active]
+    rs = [float((c.get("look") or {}).get("r", 0.0)) for c in active]
+    gs = [float((c.get("look") or {}).get("g", 0.0)) for c in active]
+    bs = [float((c.get("look") or {}).get("b", 0.0)) for c in active]
+    contrasts = [float((c.get("look") or {}).get("contrast", 0.0)) for c in active]
+    mags = [float((c.get("move") or {}).get("mag", 0.0)) for c in active]
+    br_areas = [float((c.get("look") or {}).get("br_area", 0.0)) for c in active]
+
+    mean_y = _avg(ys)
+    mean_r = _avg(rs)
+    mean_g = _avg(gs)
+    mean_b = _avg(bs)
+    mean_contrast = _avg(contrasts)
+    mean_mag = _avg(mags)
+    max_mag = max(mags, default=0.0)
+    max_br_area = max(br_areas, default=0.0)
+    max_impact = max((float(x.get("impact", 0.0)) for x in k_chunk), default=0.0)
+    luma_jump = (max(ys) - min(ys)) if ys else 0.0
+
+    is_low_travel_closeup = (
+        (mean_blob >= 0.48 or mean_fg_fill >= 0.62)
+        and cam_travel < 1.35
+        and (coh_travel < 0.45 or action_sal < 0.58)
+    )
+    if is_low_travel_closeup:
+        framing_class = "closeup_face"
+    elif max_impact >= 0.62 and luma_jump >= 24.0 and dur <= 1.25:
+        framing_class = "impact_flash"
+    elif mean_blob < 0.36 or (cam_travel >= 1.65 and mean_rel_mag >= 0.22):
+        framing_class = "wide_sakuga"
+    else:
+        framing_class = "medium_action"
+
+    unreadable_dark = bool(
+        mean_y < 34.0
+        and mean_contrast < 42.0
+        and max_br_area < 0.018
+        and max_mag < 32.0
+    )
+    static_reaction = bool(
+        jitter
+        or (
+            framing_class == "closeup_face"
+            and cam_travel < 1.1
+            and (coh_travel < 0.38 or mean_mag < 16.0)
+            and max_impact < 0.55
+        )
+    )
+    return {
+        "framing_class": framing_class,
+        "unreadable_dark": unreadable_dark,
+        "static_reaction": static_reaction,
+        "y": round(mean_y, 2),
+        "r": round(mean_r, 2),
+        "g": round(mean_g, 2),
+        "b": round(mean_b, 2),
+        "contrast": round(mean_contrast, 2),
+    }
+
+
+def frame_salience(samples):
+    """Score each sampled frame [0..1] for coherent sakuga, camera kinetics, and impact frames.
+
+    Normalizes motion by frame luminance (`rel_mag`), evaluates structured flow coherence
+    and centroid travel arcs, and applies 0.45x damping to static/shaking close-up jitter
+    (`in_place_jitter`) while keeping `expressive_salience` untouched.
     """
     n = len(samples)
     if not n:
         return []
-    ys = [float((item.get("look") or {}).get("y", 0)) for item in samples]
-    contrasts = [float((item.get("look") or {}).get("contrast", 0)) for item in samples]
-    mags = [float((item.get("move") or {}).get("mag", 0)) for item in samples]
+    times = [float(item.get("t", 0.0)) for item in samples]
+    ys = [float((item.get("look") or {}).get("y", 0.0)) for item in samples]
+    contrasts = [float((item.get("look") or {}).get("contrast", 0.0)) for item in samples]
+    mags = [float((item.get("move") or {}).get("mag", 0.0)) for item in samples]
+    sads = [float((item.get("move") or {}).get("sad", 0.0)) for item in samples]
     holds = [bool(item.get("hold")) for item in samples]
-    vecs = [_travel_vec(item) for item in samples]
 
-    # Map each frame to nearest active (non-held) neighbors for directional flow & cel-hold bridging.
+    # Map each frame to nearest active (non-held) neighbors for cel-hold bridging & coherence.
     prev_act = [-1] * n
     last = -1
     for i in range(n):
@@ -1204,10 +1250,137 @@ def frame_salience(samples):
         if not holds[i]:
             nxt = i
 
+    blobs = []
+    act_xs = []
+    act_ys = []
+    br_xs = []
+    br_ys = []
+    br_areas = []
+    cam_dxs = []
+    cam_dys = []
+    cam_zooms = []
+    cam_kins = []
+    rel_mags = []
+    coherences = []
+
+    for i, item in enumerate(samples):
+        look = item.get("look") or {}
+        move = item.get("move") or {}
+        cam = item.get("camera") or {}
+        subj = item.get("subject") or {}
+        blobs.append(float(look.get("blob", 0.0)))
+        cx_fallback = float(look.get("fg_cx", look.get("cx", 0.5)))
+        cy_fallback = float(look.get("fg_cy", look.get("cy", 0.5)))
+        act_xs.append(float(look.get("act_cx", cx_fallback)))
+        act_ys.append(float(look.get("act_cy", cy_fallback)))
+        br_xs.append(float(look.get("br_cx", 0.5)))
+        br_ys.append(float(look.get("br_cy", 0.5)))
+        br_areas.append(float(look.get("br_area", 0.0)))
+        cam_dx = float(cam.get("dx") or 0.0)
+        cam_dy = float(cam.get("dy") or 0.0)
+        cam_zoom = float(cam.get("zoom") or 0.0)
+        cam_roll = float(cam.get("roll") or 0.0)
+        cam_dxs.append(cam_dx)
+        cam_dys.append(cam_dy)
+        cam_zooms.append(cam_zoom)
+        cam_motion = (cam_dx * cam_dx + cam_dy * cam_dy) ** 0.5 + 1.4 * abs(cam_zoom) + 1.8 * abs(cam_roll)
+        cam_kins.append(min(1.0, cam_motion / 7.5))
+        if holds[i]:
+            rel_mags.append(0.0)
+            coherences.append(0.0)
+        else:
+            rm = float(move["rel_mag"]) if ("rel_mag" in move and move["rel_mag"] is not None) else rel_motion(mags[i], ys[i])
+            if "coherence" in move and move["coherence"] is not None:
+                coh = float(move["coherence"])
+            else:
+                pa, na = prev_act[i], next_act[i]
+                prev_cam = samples[pa].get("camera") if pa >= 0 else None
+                prev_subj = samples[pa].get("subject") if pa >= 0 else None
+                next_cam = samples[na].get("camera") if na >= 0 else None
+                next_subj = samples[na].get("subject") if na >= 0 else None
+                coh = motion_coherence(move, cam, subj, prev_cam, prev_subj)
+                if next_cam is not None or next_subj is not None:
+                    coh = max(coh, motion_coherence(move, cam, subj, next_cam, next_subj))
+            rel_mags.append(rm)
+            coherences.append(coh)
+
+    luma_spikes = [0.0] * n
+    contrast_spikes = [0.0] * n
+    for i in range(n):
+        if i > 0:
+            luma_spikes[i] = max(luma_spikes[i], abs(ys[i] - ys[i - 1]))
+            contrast_spikes[i] = max(contrast_spikes[i], abs(contrasts[i] - contrasts[i - 1]))
+        if i + 1 < n:
+            luma_spikes[i] = max(luma_spikes[i], abs(ys[i + 1] - ys[i]))
+            contrast_spikes[i] = max(contrast_spikes[i], abs(contrasts[i + 1] - contrasts[i]))
+
+    # Rolling 0.8s window ([t_i - 0.4, t_i + 0.4]) for in_place_jitter & travel_arc.
+    in_place_jitters = [False] * n
+    blob_jitters = [False] * n
+    flicker_jitters = [False] * n
+    travel_arcs = [0.0] * n
+    lo = 0
+    hi = 0
+    for i in range(n):
+        ti = times[i]
+        while lo < n and times[lo] < ti - 0.4 - 1e-6:
+            lo += 1
+        while hi + 1 < n and times[hi + 1] <= ti + 0.4 + 1e-6:
+            hi += 1
+        win_idx = [k for k in range(lo, hi + 1) if not holds[k]]
+        if len(win_idx) >= 2:
+            wx = [act_xs[k] for k in win_idx]
+            wy = [act_ys[k] for k in win_idx]
+            mx_x = sum(wx) / len(wx)
+            mx_y = sum(wy) / len(wy)
+            std_x = (sum((v - mx_x) ** 2 for v in wx) / len(wx)) ** 0.5
+            std_y = (sum((v - mx_y) ** 2 for v in wy) / len(wy)) ** 0.5
+            arc_act = (max(wx) - min(wx)) + (max(wy) - min(wy))
+            glow_idx = [k for k in win_idx if 0.004 <= br_areas[k] <= 0.45]
+            arc_glow = 0.0
+            if len(glow_idx) >= 2:
+                gx = [br_xs[k] for k in glow_idx]
+                gy = [br_ys[k] for k in glow_idx]
+                arc_glow = (max(gx) - min(gx)) + (max(gy) - min(gy))
+            travel_arcs[i] = min(1.0, max(arc_act, arc_glow) / 0.06)
+
+            if len(win_idx) >= 3:
+                mean_blob = sum(blobs[k] for k in win_idx) / len(win_idx)
+                cam_travel = (
+                    abs(sum(cam_dxs[k] for k in win_idx) / len(win_idx))
+                    + abs(sum(cam_dys[k] for k in win_idx) / len(win_idx))
+                    + abs(sum(cam_zooms[k] for k in win_idx) / len(win_idx))
+                )
+                sad_ratios = [sads[k] / max(1.0, mags[k]) for k in win_idx]
+                mean_mag = sum(mags[k] for k in win_idx) / len(win_idx)
+                mean_sad = sum(sads[k] for k in win_idx) / len(win_idx)
+                mean_coh = sum(coherences[k] for k in win_idx) / len(win_idx)
+                mean_sad_ratio = sum(sad_ratios) / len(sad_ratios)
+                win_luma_spikes = [luma_spikes[k] for k in win_idx]
+                high_luma_osc = (
+                    sum(1 for ls in win_luma_spikes if ls >= 14.0) >= 2
+                    and (max(ys[k] for k in win_idx) - min(ys[k] for k in win_idx)) >= 18.0
+                )
+                sad_osc = (max(sad_ratios) - min(sad_ratios)) >= 0.05 or mean_sad_ratio >= 0.28
+                is_blob_jitter = (
+                    mean_blob >= 0.55 and (std_x + std_y) < 0.08 and cam_travel < 1.2
+                    and mean_mag >= 12.0 and sad_osc and (mean_sad >= 8.0 or mean_coh < 0.45)
+                )
+                is_flicker_jitter = (
+                    mean_coh < 0.30 and cam_travel < 1.4 and (std_x + std_y) < 0.09
+                    and (mean_sad_ratio > 1.15 or high_luma_osc)
+                    and (mean_mag >= 4.0 or mean_sad >= 4.0 or high_luma_osc)
+                )
+                if is_blob_jitter or is_flicker_jitter:
+                    in_place_jitters[i] = True
+                    blob_jitters[i] = is_blob_jitter
+                    flicker_jitters[i] = is_flicker_jitter
+
     raw_scores = [0.0] * n
     impacts = [0.0] * n
     kinetics = [0.0] * n
     flows = [0.0] * n
+    coherent_travels = [0.0] * n
 
     for i, item in enumerate(samples):
         if holds[i]:
@@ -1215,61 +1388,65 @@ def frame_salience(samples):
         look = item.get("look") or {}
         subj = item.get("subject") or {}
         mag = mags[i]
+        rel_mag = rel_mags[i]
+        coh = coherences[i]
+        cam_kin = cam_kins[i] * (0.40 + 0.60 * coh)
+        arc = travel_arcs[i]
+        jitter = in_place_jitters[i]
         has_subj = "subject" in item and isinstance(item.get("subject"), dict)
-        subj_mag = float(subj.get("mag") or 0) if has_subj else 0.0
-        has_act = "act_fill" in look
-        act_fill = float(look.get("act_fill") or 0) if has_act else 0.0
+        subj_mag = float(subj.get("mag") or 0.0) if has_subj else 0.0
+        subj_norm = min(1.0, subj_mag / 4.5)
+        rel_norm = min(1.0, rel_mag / 0.65)
 
-        # 1. Impact-frame / sakuga flash signature: sharp luma swing or contrast surge with motion.
-        luma_spike = 0.0
-        contrast_spike = 0.0
-        if i > 0:
-            luma_spike = max(luma_spike, abs(ys[i] - ys[i - 1]))
-            contrast_spike = max(contrast_spike, abs(contrasts[i] - contrasts[i - 1]))
-        if i + 1 < n:
-            luma_spike = max(luma_spike, abs(ys[i + 1] - ys[i]))
-            contrast_spike = max(contrast_spike, abs(contrasts[i + 1] - contrasts[i]))
-        if mag >= 14:
+        # 1. Multi-frame impact surges (suppressed on repetitive in-place red-face flicker).
+        luma_spike = luma_spikes[i]
+        contrast_spike = contrast_spikes[i]
+        if mag >= 14.0 or rel_mag >= 0.35:
             imp = max(0.0, (luma_spike - 16.0) / 64.0) * 0.65 + max(0.0, (contrast_spike - 12.0) / 36.0) * 0.35
-            if mag >= 42 and (luma_spike >= 18.0 or contrasts[i] >= 40.0):
-                imp = max(imp, min(1.0, (mag - 25.0) / 55.0) * 0.75)
+            if not jitter and (mag >= 42.0 or rel_mag >= 0.65) and (luma_spike >= 18.0 or contrasts[i] >= 40.0):
+                imp = max(imp, min(1.0, max((mag - 25.0) / 55.0, (rel_mag - 0.35) / 0.60)) * 0.75)
             impact = min(1.0, imp)
+            if jitter:
+                impact *= 0.20
         else:
             impact = 0.0
 
-        # 2. Foreground kinetic energy (subject movement + active foreground coverage + frame energy).
-        move_norm = min(1.0, mag / 55.0)
-        if has_subj and has_act:
-            subj_norm = min(1.0, subj_mag / 4.0)
-            area_norm = min(1.0, act_fill / 0.35)
-            kinetic = 0.45 * move_norm + 0.35 * subj_norm + 0.20 * area_norm
-        elif has_subj:
-            subj_norm = min(1.0, subj_mag / 4.0)
-            kinetic = 0.60 * move_norm + 0.40 * subj_norm
+        # 2. Balanced action salience: coherent camera kinetics + luminance-normalized fg travel.
+        act_area = min(1.0, float(look.get("act_fill") or 0.0) / 0.35) if ("act_fill" in look and not jitter) else 0.0
+        if has_subj:
+            fg_travel = 0.38 * rel_norm + 0.32 * subj_norm + 0.18 * arc + 0.12 * act_area
         else:
-            kinetic = move_norm
+            fg_travel = 0.80 * rel_norm + 0.20 * arc
 
-        # 3. Flowy directional momentum across active cels (or dynamic multi-turn sakuga swirl).
+        if cam_kin > 0.05 or has_subj:
+            travel_core = max(cam_kin, 0.90 * fg_travel)
+            kinetic = 0.45 * travel_core + 0.30 * rel_norm + 0.25 * fg_travel
+        else:
+            kinetic = rel_norm
+
+        # 3. Coherent travel & structured flow signal.
+        if has_subj or cam_kin > 0.05:
+            subj_w = 0.85 if (not jitter and coh >= 0.80) else 0.75
+            motion_strength = max(cam_kin, subj_w * subj_norm + (1.0 - subj_w) * arc, 0.65 * rel_norm * (0.55 + 0.45 * arc))
+        else:
+            motion_strength = rel_norm
+        ctravel = min(1.0, max(0.0, coh * motion_strength))
         flow_sig = 0.0
-        if mag >= 14:
-            coherence = 0.0
-            pa, na = prev_act[i], next_act[i]
-            if pa >= 0 and mags[pa] >= 10:
-                coherence = max(coherence, cosine(vecs[pa], vecs[i]))
-            if na >= 0 and mags[na] >= 10:
-                coherence = max(coherence, cosine(vecs[i], vecs[na]))
-            if coherence >= 0.25:
-                flow_sig = min(1.0, (mag / 45.0) * (0.55 + 0.45 * coherence))
-            elif mag >= 28 and (subj_mag >= 1.5 or not has_subj):
-                flow_sig = min(1.0, (mag / 55.0) * 0.75)
+        if rel_mag >= 0.22 or cam_kin >= 0.25 or subj_mag >= 1.2:
+            flow_sig = min(1.0, max(0.0, 0.55 * ctravel + 0.45 * coh * max(rel_norm, cam_kin)))
 
-        raw = 0.48 * kinetic + 0.28 * flow_sig + 0.24 * impact
-        if impact >= 0.55 and mag >= 32:
-            raw += 0.16
+        raw = 0.46 * kinetic + 0.34 * flow_sig + 0.20 * impact
+        if impact >= 0.55 and (rel_mag >= 0.45 or mag >= 32.0) and not jitter:
+            raw += 0.14
+        if not jitter and ctravel >= 0.38:
+            raw += 0.10 + 0.08 * min(1.0, (ctravel - 0.38) / 0.35)
+        if jitter:
+            raw *= 0.45 if blob_jitters[i] else 0.50
         raw_scores[i] = min(1.0, max(0.0, raw))
         impacts[i] = impact
-        kinetics[i] = kinetic
+        kinetics[i] = min(1.0, max(0.0, kinetic))
         flows[i] = flow_sig
+        coherent_travels[i] = ctravel
 
     # Bridge short anime cel holds (<= 0.35s on 2s/3s) without masking long dead-air pauses.
     for i in range(n):
@@ -1283,6 +1460,9 @@ def frame_salience(samples):
             neighbor = max(raw_scores[pa] if pa >= 0 else 0.0, raw_scores[na] if na >= 0 else 0.0)
             raw_scores[i] = neighbor * 0.78
             flows[i] = max(flows[pa] if pa >= 0 else 0.0, flows[na] if na >= 0 else 0.0) * 0.70
+            coherent_travels[i] = max(coherent_travels[pa] if pa >= 0 else 0.0,
+                                      coherent_travels[na] if na >= 0 else 0.0) * 0.70
+            in_place_jitters[i] = bool((pa >= 0 and in_place_jitters[pa]) or (na >= 0 and in_place_jitters[na]))
 
     weights = (0.12, 0.20, 0.36, 0.20, 0.12)
     out = []
@@ -1304,6 +1484,10 @@ def frame_salience(samples):
             "kinetic": round(kinetics[i], 4),
             "flow": round(flows[i], 4),
             "mag": mags[i],
+            "rel_mag": round(rel_mags[i], 3),
+            "coherence": round(coherences[i], 3),
+            "in_place_jitter": bool(in_place_jitters[i]),
+            "coherent_travel": round(coherent_travels[i], 4),
             "hold": holds[i],
         })
     return out
@@ -1489,6 +1673,8 @@ def highlight_segments(samples, seconds, card=None, max_segments=None):
         peak_i = max(range(i_in, i_out + 1), key=lambda k: sal[k]["score"] + sal[k]["impact"] * 0.35)
         peak_off = round(max(0.0, times[peak_i] - t_in), 2)
         peak_str = round(min(1.0, sal[peak_i]["score"] * 0.65 + sal[peak_i]["impact"] * 0.35), 3)
+        mot_meta = _window_motion_meta(sal, i_in, i_out)
+        comp_meta = _window_composition_meta(samples, sal, i_in, i_out, dur=dur, action_sal=mean_sal, motion_meta=mot_meta)
         raw_candidates.append({
             "in": round(t_in, 2),
             "out": round(t_out, 2),
@@ -1498,6 +1684,8 @@ def highlight_segments(samples, seconds, card=None, max_segments=None):
             "tier": _segment_tier(dur),
             "peak_offset": peak_off,
             "peak_strength": peak_str,
+            **mot_meta,
+            **comp_meta,
         })
 
     shot_bounds = set()
@@ -1693,6 +1881,8 @@ def highlight_segments(samples, seconds, card=None, max_segments=None):
                 if dur >= 3.8 and (ms < 0.34 or ar < 0.62):
                     continue
                 peak_i = max(range(i_in, i_out + 1), key=lambda k: sal[k]["score"] + sal[k]["impact"] * 0.35)
+                mot_meta = _window_motion_meta(sal, i_in, i_out)
+                comp_meta = _window_composition_meta(samples, sal, i_in, i_out, dur=dur, action_sal=ms, motion_meta=mot_meta)
                 raw_candidates.append({
                     "in": round(inn_t, 2),
                     "out": round(out_t, 2),
@@ -1702,6 +1892,8 @@ def highlight_segments(samples, seconds, card=None, max_segments=None):
                     "tier": _segment_tier(dur),
                     "peak_offset": round(max(0.0, times[peak_i] - inn_t), 2),
                     "peak_strength": round(min(1.0, sal[peak_i]["score"] * 0.65 + sal[peak_i]["impact"] * 0.35), 3),
+                    **mot_meta,
+                    **comp_meta,
                 })
             else:
                 add_candidate(i_in, i_out, phase, technique=tech)
@@ -1718,6 +1910,8 @@ def highlight_segments(samples, seconds, card=None, max_segments=None):
                     continue
                 i_out = idx_at(max(0.0, end_t - 0.05))
                 q, _, _, _ = _score_window(sal, samples, 0, i_out, floor)
+                mot_meta = _window_motion_meta(sal, 0, i_out)
+                comp_meta = _window_composition_meta(samples, sal, 0, i_out, dur=end_t, motion_meta=mot_meta)
                 raw_candidates.append({
                     "in": 0.0,
                     "out": round(end_t, 2),
@@ -1725,6 +1919,8 @@ def highlight_segments(samples, seconds, card=None, max_segments=None):
                     "technique": (card or {}).get("technique") or "",
                     "quality": q,
                     "tier": _segment_tier(end_t),
+                    **mot_meta,
+                    **comp_meta,
                 })
 
     # 5. Deduplicate heavily overlapping segments within the same tier and prune to Top-K per clip!
@@ -2043,7 +2239,11 @@ def story_segments(samples, seconds, card=None, moments=None, max_segments=None,
         tech, _e, _dx, _dy = classify_span(samples[i_in:i_out + 1])
         if tech == "dead":
             tech = "hold"
-        return k_q, e_q, e_mean, peak_off, peak_str, tech
+        mot_meta = _window_motion_meta(kin_sal, i_in, i_out)
+        comp_meta = _window_composition_meta(
+            samples, kin_sal, i_in, i_out, dur=max(0.0, t_out - t_in), action_sal=k_q, motion_meta=mot_meta,
+        )
+        return k_q, e_q, e_mean, peak_off, peak_str, tech, {**mot_meta, **comp_meta}
 
     def snap_to_cut(t, radius=0.45):
         if not cuts:
@@ -2093,7 +2293,7 @@ def story_segments(samples, seconds, card=None, moments=None, max_segments=None,
         if dur < 0.35:
             return None
         prefer_exp = (source in {"moment", "visual_shot"})
-        k_q, e_q, _e_mean, p_off, p_str, tech = win_stats(t_in, t_out, prefer_exp=prefer_exp)
+        k_q, e_q, _e_mean, p_off, p_str, tech, mot_meta = win_stats(t_in, t_out, prefer_exp=prefer_exp)
         if kinetic_q is not None:
             k_q = round(min(1.0, max(0.0, float(kinetic_q))), 3)
         if peak_offset is None:
@@ -2123,6 +2323,7 @@ def story_segments(samples, seconds, card=None, moments=None, max_segments=None,
             "peak_offset": round(float(peak_offset), 2),
             "peak_strength": round(float(peak_strength), 3),
             "source": source,
+            **mot_meta,
             **_moment_meta(moment),
         }
 
@@ -2337,4 +2538,562 @@ def story_segments(samples, seconds, card=None, moments=None, max_segments=None,
         selected.append(item)
     selected.sort(key=lambda item: (-item["importance"], -max(item["kinetic_quality"], item["expressive_quality"]), item["in"]))
     return selected
+
+
+_BORDER_GRID_CELLS = (0, 1, 2, 3, 4, 7, 8, 9, 10, 11)
+_HFLIP_BLOCK_TERMS = frozenset({
+    "hud_screen", "text", "title", "logo", "credits", "subtitles", "subtitle", "ui", "caption",
+})
+_NO_REVERSE_TERMS = frozenset({
+    "dialogue", "talking", "talking_head", "walking", "walk", "speech",
+    "lip_sync", "screaming_reaction", "reaction",
+})
+_REVERSE_OK_TERMS = frozenset({
+    "energy_orb", "energy_beam", "blade_arc", "explosion_cloud",
+    "falling", "dynamic_camera", "sakuga_burst", "debris_cubes",
+})
+
+
+def _border_fg_ratio_from_grid(grid):
+    """Mean foreground occupancy [0..1] on the outer border cells of a 4x3 fg_grid."""
+    if not isinstance(grid, (list, tuple)) or len(grid) != 12:
+        return 0.0
+    total = 0.0
+    for idx in _BORDER_GRID_CELLS:
+        cell = grid[idx]
+        if isinstance(cell, (list, tuple)) and cell:
+            total += max(0.0, min(1.0, float(cell[0]) / 100.0))
+    return round(total / len(_BORDER_GRID_CELLS), 3)
+
+
+def _avg_fg_grid(cels):
+    """Average occupancy per cell across active cels, preserving HSV bins of peak-occupancy cel."""
+    valid = [
+        (c.get("look") or {}).get("fg_grid")
+        for c in cels
+        if isinstance((c.get("look") or {}).get("fg_grid"), list)
+        and len((c.get("look") or {}).get("fg_grid")) == 12
+    ]
+    if not valid:
+        return [list(c) for c in _EMPTY_FG_GRID]
+    out = []
+    for k in range(12):
+        occ_sum = 0.0
+        best_cell = [0, 0, 0, 0]
+        best_occ = -1
+        for g in valid:
+            cell = g[k]
+            if not isinstance(cell, (list, tuple)) or len(cell) < 4:
+                continue
+            occ = int(cell[0])
+            occ_sum += occ
+            if occ > best_occ:
+                best_occ = occ
+                best_cell = [int(cell[0]), int(cell[1]), int(cell[2]), int(cell[3])]
+        mean_occ = max(0, min(100, int(round(occ_sum / len(valid)))))
+        if mean_occ == 0:
+            out.append([0, 0, 0, 0])
+        else:
+            out.append([mean_occ, best_cell[1], best_cell[2], best_cell[3]])
+    return out
+
+
+def _avg_eoh(cels):
+    """Average 8-bin edge orientation histogram across active cels."""
+    valid = [
+        (c.get("look") or {}).get("eoh")
+        for c in cels
+        if isinstance((c.get("look") or {}).get("eoh"), list)
+        and len((c.get("look") or {}).get("eoh")) == 8
+    ]
+    if not valid:
+        return list(_EMPTY_EOH)
+    acc = [0.0] * 8
+    for hist in valid:
+        for b in range(8):
+            acc[b] += float(hist[b])
+    s = sum(acc)
+    if s <= 1e-9:
+        return list(_EMPTY_EOH)
+    return [round(v / s, 3) for v in acc]
+
+
+def _build_sig(cels, motifs, is_enter):
+    """Build compact enter_sig or exit_sig averaged over up to 3 active cels."""
+    if not cels:
+        empty_grid = [list(c) for c in _EMPTY_FG_GRID]
+        return {
+            "dx": 0.0, "dy": 0.0, "mag": 0.0, "rel_mag": 0.0,
+            "camera": {"dx": 0.0, "dy": 0.0, "zoom": 0.0, "roll": 0.0},
+            "fg": {"cx": 0.5, "cy": 0.5, "blob": 0.0},
+            "fg_grid": empty_grid,
+            "eoh": list(_EMPTY_EOH),
+            "glow": {"br_cx": 0.5, "br_cy": 0.5, "br_area": 0.0, "br_hue": 0},
+            "border_fg_ratio": 0.0,
+            "motifs": list(motifs),
+            "y": 0.0,
+            "r": 0.0,
+            "g": 0.0,
+            "b": 0.0,
+            "contrast": 0.0,
+            "framing_class": "medium_action",
+            "unreadable_dark": False,
+            "static_reaction": False,
+            "t": 0.0,
+        }
+    dxs, dys, mags, rel_mags = [], [], [], []
+    cam_dxs, cam_dys, cam_zs, cam_rs = [], [], [], []
+    fg_cxs, fg_cys, blobs = [], [], []
+    ys, rs, gs, bs, contrasts = [], [], [], [], []
+    br_areas = []
+    for c in cels:
+        look = c.get("look") or {}
+        move = c.get("move") or {}
+        cam = c.get("camera") or {}
+        tv = _travel_vec(c)
+        dxs.append(float(tv.get("dx") or 0.0))
+        dys.append(float(tv.get("dy") or 0.0))
+        mags.append(max(float(move.get("mag") or 0.0), float(tv.get("mag") or 0.0)))
+        rel_mags.append(_sample_rel_mag(c))
+        cam_dxs.append(float(cam.get("dx") or 0.0))
+        cam_dys.append(float(cam.get("dy") or 0.0))
+        cam_zs.append(float(cam.get("zoom") or 0.0))
+        cam_rs.append(float(cam.get("roll") or 0.0))
+        fg_cxs.append(float(look.get("act_cx", look.get("fg_cx", look.get("cx", 0.5)))))
+        fg_cys.append(float(look.get("act_cy", look.get("fg_cy", look.get("cy", 0.5)))))
+        blobs.append(float(look.get("blob", 0.0)))
+        ys.append(float(look.get("y", 0.0)))
+        rs.append(float(look.get("r", 0.0)))
+        gs.append(float(look.get("g", 0.0)))
+        bs.append(float(look.get("b", 0.0)))
+        contrasts.append(float(look.get("contrast", 0.0)))
+        br_areas.append(float(look.get("br_area", 0.0)))
+
+    total_br = sum(a for a in br_areas if a > 0.0)
+    if total_br > 1e-6:
+        br_cx = sum(float((c.get("look") or {}).get("br_cx", 0.5)) * a
+                    for c, a in zip(cels, br_areas) if a > 0.0) / total_br
+        br_cy = sum(float((c.get("look") or {}).get("br_cy", 0.5)) * a
+                    for c, a in zip(cels, br_areas) if a > 0.0) / total_br
+        peak_glow_i = max(range(len(cels)), key=lambda idx: br_areas[idx])
+        br_hue = int((cels[peak_glow_i].get("look") or {}).get("br_hue", 0))
+    else:
+        br_cx = _avg([float((c.get("look") or {}).get("br_cx", 0.5)) for c in cels], 0.5)
+        br_cy = _avg([float((c.get("look") or {}).get("br_cy", 0.5)) for c in cels], 0.5)
+        br_hue = int((cels[0].get("look") or {}).get("br_hue", 0))
+
+    grid = _avg_fg_grid(cels)
+    eoh = _avg_eoh(cels)
+    rep = cels[0] if is_enter else cels[-1]
+    return {
+        "dx": round(_avg(dxs), 3),
+        "dy": round(_avg(dys), 3),
+        "mag": round(_avg(mags), 2),
+        "rel_mag": round(_avg(rel_mags), 4),
+        "camera": {
+            "dx": round(_avg(cam_dxs), 3),
+            "dy": round(_avg(cam_dys), 3),
+            "zoom": round(_avg(cam_zs), 3),
+            "roll": round(_avg(cam_rs), 3),
+        },
+        "fg": {
+            "cx": round(_avg(fg_cxs, 0.5), 3),
+            "cy": round(_avg(fg_cys, 0.5), 3),
+            "blob": round(_avg(blobs), 3),
+        },
+        "fg_grid": grid,
+        "eoh": eoh,
+        "glow": {
+            "br_cx": round(br_cx, 3),
+            "br_cy": round(br_cy, 3),
+            "br_area": round(_avg(br_areas), 3),
+            "br_hue": br_hue,
+        },
+        "border_fg_ratio": _border_fg_ratio_from_grid(grid),
+        "motifs": list(motifs),
+        "y": round(_avg(ys), 2),
+        "r": round(_avg(rs), 2),
+        "g": round(_avg(gs), 2),
+        "b": round(_avg(bs), 2),
+        "contrast": round(_avg(contrasts), 2),
+        "framing_class": "medium_action",
+        "unreadable_dark": False,
+        "static_reaction": False,
+        "t": round(float(rep.get("t", 0.0)), 2),
+    }
+
+
+def _classify_unit_action(active_cels, kin_chunk, jitter, coherent_travel, technique, motifs, moment_tags,
+                          framing_class=None, static_reaction=False):
+    """Classify an atomic action unit into one of the 7 Phase-2 action_type categories."""
+    if not active_cels:
+        return "reaction_hold"
+    avg_cam = _avg([_cam_kinetic(c) for c in active_cels])
+    peak_imp = max((float(k.get("impact", 0.0)) for k in kin_chunk), default=0.0)
+    avg_blob = _avg([float((c.get("look") or {}).get("blob", 0.0)) for c in active_cels])
+    avg_rel = _avg([_sample_rel_mag(c) for c in active_cels])
+    avg_mag = _avg([float((c.get("move") or {}).get("mag", 0.0)) for c in active_cels])
+    br_areas = [float((c.get("look") or {}).get("br_area", 0.0)) for c in active_cels]
+    avg_br = _avg(br_areas)
+    glow_pts = [
+        (float((c.get("look") or {}).get("br_cx", 0.5)), float((c.get("look") or {}).get("br_cy", 0.5)))
+        for c, area in zip(active_cels, br_areas) if 0.004 <= area <= 0.45
+    ]
+    glow_travel = 0.0
+    if len(glow_pts) >= 2:
+        gxs = [p[0] for p in glow_pts]
+        gys = [p[1] for p in glow_pts]
+        glow_travel = (max(gxs) - min(gxs)) + (max(gys) - min(gys))
+    turns = _turns(active_cels)
+    motif_set = set(motifs) | set(moment_tags)
+
+    if static_reaction or jitter or "screaming_reaction" in motif_set or "talking_head" in motif_set:
+        return "reaction_hold"
+    if framing_class == "closeup_face":
+        return "closeup_motif"
+    if peak_imp >= 0.50 or technique == "impact":
+        return "impact_burst"
+    if (motif_set & {"energy_orb", "energy_beam", "flame_fire"}) or (
+        0.004 <= avg_br <= 0.40 and glow_travel >= 0.08 and avg_rel >= 0.20
+    ):
+        return "projectile_orb"
+    if avg_cam >= 1.5 or technique == "camera" or "dynamic_camera" in motif_set or (
+        coherent_travel >= 0.50 and avg_cam >= 1.0
+    ):
+        return "sakuga_camera"
+    if technique == "chase" or (turns >= 2 and coherent_travel >= 0.35) or (
+        coherent_travel >= 0.45 and avg_blob < 0.45 and avg_rel >= 0.25
+    ):
+        return "chase_run"
+    if technique in {"clash", "slash", "effects"} or avg_rel >= 0.32 or avg_mag >= 18.0:
+        return "melee_clash"
+    if technique in {"hold", "reaction"} and avg_cam < 1.2 and coherent_travel < 0.25:
+        if motif_set & {"eyes_closeup", "grin_smile", "hands_gesture", "mouth_open", "silhouette_moon"}:
+            return "closeup_motif"
+        return "reaction_hold"
+    if avg_blob >= 0.35 or bool(motifs):
+        return "closeup_motif"
+    return "reaction_hold" if (avg_mag < 10.0 and avg_rel < 0.22) else "melee_clash"
+
+
+def extract_link_units(samples, seconds, card=None, moments=None):
+    """Segment the entire clip along visual_shot_cuts, direction inflections, and impact peaks.
+
+    Produces 0.50-3.2 s atomic action units covering the full timeline without any 12-box cap,
+    recording sliding in/out link windows inside shot_bounds, 3-cel enter/exit trajectory
+    signatures, action_type, and transform eligibility flags (can_hflip, can_reverse).
+    """
+    seconds = float(seconds or 0.0)
+    if not samples or seconds < 0.4:
+        return []
+
+    dead = dead_ranges(samples, seconds)
+    limit = seconds
+    if dead and dead[-1]["end"] >= seconds - 0.08:
+        limit = max(0.4, dead[-1]["t"])
+
+    cuts = visual_shot_cuts(samples, seconds)
+    kin_sal = frame_salience(samples)
+    exp_sal = expressive_salience(samples)
+    times = [float(item.get("t", 0.0)) for item in samples]
+    n = len(times)
+
+    def idx_at(t):
+        best = 0
+        best_d = abs(times[0] - t)
+        for idx in range(1, n):
+            d = abs(times[idx] - t)
+            if d < best_d:
+                best, best_d = idx, d
+            elif times[idx] > t:
+                break
+        return best
+
+    # Normalize moments once for motif/tag/apex annotation.
+    norm_moments = []
+    for m in moments or []:
+        if not isinstance(m, dict) or "t" not in m:
+            continue
+        try:
+            mt = float(m["t"])
+            me = float(m.get("end", mt))
+        except (TypeError, ValueError):
+            continue
+        m_tags = [str(x).strip().lower() for x in (m.get("tags") or []) if str(x).strip()]
+        m_motifs = [str(x).strip().lower() for x in (m.get("motifs") or []) if str(x).strip()]
+        norm_moments.append({
+            "t": max(0.0, min(seconds, mt)),
+            "end": max(mt, min(seconds, me)),
+            "apex_t": m.get("apex_t"),
+            "action": str(m.get("action") or "").lower(),
+            "tags": m_tags,
+            "motifs": m_motifs,
+        })
+
+    card_terms = set()
+    if isinstance(card, dict):
+        for field in ("tags", "motifs"):
+            for x in card.get(field) or []:
+                s = str(x).strip().lower()
+                if s:
+                    card_terms.add(s)
+
+    def _split_shot_spans(shot_start, shot_end):
+        """Partition [shot_start, shot_end] into 0.50-3.20 s core spans."""
+        dur = shot_end - shot_start
+        if dur < 0.50:
+            return []
+        if dur <= 3.20:
+            return [(shot_start, shot_end)]
+
+        i_s = idx_at(shot_start)
+        i_e = max(i_s, idx_at(max(shot_start, shot_end - 0.05)))
+        raw_splits = [shot_start]
+
+        # Collect major motion-direction inflections and impact peaks inside the shot.
+        act_indices = [k for k in range(i_s, i_e + 1) if not samples[k].get("hold")]
+        # 1) Impact bursts: split ~0.35s after peak to capture windup+impact vs follow-through.
+        for k in range(i_s + 2, i_e - 1):
+            if kin_sal[k]["impact"] >= 0.50 or (kin_sal[k]["score"] >= 0.58 and kin_sal[k]["mag"] >= 30.0):
+                left_v = kin_sal[k]["score"] + kin_sal[k]["impact"] * 0.3
+                if left_v >= kin_sal[k - 1]["score"] + kin_sal[k - 1]["impact"] * 0.3 and \
+                        left_v >= kin_sal[k + 1]["score"] + kin_sal[k + 1]["impact"] * 0.3:
+                    split_t = min(shot_end - 0.50, times[k] + 0.30)
+                    if split_t - raw_splits[-1] >= 0.70 and shot_end - split_t >= 0.50:
+                        raw_splits.append(round(split_t, 2))
+
+        # 2) Major motion-direction inflections on coherent non-jitter motion.
+        if len(act_indices) >= 4:
+            for pos in range(1, len(act_indices) - 1):
+                i_prev = act_indices[max(0, pos - 2):pos]
+                i_next = act_indices[pos:min(len(act_indices), pos + 2)]
+                if any(kin_sal[idx]["in_place_jitter"] for idx in i_prev + i_next):
+                    continue
+                pdx = _avg([float(_travel_vec(samples[idx]).get("dx") or 0.0) for idx in i_prev])
+                pdy = _avg([float(_travel_vec(samples[idx]).get("dy") or 0.0) for idx in i_prev])
+                ndx = _avg([float(_travel_vec(samples[idx]).get("dx") or 0.0) for idx in i_next])
+                ndy = _avg([float(_travel_vec(samples[idx]).get("dy") or 0.0) for idx in i_next])
+                p_norm = (pdx * pdx + pdy * pdy) ** 0.5
+                n_norm = (ndx * ndx + ndy * ndy) ** 0.5
+                if p_norm >= 1.2 and n_norm >= 1.2:
+                    cos_v = (pdx * ndx + pdy * ndy) / (p_norm * n_norm)
+                    if cos_v <= -0.15:
+                        split_t = times[act_indices[pos]]
+                        if split_t - raw_splits[-1] >= 0.75 and shot_end - split_t >= 0.55:
+                            if all(abs(split_t - prev_s) >= 0.70 for prev_s in raw_splits):
+                                raw_splits.append(round(split_t, 2))
+
+        raw_splits.append(shot_end)
+        raw_splits = sorted(set(round(v, 2) for v in raw_splits))
+
+        # Subdivide any interval still > 3.20 s using salience valleys (aiming for ~2.2-2.8 s units).
+        final_spans = []
+        for a, b in zip(raw_splits, raw_splits[1:]):
+            span = b - a
+            if span < 0.50:
+                if final_spans and (b - final_spans[-1][0]) <= 3.20:
+                    final_spans[-1] = (final_spans[-1][0], b)
+                continue
+            if span <= 3.20:
+                final_spans.append((a, b))
+                continue
+            parts = max(2, int((span + 2.59) // 2.6))
+            while span / parts > 3.00:
+                parts += 1
+            while parts > 2 and span / parts < 0.55:
+                parts -= 1
+            sub_cuts = [a]
+            for p in range(1, parts):
+                ideal = a + span * (p / parts)
+                lo_t = max(sub_cuts[-1] + 0.55, ideal - 0.35)
+                hi_t = min(b - 0.55, ideal + 0.35, sub_cuts[-1] + 3.10)
+                if p == parts - 1:
+                    lo_t = max(lo_t, b - 3.10)
+                if lo_t <= hi_t:
+                    k_lo = idx_at(lo_t)
+                    k_hi = max(k_lo, idx_at(hi_t))
+                    valley_k = min(range(k_lo, k_hi + 1), key=lambda idx: kin_sal[idx]["score"])
+                    cand_t = round(times[valley_k], 2)
+                    if (cand_t - sub_cuts[-1] >= 0.50 and (b - cand_t) >= 0.50
+                            and cand_t - sub_cuts[-1] <= 3.15
+                            and (p < parts - 1 or (b - cand_t) <= 3.15)):
+                        sub_cuts.append(cand_t)
+                        continue
+                fallback_t = round(min(sub_cuts[-1] + 3.10, max(sub_cuts[-1] + 0.55, ideal)), 2)
+                if p == parts - 1:
+                    fallback_t = round(max(fallback_t, b - 3.10), 2)
+                sub_cuts.append(fallback_t)
+            sub_cuts.append(b)
+            for sa, sb in zip(sub_cuts, sub_cuts[1:]):
+                if sb - sa > 3.20:
+                    mid = round(0.5 * (sa + sb), 2)
+                    if mid - sa >= 0.50 and sb - mid >= 0.50:
+                        final_spans.append((sa, mid))
+                        final_spans.append((mid, sb))
+                        continue
+                if sb - sa >= 0.50:
+                    final_spans.append((sa, sb))
+        return final_spans
+
+    units = []
+    uid_counter = 0
+    for s_start, s_end in zip(cuts, cuts[1:]):
+        shot_start = round(max(0.0, float(s_start)), 2)
+        shot_end = round(min(limit, seconds, float(s_end)), 2)
+        if shot_end - shot_start < 0.50:
+            continue
+        # Trim dead prefix/suffix inside the shot.
+        for d in dead:
+            if d["t"] <= shot_start < d["end"]:
+                shot_start = round(min(shot_end, d["end"]), 2)
+            if d["t"] < shot_end <= d["end"]:
+                shot_end = round(max(shot_start, d["t"]), 2)
+        if shot_end - shot_start < 0.50:
+            continue
+        i_shot_a = idx_at(shot_start)
+        i_shot_b = max(i_shot_a, idx_at(max(shot_start, shot_end - 0.05)))
+        if all(in_dead(dead, times[k]) for k in range(i_shot_a, i_shot_b + 1)):
+            continue
+
+        spans = _split_shot_spans(shot_start, shot_end)
+        for core_in, core_out in spans:
+            core_in = round(max(shot_start, core_in), 2)
+            core_out = round(min(shot_end, core_out), 2)
+            dur = core_out - core_in
+            if dur < 0.50:
+                continue
+            i_a = idx_at(core_in)
+            i_b = max(i_a, idx_at(max(core_in, core_out - 0.05)))
+            if i_b > i_a and times[i_b] >= core_out - 1e-6:
+                i_b -= 1
+            win_samples = samples[i_a:i_b + 1]
+            active_cels = [c for c in win_samples if not c.get("hold")] or win_samples
+            k_chunk = kin_sal[i_a:i_b + 1]
+            e_chunk = exp_sal[i_a:i_b + 1]
+
+            k_scores = sorted(x["score"] for x in k_chunk)
+            e_scores = sorted(x["score"] for x in e_chunk)
+            k_mean = _avg([x["score"] for x in k_chunk])
+            e_mean = _avg([x["score"] for x in e_chunk])
+            k_p90 = k_scores[min(len(k_scores) - 1, int(len(k_scores) * 0.9))] if k_scores else 0.0
+            e_p90 = e_scores[min(len(e_scores) - 1, int(len(e_scores) * 0.9))] if e_scores else 0.0
+            action_sal = round(min(1.0, max(0.0, 0.55 * k_mean + 0.45 * k_p90)), 3)
+            expr_sal = round(min(1.0, max(0.0, 0.60 * e_mean + 0.40 * e_p90)), 3)
+
+            meta = _window_motion_meta(kin_sal, i_a, i_b)
+            jitter = bool(meta["in_place_jitter"])
+            coh_travel = float(meta["coherent_travel"])
+            if not jitter and coh_travel >= 0.38:
+                action_sal = round(min(1.0, action_sal + 0.06 + 0.06 * min(1.0, (coh_travel - 0.38) / 0.42)), 3)
+            quality = 0.80 * action_sal + 0.20 * coh_travel
+            if action_sal < 0.20 and expr_sal >= 0.45 and not jitter:
+                quality = max(quality, 0.45 * expr_sal)
+            quality = round(min(1.0, max(0.0, quality)), 3)
+
+            # Gather overlapping moment motifs, tags, and apex.
+            unit_motifs = []
+            unit_tags = []
+            moment_actions = []
+            moment_apex = None
+            for m in norm_moments:
+                inter = min(core_out, m["end"]) - max(core_in, m["t"])
+                if inter >= min(0.35, dur * 0.4):
+                    for mt in m["motifs"]:
+                        if mt not in unit_motifs:
+                            unit_motifs.append(mt)
+                    for tg in m["tags"]:
+                        if tg not in unit_tags:
+                            unit_tags.append(tg)
+                    if m["action"]:
+                        moment_actions.append(m["action"])
+                    if moment_apex is None and m["apex_t"] is not None:
+                        try:
+                            ap = float(m["apex_t"])
+                            if core_in <= ap <= core_out:
+                                moment_apex = round(ap, 2)
+                        except (TypeError, ValueError):
+                            pass
+
+            if moment_apex is not None:
+                apex_t = moment_apex
+            else:
+                peak_i = max(range(i_a, i_b + 1), key=lambda k: kin_sal[k]["score"] + kin_sal[k]["impact"] * 0.35)
+                apex_t = round(times[peak_i], 2)
+
+            technique, _e, _dx, _dy = classify_span(win_samples)
+            comp_meta = _window_composition_meta(
+                samples, kin_sal, i_a, i_b, dur=dur, action_sal=action_sal, motion_meta=meta,
+            )
+            action_type = _classify_unit_action(
+                active_cels, k_chunk, jitter, coh_travel, technique, unit_motifs, unit_tags,
+                framing_class=comp_meta["framing_class"], static_reaction=comp_meta["static_reaction"],
+            )
+
+            # Sliding link windows clamped strictly inside [shot_start, shot_end] and non-overlapping.
+            min_in = max(shot_start, round(core_in - 0.35, 2))
+            max_out = min(shot_end, round(core_out + 0.35, 2))
+            if dur >= 0.70:
+                max_in = min(round(core_out - 0.35, 2), round(core_in + 0.35, 2))
+                min_out = max(round(core_in + 0.35, 2), round(core_out - 0.35, 2))
+            else:
+                mid_t = round(0.5 * (core_in + core_out), 2)
+                max_in = min(round(mid_t - 0.05, 2), round(core_in + 0.35, 2))
+                min_out = max(round(mid_t + 0.05, 2), round(core_out - 0.35, 2))
+            max_in = max(core_in, max_in)
+            min_out = min(core_out, min_out)
+            if max_in >= min_out:
+                mid_t = round(0.5 * (core_in + core_out), 2)
+                max_in = min(max_in, round(mid_t - 0.02, 2))
+                min_out = max(min_out, round(mid_t + 0.02, 2))
+            min_in = min(min_in, core_in)
+            max_out = max(max_out, core_out)
+
+            enter_sig = _build_sig(active_cels[:3], unit_motifs, is_enter=True)
+            exit_sig = _build_sig(active_cels[-3:], unit_motifs, is_enter=False)
+            for sig in (enter_sig, exit_sig):
+                sig["framing_class"] = comp_meta["framing_class"]
+                sig["unreadable_dark"] = comp_meta["unreadable_dark"]
+                sig["static_reaction"] = comp_meta["static_reaction"]
+
+            all_terms = set(unit_motifs) | set(unit_tags) | card_terms
+            for act_str in moment_actions:
+                for tok in act_str.replace("-", " ").replace(",", " ").split():
+                    if tok:
+                        all_terms.add(tok)
+
+            can_hflip = not bool(all_terms & _HFLIP_BLOCK_TERMS)
+            has_no_rev = bool(all_terms & _NO_REVERSE_TERMS)
+            has_rev_ok = bool(all_terms & _REVERSE_OK_TERMS)
+            if has_no_rev or jitter or comp_meta["static_reaction"] or action_type == "reaction_hold":
+                can_reverse = False
+            elif action_type in {"sakuga_camera", "projectile_orb", "impact_burst", "melee_clash"} or has_rev_ok:
+                can_reverse = True
+            else:
+                can_reverse = False
+
+            units.append({
+                "id": f"u{uid_counter}",
+                "in": core_in,
+                "out": core_out,
+                "core_in": core_in,
+                "core_out": core_out,
+                "apex": apex_t,
+                "quality": quality,
+                "action_salience": action_sal,
+                "expressive_salience": expr_sal,
+                "in_place_jitter": jitter,
+                "coherent_travel": round(coh_travel, 3),
+                **comp_meta,
+                "shot_bounds": [shot_start, shot_end],
+                "in_window": [round(min_in, 2), round(max_in, 2)],
+                "out_window": [round(min_out, 2), round(max_out, 2)],
+                "enter_sig": enter_sig,
+                "exit_sig": exit_sig,
+                "action_type": action_type,
+                "can_hflip": can_hflip,
+                "can_reverse": can_reverse,
+            })
+            uid_counter += 1
+    return units
+
 

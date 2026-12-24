@@ -6,6 +6,7 @@ eased slides, whip zooms, rotational spins, flashes, glitches, and speed ramps.
 """
 
 from . import velocity
+from .transitions import BRIDGE_SPECS
 
 # Clip-entry / accent effects evaluated at 24 fps with smooth cubic/quadratic easing.
 EFFECTS = {
@@ -32,49 +33,38 @@ EFFECTS = {
     "contrast": "eq=contrast=1.12:saturation=1.08",
 }
 
-# name: (FFmpeg xfade, seconds, directional blur axis or None, Resolve XML transition, edge treatment)
-# All transitions stay snappy (0.08-0.25s, i.e. 2-6 frames at 24 fps).
-# Resolve's FCP7 import only maps cross, additive, and dip dissolves plus basic wipes;
-# real eased versions live in resolve_presets/Transitions/.
+_TRANSITION_AXIS = {
+    "blur_dissolve": "x",
+    "whip_left": "x",
+    "whip_right": "x",
+    "whip_up": "y",
+    "whip_down": "y",
+    "whip_zoom_in": "x",
+    "whip_zoom_out": "x",
+    "slide_left": "x",
+    "slide_right": "x",
+    "slide_up": "y",
+    "slide_down": "y",
+    "spin_cw": "x",
+    "spin_ccw": "x",
+    "rgb_split": "x",
+    "swoosh_left": "x",
+    "swoosh_right": "x",
+    "swoosh_up": "y",
+    "swoosh_down": "y",
+}
+
+# Derived from transitions.BRIDGE_SPECS so one registry drives Resolve XML & catalog metadata.
+# Legacy seconds stay capped at <= 0.25s to satisfy existing catalog contract.
 XFADES = {
-    "dissolve": ("fade", 0.25, None, "Cross Dissolve", None),
-    "fast_dissolve": ("fade", 0.17, None, "Cross Dissolve", None),
-    "blur_dissolve": ("hblur", 0.20, "x", "Cross Dissolve", None),
-    "flash": ("fadewhite", 0.08, None, "Additive Dissolve", None),
-    "exposure_flash": ("fadewhite", 0.13, None, "Additive Dissolve", "bright"),
-    "impact": ("fadewhite", 0.12, None, "Additive Dissolve", "bright"),
-    "dip_black": ("fadeblack", 0.21, None, "Dip to Color Dissolve", None),
-    "dip_white": ("fadewhite", 0.17, None, "Dip to Color Dissolve", None),
-    "leak": ("fade", 0.17, None, "Additive Dissolve", "warm"),
-    "whip_left": ("fade", 0.13, "x", "Cross Dissolve", None),
-    "whip_right": ("fade", 0.13, "x", "Cross Dissolve", None),
-    "whip_up": ("fade", 0.13, "y", "Cross Dissolve", None),
-    "whip_down": ("fade", 0.13, "y", "Cross Dissolve", None),
-    "whip_zoom_in": ("zoomin", 0.17, "x", "Cross Dissolve", None),
-    "whip_zoom_out": ("fade", 0.17, "x", "Cross Dissolve", None),
-    "slide_left": ("smoothleft", 0.17, "x", "Edge Wipe", None),
-    "slide_right": ("smoothright", 0.17, "x", "Edge Wipe", None),
-    "slide_up": ("smoothup", 0.17, "y", "Edge Wipe", None),
-    "slide_down": ("smoothdown", 0.17, "y", "Edge Wipe", None),
-    "spin_cw": ("radial", 0.17, "x", "Cross Dissolve", None),
-    "spin_ccw": ("radial", 0.17, "x", "Cross Dissolve", None),
-    "glitch": ("pixelize", 0.17, None, "Cross Dissolve", "glitch"),
-    "rgb_split": ("hblur", 0.17, "x", "Cross Dissolve", "glitch"),
-    "swoosh_left": ("slideleft", 0.21, "x", "Edge Wipe", None),
-    "swoosh_right": ("slideright", 0.21, "x", "Edge Wipe", None),
-    "swoosh_up": ("slideup", 0.21, "y", "Edge Wipe", None),
-    "swoosh_down": ("slidedown", 0.21, "y", "Edge Wipe", None),
-    "zoom": ("zoomin", 0.17, None, "Cross Dissolve", None),
-    # Real physics-based bridge transitions (true durations live in transitions.BRIDGE_SPECS;
-    # legacy XFADES fallback stays capped at <= 0.25s to satisfy existing catalog contract).
-    "cam_shake_hard": ("fade", 0.25, None, "Cross Dissolve", None),
-    "cam_shake_soft": ("fade", 0.25, None, "Cross Dissolve", None),
-    "cam_shake_hit": ("fade", 0.25, None, "Cross Dissolve", None),
-    "optical_flash": ("fadewhite", 0.25, None, "Additive Dissolve", "bright"),
-    "warm_leak": ("fade", 0.25, None, "Additive Dissolve", "warm"),
-    "neon_leak": ("fade", 0.25, None, "Additive Dissolve", "warm"),
-    "glitch_tear": ("pixelize", 0.25, None, "Cross Dissolve", "glitch"),
-    "zoom_through": ("zoomin", 0.25, None, "Cross Dissolve", None),
+    name: {
+        "seconds": min(0.25, round(float(spec["seconds"]), 2)),
+        "axis": _TRANSITION_AXIS.get(name),
+        "resolve": spec["resolve"],
+        "edge": spec["edge"],
+        "mode": spec["mode"],
+    }
+    for name, spec in BRIDGE_SPECS.items()
 }
 TRANSITIONS = ("cut", "match", *XFADES)
 
@@ -153,7 +143,7 @@ STYLE_BUDGETS = {
         "slide_left": 3, "slide_right": 3, "slide_up": 2, "slide_down": 2,
         "whip_zoom_in": 3, "whip_zoom_out": 3, "zoom": 2, "zoom_through": 3,
         "spin_cw": 2, "spin_ccw": 2,
-        "flash": 3, "exposure_flash": 2, "impact": 3, "optical_flash": 3,
+        "flash": 3, "exposure_flash": 2, "impact": 3, "optical_flash": 3, "glow_match": 3,
         "cam_shake_hard": 2, "cam_shake_soft": 2, "cam_shake_hit": 3,
         "glitch": 2, "rgb_split": 2, "glitch_tear": 2,
         "leak": 2, "warm_leak": 2, "neon_leak": 2, "dip_black": 1, "dip_white": 1,
@@ -166,7 +156,7 @@ STYLE_BUDGETS = {
         "dissolve": 2, "fast_dissolve": 2,
     },
     "leak": {
-        "leak": 6, "warm_leak": 6, "neon_leak": 3, "exposure_flash": 4, "optical_flash": 4,
+        "leak": 6, "warm_leak": 6, "neon_leak": 3, "exposure_flash": 4, "optical_flash": 4, "glow_match": 3,
         "flash": 3, "dip_white": 2, "cam_shake_soft": 3, "zoom_through": 2,
         "dissolve": 4, "fast_dissolve": 3, "blur_dissolve": 3,
         "whip_left": 3, "whip_right": 3, "whip_up": 2, "whip_down": 2,
@@ -174,14 +164,14 @@ STYLE_BUDGETS = {
     "zoom": {
         "zoom": 5, "zoom_through": 5, "whip_zoom_in": 5, "whip_zoom_out": 4, "spin_cw": 2, "spin_ccw": 2,
         "cam_shake_hard": 2, "cam_shake_soft": 2, "cam_shake_hit": 2,
-        "flash": 2, "optical_flash": 2, "impact": 2, "dissolve": 3, "fast_dissolve": 2,
+        "flash": 2, "optical_flash": 2, "glow_match": 2, "impact": 2, "dissolve": 3, "fast_dissolve": 2,
     },
     "whip": {
         "whip_left": 6, "whip_right": 6, "whip_up": 4, "whip_down": 4,
         "slide_left": 4, "slide_right": 4, "slide_up": 2, "slide_down": 2,
         "spin_cw": 3, "spin_ccw": 3, "blur_dissolve": 4, "fast_dissolve": 3,
         "cam_shake_hard": 2, "cam_shake_soft": 3, "cam_shake_hit": 2,
-        "zoom_through": 3, "neon_leak": 2, "flash": 2, "optical_flash": 2,
+        "zoom_through": 3, "neon_leak": 2, "flash": 2, "optical_flash": 2, "glow_match": 2,
     },
     "mix": {
         "dissolve": 3, "fast_dissolve": 3, "blur_dissolve": 2,
@@ -190,14 +180,14 @@ STYLE_BUDGETS = {
         "whip_zoom_in": 2, "whip_zoom_out": 2, "zoom": 2, "zoom_through": 2,
         "cam_shake_hard": 2, "cam_shake_soft": 2, "cam_shake_hit": 2,
         "spin_cw": 2, "spin_ccw": 2, "glitch": 2, "rgb_split": 2, "glitch_tear": 2,
-        "flash": 2, "exposure_flash": 2, "optical_flash": 2, "impact": 2,
+        "flash": 2, "exposure_flash": 2, "optical_flash": 2, "glow_match": 2, "impact": 2,
         "leak": 2, "warm_leak": 2, "neon_leak": 2, "dip_black": 1, "dip_white": 1,
     },
 }
 # Per 30 seconds.
 LIMITS = {
     "dissolve": 6, "fast_dissolve": 6, "blur_dissolve": 4, "flash": 3, "exposure_flash": 2,
-    "optical_flash": 3, "dip_black": 2, "dip_white": 2, "zoom": 3, "zoom_through": 3,
+    "optical_flash": 3, "glow_match": 3, "dip_black": 2, "dip_white": 2, "zoom": 3, "zoom_through": 3,
     "whip_zoom_in": 3, "whip_zoom_out": 3, "spin_cw": 2, "spin_ccw": 2,
     "glitch": 2, "rgb_split": 2, "glitch_tear": 2,
     "cam_shake_hard": 3, "cam_shake_soft": 3, "cam_shake_hit": 4,
@@ -246,6 +236,7 @@ FUSION = {
     "cam_shake_soft": "AEP Camera Shake Soft",
     "cam_shake_hit": "AEP Camera Shake Hit",
     "optical_flash": "AEP Optical Flash",
+    "glow_match": "AEP Glow Match",
     "warm_leak": "AEP Warm Leak",
     "neon_leak": "AEP Neon Leak",
     "glitch_tear": "AEP Glitch Tear",
@@ -266,9 +257,7 @@ def budget(name, duration, style="flow"):
 
 def transition_spec(name):
     item = XFADES.get(name)
-    if not item:
-        return None
-    return {"xfade": item[0], "seconds": item[1], "axis": item[2], "resolve": item[3], "edge": item[4]}
+    return dict(item) if item else None
 
 
 def _is_spline_spec(spec):
@@ -376,42 +365,6 @@ def speed_source_seconds(speed, slot_seconds):
     if _is_spline_spec(spec):
         return velocity.source_seconds(spec, slot_seconds=slot_seconds)
     return max(0.0, float(slot_seconds) * speed_average_rate(spec))
-
-
-def scale_speed_preset(preset_name, target_rate):
-    """Shape a speed preset so its exact integral average rate equals target_rate.
-
-    Preserves the preset's eased velocity curve shape (e.g. ramp_out or ramp_inout) while
-    ensuring an elastically beat-snapped shot consumes the exact planned source duration.
-    """
-    target = max(0.55, min(3.0, float(target_rate)))
-    if abs(target - 1.0) < 0.02 and preset_name == "normal":
-        return speed_spec("normal")
-    base_spec = speed_spec(preset_name)
-    if base_spec["kind"] != "ramp" or len(base_spec["segments"]) <= 1:
-        return speed_spec(target)
-    base_avg = speed_average_rate(base_spec)
-    if base_avg <= 1e-5:
-        return speed_spec(target)
-    scale = target / base_avg
-    scaled = [(f, max(0.50, min(3.20, r * scale))) for f, r in base_spec["segments"]]
-    # Re-verify exact average after clamping; fall back to clean constant speed if clamping distorted it.
-    actual_avg = speed_average_rate({"segments": scaled})
-    if abs(actual_avg - target) > 0.015:
-        return speed_spec(target)
-    # Fine-tune proportional adjustment so integral matches target to 4 decimal places.
-    if actual_avg > 1e-5 and abs(actual_avg - target) > 1e-4:
-        adj = target / actual_avg
-        scaled = [(f, round(r * adj, 4)) for f, r in scaled]
-    else:
-        scaled = [(f, round(r, 4)) for f, r in scaled]
-    return {
-        "preset": f"{base_spec['preset']}_sync",
-        "kind": "ramp",
-        "rate": round(speed_average_rate({"segments": scaled}), 4),
-        "segments": tuple(scaled),
-        "easing": base_spec["easing"],
-    }
 
 
 def speed_keyframes(speed, slot_frames, source_in, clip_fps, timeline_fps=24):
@@ -559,15 +512,103 @@ def _merge_frame_ranges(ranges, cap=4):
     return merged[:cap]
 
 
+def reverse_prefix_filter(max_seconds=2.5):
+    """Reverse filter strictly clamped to <= 2.5 s for RAM safety under limits.py."""
+    cap = min(2.5, max(0.1, float(max_seconds or 2.5)))
+    return f"trim=duration={cap:.3f},setpts=PTS-STARTPTS,reverse,setpts=PTS-STARTPTS"
+
+
+def reframe_filter(transform, slot_seconds=None, preroll_frames=0, fps=24):
+    """Overscan-safe dynamic zoom/crop settling from (reframe_scale, x, y) to (1.0, 0.5, 0.5)."""
+    if not isinstance(transform, dict):
+        return ""
+    raw_scale = transform.get("reframe_scale")
+    if raw_scale is None:
+        return ""
+    try:
+        s = max(1.0, min(1.38, float(raw_scale)))
+    except (TypeError, ValueError):
+        return ""
+    if s <= 1.001:
+        return ""
+    half = 0.5 / s
+    rx = max(half, min(1.0 - half, float(transform.get("reframe_x", 0.5))))
+    ry = max(half, min(1.0 - half, float(transform.get("reframe_y", 0.5))))
+    fps_i = max(1, int(round(fps or 24)))
+
+    if slot_seconds is not None and float(slot_seconds) < 0.9:
+        return (
+            f"zoompan=z='{s:.4f}':"
+            f"x='clip(iw*{rx:.4f}-iw/zoom/2,0,iw-iw/zoom)':"
+            f"y='clip(ih*{ry:.4f}-ih/zoom/2,0,ih-ih/zoom)':d=1:s=1920x1080:fps={fps_i}"
+        )
+
+    settle_f = max(1, round(0.45 * fps_i))
+    lead = max(0, int(preroll_frames or 0))
+    p_expr = f"min(1,max(0,(on-{lead})/{settle_f}))" if lead > 0 else f"min(1,on/{settle_f})"
+    ease = f"(1-pow(1-{p_expr},3))"
+    z_expr = f"{s:.4f}-{(s - 1.0):.4f}*{ease}"
+    cx_expr = f"({rx:.4f}+({0.5 - rx:.4f})*{ease})"
+    cy_expr = f"({ry:.4f}+({0.5 - ry:.4f})*{ease})"
+    return (
+        f"zoompan=z='{z_expr}':"
+        f"x='clip(iw*{cx_expr}-iw/zoom/2,0,iw-iw/zoom)':"
+        f"y='clip(ih*{cy_expr}-ih/zoom/2,0,ih-ih/zoom)':d=1:s=1920x1080:fps={fps_i}"
+    )
+
+
+def shot_transform_spatial_filters(transform, slot_seconds=None, preroll_frames=0, fps=24):
+    """Spatial transform filters injected right after scale/crop."""
+    if not isinstance(transform, dict):
+        return []
+    out = []
+    if transform.get("hflip"):
+        out.append("hflip")
+    if transform.get("vflip"):
+        out.append("vflip")
+    rf = reframe_filter(transform, slot_seconds=slot_seconds, preroll_frames=preroll_frames, fps=fps)
+    if rf:
+        out.append(rf)
+    return out
+
+
+def bounce_tail_filtergraph(pre_vf, post_vf, slot_frames, lead_frames=0, handle_frames=0,
+                            bounce_s=0.35, fps=24):
+    """Build single-pass split/trim/reverse/concat filtergraph conserving exact frame count."""
+    fps_i = max(1, int(round(fps or 24)))
+    slot_f = max(4, int(slot_frames))
+    lead_f = max(0, int(lead_frames))
+    handle_f = max(0, int(handle_frames))
+    rev_f = max(2, min(slot_f - 2, round(float(bounce_s or 0.35) * fps_i)))
+    fwd_f = slot_f - rev_f
+    fwd_end = lead_f + fwd_f
+    rev_start = max(0, fwd_end - rev_f)
+    pre = str(pre_vf or base()).strip(",")
+    post = f",{post_vf.strip(',')}" if post_vf and post_vf.strip(",") else ""
+    pad = (
+        f",tpad=stop_mode=clone:stop_duration={max(0.2, handle_f / fps_i + 0.25):.3f}"
+        if handle_f > 0 else ""
+    )
+    return (
+        f"[0:v]{pre},split=2[fwd_src][rev_src];"
+        f"[fwd_src]trim=start_frame=0:end_frame={fwd_end},setpts=PTS-STARTPTS[fwd];"
+        f"[rev_src]trim=start_frame={rev_start}:end_frame={fwd_end},setpts=PTS-STARTPTS,reverse,setpts=PTS-STARTPTS[rev];"
+        f"[fwd][rev]concat=n=2:v=1:a=0,fps={fps_i}{post}{pad}[outv]"
+    )
+
+
 def shot_filter(effect, frames, blur_in=None, blur_out=None, tint_in=False, tint_out=False, blur_sigma=28,
                 correct=None, look=None, speed=None, slot_seconds=None, lead_seconds=0.0,
                 edge_in=None, edge_out=None, normalize=None, slowmo_blend=True, motion_blur=True,
-                focus_xy=None, skip_setpts=False, slot_frames=None, preroll_frames=0):
+                focus_xy=None, skip_setpts=False, slot_frames=None, preroll_frames=0, transform=None):
     parts = []
+    tx = transform if isinstance(transform, dict) else {}
+    if tx.get("reverse"):
+        parts.append(reverse_prefix_filter(2.5))
     spd_spec = speed_spec(speed) if speed and speed_is_active(speed) else None
     need_slowmo_blend = False
+    slot_s = float(slot_seconds) if slot_seconds else max(0.1, frames / 24.0)
     if spd_spec is not None:
-        slot_s = float(slot_seconds) if slot_seconds else max(0.1, frames / 24.0)
         if not skip_setpts:
             pts = speed_setpts_filter(spd_spec, slot_s, lead_seconds=lead_seconds)
             if pts:
@@ -583,6 +624,9 @@ def shot_filter(effect, frames, blur_in=None, blur_out=None, tint_in=False, tint
         parts.append("scale=1920:1080:force_original_aspect_ratio=increase,crop=1920:1080,setsar=1")
     else:
         parts.append(base())
+    parts.extend(shot_transform_spatial_filters(
+        tx, slot_seconds=slot_s, preroll_frames=preroll_frames, fps=24,
+    ))
     if normalize:
         parts.append(normalize)
     if motion_blur and spd_spec is not None and _is_spline_spec(spd_spec):

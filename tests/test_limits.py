@@ -2,7 +2,7 @@
 import unittest
 from unittest import mock
 
-from src.editor import limits
+from src.editor import limits, media
 
 
 class LimitTests(unittest.TestCase):
@@ -97,3 +97,56 @@ class LimitTests(unittest.TestCase):
         out_threads = [i for i in range(last_input + 1, len(capped)) if capped[i] == "-threads"]
         self.assertEqual(len(out_threads), 1)
         self.assertEqual(capped[out_threads[0] + 1], "1")
+
+    def test_ffmpeg_args_nvenc_translates_x264_and_keeps_input_caps(self):
+        args = limits.ffmpeg_args([
+            "ffmpeg", "-i", "a.mp4", "-i", "b.mp4", "-filter_complex", "concat",
+            "-c:v", "libx264", "-preset", "fast", "-crf", "16",
+            "-x264-params", "threads=2", "out.mp4",
+        ], hwaccel="nvenc")
+        self.assertNotIn("-hwaccel", args)
+        self.assertNotIn("libx264", args)
+        self.assertNotIn("-crf", args)
+        self.assertNotIn("-x264-params", args)
+        self.assertEqual(args[args.index("-c:v") + 1], "h264_nvenc")
+        self.assertEqual(args[args.index("-preset") + 1], "p4")
+        cq_idx = args.index("-cq")
+        self.assertEqual(args[cq_idx + 1:cq_idx + 6], ["16", "-rc", "vbr", "-b:v", "0"])
+        self.assertEqual(args[args.index("-filter_threads") + 1], "1")
+        self.assertEqual(args[args.index("-filter_complex_threads") + 1], "1")
+        for idx, token in enumerate(args):
+            if token == "-i":
+                self.assertEqual(args[idx - 2:idx], ["-threads", "2"])
+
+    def test_banner_reflects_nvenc_mode(self):
+        with mock.patch.object(limits, "_hwaccel", "nvenc"):
+            text = limits.banner()
+        self.assertIn("NVENC GPU", text)
+        self.assertNotIn("0 bytes of GPU memory", text)
+
+    def test_probe_nvenc_caches_encoder_check(self):
+        fake_done = mock.Mock(returncode=0, stdout=" V..... h264_nvenc NVIDIA NVENC H.264 encoder\n", stderr="")
+        with mock.patch.dict(limits._nvenc_cache, {}, clear=True), \
+             mock.patch.object(limits.subprocess, "run", return_value=fake_done) as run_mock:
+            self.assertTrue(limits.probe_nvenc("fake-ffmpeg.exe"))
+            self.assertTrue(limits.probe_nvenc("fake-ffmpeg.exe"))
+        run_mock.assert_called_once()
+
+    def test_ffmpeg_run_retries_cpu_on_nvenc_failure(self):
+        calls = []
+
+        def fake_exec(args, timeout=120, capture=False, text=False, max_capture=None):
+            calls.append(list(args))
+            rc = 1 if "h264_nvenc" in args else 0
+            return media.subprocess.CompletedProcess(args, rc, b"", b"nvenc busy")
+
+        with mock.patch.object(limits, "_hwaccel", "nvenc"), \
+             mock.patch.object(media, "_ffmpeg_exec", side_effect=fake_exec):
+            done = media.ffmpeg_run([
+                "ffmpeg", "-i", "in.mp4", "-c:v", "libx264", "-preset", "fast", "-crf", "16", "out.mp4",
+            ])
+        self.assertEqual(done.returncode, 0)
+        self.assertEqual(len(calls), 2)
+        self.assertIn("h264_nvenc", calls[0])
+        self.assertIn("libx264", calls[1])
+        self.assertIn("-x264-params", calls[1])

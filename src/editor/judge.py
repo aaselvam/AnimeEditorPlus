@@ -2,9 +2,9 @@
 import json
 from pathlib import Path
 
-from .director import merge_runs, parse_plan, unused_ready, window
+from .director import merge_runs, unused_ready, window
 from .handles import entry_points
-from .grok import api_key, judge_cut
+from .grok import api_key, judge_cut, read_json
 from .looks import SPEED_PRESETS
 from .velocity import edge_to_mid_ratio
 from .watch import grab_jpeg, tile
@@ -614,6 +614,43 @@ def _detect_set_pieces(plan, phrases, climax, apex_error_ms):
     return count, executed_kinds
 
 
+def _is_intentional_link(name):
+    s = str(name or "").strip().lower()
+    if not s:
+        return False
+    return (
+        s in {"match", "glow_match", "zoom_through", "silhouette_wipe"}
+        or s.startswith("whip_")
+        or s.startswith("spin_")
+        or s.startswith("luma_portal_")
+    )
+
+
+def _active_transform_kinds(tx):
+    if not isinstance(tx, dict):
+        return ()
+    kinds = []
+    if tx.get("hflip"):
+        kinds.append("hflip")
+    if tx.get("reverse"):
+        kinds.append("reverse")
+    if tx.get("reframe") or (tx.get("reframe_scale") is not None and float(tx.get("reframe_scale") or 1.0) > 1.0 + 1e-4):
+        kinds.append("reframe")
+    if tx.get("bounce_tail") or (tx.get("bounce_tail_s") is not None and float(tx.get("bounce_tail_s") or 0.0) > 0.0):
+        kinds.append("bounce_tail")
+    if tx.get("vflip"):
+        kinds.append("vflip")
+    return tuple(kinds)
+
+
+def _shot_is_jitter_face(shot):
+    excerpt = shot.get("excerpt") if isinstance(shot.get("excerpt"), dict) else {}
+    return (
+        bool(shot.get("in_place_jitter") or excerpt.get("in_place_jitter"))
+        or str(shot.get("action_type") or excerpt.get("action_type") or "") == "reaction_hold"
+    )
+
+
 def score_aesthetics(plan, tracks=None, marks=None, phrases=None, brief=None, treatment=None, climax=None):
     """Score a candidate edit plan across 5 aesthetic dimensions (0-20 each, total 0-100)."""
     plan = list(plan or ())
@@ -633,6 +670,9 @@ def score_aesthetics(plan, tracks=None, marks=None, phrases=None, brief=None, tr
                 "apex_error_ms": None,
                 "mean_flow_cost": 0.0,
                 "match_cut_ratio": 0.0,
+                "link_match_ratio": 0.0,
+                "transform_lift": 0.0,
+                "jitter_face_ratio": 0.0,
                 "edge_mid_ratio": 1.0,
                 "set_pieces_executed": 0,
                 "transition_variety": 0.0,
@@ -744,11 +784,14 @@ def score_aesthetics(plan, tracks=None, marks=None, phrases=None, brief=None, tr
     # ------------------------------------------------------------------
     flow_vals = []
     match_count = 0
+    link_match_count = 0
     scale_jumps = 0
     stopped_count = 0
     for i in range(1, n_shots):
         left, right = plan[i - 1], plan[i]
         tr = str(right.get("transition") or "cut")
+        planned_tr = right.get("planned_transition")
+        link_tr = str(planned_tr if planned_tr not in (None, "") else tr)
         has_comp = isinstance(right.get("composite"), dict) and bool(right["composite"].get("kind"))
 
         fv = right.get("flow")
@@ -781,6 +824,8 @@ def score_aesthetics(plan, tracks=None, marks=None, phrases=None, brief=None, tr
             is_match = True
         if is_match:
             match_count += 1
+        if is_match or _is_intentional_link(link_tr):
+            link_match_count += 1
 
         gap = right.get("scale_gap")
         is_scale_jump = False
@@ -813,15 +858,62 @@ def score_aesthetics(plan, tracks=None, marks=None, phrases=None, brief=None, tr
             if out_mag is not None and in_mag is not None and out_mag >= 12.0 and in_mag < 4.0:
                 stopped_count += 1
 
+    # Link & transform craft + kinetic jitter/reaction bloat check.
+    tx_lifts = []
+    total_dur = 0.0
+    jitter_dur = 0.0
+    jitter_shots = []
+    for i, shot in enumerate(plan):
+        dur_i = _shot_dur(shot)
+        total_dur += dur_i
+        if _shot_is_jitter_face(shot):
+            jitter_dur += dur_i
+            jitter_shots.append((bool(shot.get("anchor")), -dur_i, i))
+        tx_kinds = _active_transform_kinds(shot.get("transform"))
+        if tx_kinds:
+            raw_lift = shot.get("transform_lift")
+            try:
+                lift_val = float(raw_lift) if raw_lift is not None else 0.0
+            except (TypeError, ValueError):
+                lift_val = 0.0
+            if lift_val <= 0.0 and "bounce_tail" in tx_kinds and i + 1 < n_shots:
+                nxt_lift = plan[i + 1].get("transform_lift")
+                if nxt_lift is not None:
+                    try:
+                        lift_val = float(nxt_lift)
+                    except (TypeError, ValueError):
+                        lift_val = 0.0
+            tx_lifts.append(max(0.0, lift_val))
+
+    transform_lift = round((sum(tx_lifts) / len(tx_lifts)) if tx_lifts else 0.0, 3)
+    jitter_face_ratio = round((jitter_dur / total_dur) if total_dur > 0.0 else 0.0, 3)
+    jitter_pen = 0.0
+    if not emotional and jitter_face_ratio > 0.15 and jitter_shots:
+        jitter_pen = min(6.0, 1.0 + 10.0 * (jitter_face_ratio - 0.15))
+        jitter_shots.sort()
+        sev = round(_clamp((jitter_face_ratio - 0.15) / 0.35, 0.35, 1.0), 3)
+        for _is_anc, _neg_d, j_idx in jitter_shots:
+            defects.append({
+                "kind": "static_reaction_bloat",
+                "shot_index": j_idx,
+                "at": round(_shot_start(plan[j_idx]), 3),
+                "severity": sev,
+                "detail": (
+                    f"Kinetic edit spends {jitter_face_ratio * 100:.1f}% runtime on static/jitter reaction "
+                    f"shot #{j_idx} (> 15.0%)."
+                ),
+            })
+
     mean_flow_cost = round((sum(flow_vals) / len(flow_vals)) if flow_vals else 10.0, 2)
     match_cut_ratio = round((match_count / n_joins) if n_joins else 0.0, 3)
+    link_match_ratio = round((link_match_count / n_joins) if n_joins else 0.0, 3)
     scale_jump_rate = (scale_jumps / n_joins) if n_joins else 0.0
     stopped_rate = (stopped_count / n_joins) if n_joins else 0.0
 
     flow_pts = 10.0 * _clamp((28.0 - mean_flow_cost) / 28.0, 0.0, 1.0)
-    match_pts = 6.0 * _clamp(match_cut_ratio / 0.45, 0.0, 1.0)
+    match_pts = 6.0 * _clamp(max(match_cut_ratio, 0.85 * link_match_ratio) / 0.45, 0.0, 1.0)
     cont_pts = 4.0 * _clamp(1.0 - 2.0 * scale_jump_rate - 2.0 * stopped_rate, 0.0, 1.0)
-    foreground_flow = int(_clamp(round(flow_pts + match_pts + cont_pts), 0, 20))
+    foreground_flow = int(_clamp(round(flow_pts + match_pts + cont_pts - jitter_pen), 0, 20))
 
     # ------------------------------------------------------------------
     # 3. Velocity Dynamism & Fluidity (0..20)
@@ -1090,6 +1182,9 @@ def score_aesthetics(plan, tracks=None, marks=None, phrases=None, brief=None, tr
             "apex_error_ms": apex_error_ms,
             "mean_flow_cost": mean_flow_cost,
             "match_cut_ratio": match_cut_ratio,
+            "link_match_ratio": link_match_ratio,
+            "transform_lift": transform_lift,
+            "jitter_face_ratio": jitter_face_ratio,
             "edge_mid_ratio": edge_mid_ratio,
             "set_pieces_executed": set_pieces_executed,
             "transition_variety": transition_variety,
@@ -1118,7 +1213,9 @@ def review(ffmpeg, video, plan, clips, tracks, duration, work, brief=None,
         try:
             images = contact_sheet(ffmpeg, video, sample_times(plan, duration), Path(work) / "judge")
             raw, usage = judge_cut(images, slim_plan(plan), issues)
-            parsed = parse_plan(raw)
+            parsed = read_json(raw)
+            if parsed is None:
+                raise ValueError("Model did not return JSON.")
             verdict.update(ok=bool(parsed.get("ok")) and not issues,
                            issues=issues + list(parsed.get("issues") or []),
                            repair=bool(issues) or bool(parsed.get("repair")),

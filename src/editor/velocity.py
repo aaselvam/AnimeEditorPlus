@@ -42,11 +42,6 @@ def _clamp(value, lo, hi):
     return lo if value < lo else (hi if value > hi else value)
 
 
-def _smoothstep(u):
-    u = _clamp(u, 0.0, 1.0)
-    return u * u * (3.0 - 2.0 * u)
-
-
 def _smootherstep(u):
     u = _clamp(u, 0.0, 1.0)
     return u * u * u * (u * (u * 6.0 - 15.0) + 10.0)
@@ -624,84 +619,6 @@ def apex_lock_ramp(
     )
 
 
-def solve_apex_window(
-    clip_seconds,
-    src_in,
-    src_out,
-    src_apex,
-    tl_start,
-    tl_apex,
-    slot_dur,
-    hold_speed=0.58,
-    min_rate=DEFAULT_MIN_RATE,
-    max_rate=DEFAULT_MAX_RATE,
-):
-    """Gently shift/clamp ``src_in``/``src_out`` inside legal clip bounds for apex locking.
-
-    Returns a dictionary containing the adjusted ``src_in``, ``src_out``, ``src_dur``,
-    local apex offsets, ``shifted``/``feasible`` flags, and the solved ``curve``.
-    """
-    clip_seconds = max(0.05, float(clip_seconds))
-    slot_dur = _normalize_duration(slot_dur)
-    min_rate, max_rate = _normalize_rate_bounds(min_rate, max_rate)
-
-    src_apex = _clamp(float(src_apex), 0.0, clip_seconds)
-    orig_in = _clamp(float(src_in), 0.0, src_apex)
-    orig_out = _clamp(float(src_out), src_apex, clip_seconds)
-
-    margin = min(0.04, slot_dur * 0.08)
-    local_tl_apex = _clamp(float(tl_apex) - float(tl_start), margin, slot_dur - margin)
-    dt1 = local_tl_apex
-    dt2 = slot_dur - local_tl_apex
-
-    # Legal lead-in bounds so avg1 stays in [min_rate, max_rate] and src_in >= 0.
-    in_lo = max(0.0, src_apex - max_rate * dt1)
-    in_hi = max(0.0, min(src_apex, src_apex - min_rate * dt1))
-    lead_feasible = in_lo <= in_hi + 1e-6
-    if lead_feasible:
-        new_in = _clamp(orig_in, in_lo, max(in_lo, in_hi))
-    else:
-        new_in = in_lo
-
-    # Legal payoff bounds so avg2 stays in [min_rate, max_rate] and src_out <= clip_seconds.
-    out_lo = min(clip_seconds, max(src_apex, src_apex + min_rate * dt2))
-    out_hi = min(clip_seconds, src_apex + max_rate * dt2)
-    tail_feasible = out_lo <= out_hi + 1e-6
-    if tail_feasible:
-        new_out = _clamp(orig_out, min(out_lo, out_hi), out_hi)
-    else:
-        new_out = out_hi
-
-    new_src_dur = max(slot_dur * min_rate, min(slot_dur * max_rate, new_out - new_in))
-    local_src_apex = _clamp(src_apex - new_in, 0.0, new_src_dur)
-    shifted = abs(new_in - float(src_in)) > 1e-4 or abs(new_out - float(src_out)) > 1e-4
-
-    curve = apex_lock_ramp(
-        slot_dur=slot_dur,
-        src_dur=new_src_dur,
-        src_apex=local_src_apex,
-        tl_apex=local_tl_apex,
-        hold_speed=hold_speed,
-        min_rate=min_rate,
-        max_rate=max_rate,
-    )
-    apex_err = abs(eval_src(curve, local_tl_apex) - local_src_apex)
-    feasible = bool(lead_feasible and tail_feasible and apex_err <= 0.02)
-
-    return {
-        "src_in": round(new_in, 6),
-        "src_out": round(new_out, 6),
-        "src_dur": round(new_out - new_in, 6),
-        "src_apex": round(src_apex, 6),
-        "local_src_apex": round(local_src_apex, 6),
-        "local_tl_apex": round(local_tl_apex, 6),
-        "slot_dur": round(slot_dur, 6),
-        "shifted": shifted,
-        "feasible": feasible,
-        "curve": curve,
-    }
-
-
 def beat_pulse_ramp(
     slot_dur,
     target_avg=1.0,
@@ -831,12 +748,83 @@ def dramatic_slowmo_drop(
     )
 
 
+def _eval_bounce_tail(t_tl, slot_dur, split_t, bounce_s, forward_span, reverse_tail_span):
+    t = _clamp(float(t_tl), 0.0, slot_dur)
+    if t <= split_t + 1e-12:
+        u = _clamp(t / max(1e-9, split_t), 0.0, 1.0)
+        return forward_span * math.sin(u * (math.pi * 0.5))
+    v = _clamp((t - split_t) / max(1e-9, bounce_s), 0.0, 1.0)
+    return forward_span - reverse_tail_span * (1.0 - math.cos(v * (math.pi * 0.5)))
+
+
+def _eval_bounce_tail_speed(t_tl, slot_dur, split_t, bounce_s, forward_span, reverse_tail_span):
+    t = _clamp(float(t_tl), 0.0, slot_dur)
+    if t <= split_t + 1e-12:
+        u = _clamp(t / max(1e-9, split_t), 0.0, 1.0)
+        return (forward_span / max(1e-9, split_t)) * (math.pi * 0.5) * math.cos(u * (math.pi * 0.5))
+    v = _clamp((t - split_t) / max(1e-9, bounce_s), 0.0, 1.0)
+    return -(reverse_tail_span / max(1e-9, bounce_s)) * (math.pi * 0.5) * math.sin(v * (math.pi * 0.5))
+
+
+def bounce_tail_curve(slot_dur, src_dur, bounce_s=0.35, fps=24.0):
+    """Build a ping-pong bounce-back curve: forward ease to 0 velocity at apex, then reverse whip tail."""
+    slot_dur = max(0.20, float(slot_dur))
+    fps = max(1.0, float(fps or 24.0))
+    bounce_s = _clamp(float(bounce_s or 0.35), 0.12, min(0.45, slot_dur * 0.48))
+    split_t = max(0.08, slot_dur - bounce_s)
+    avail_src = max(0.15, float(src_dur or slot_dur))
+    forward_span = min(avail_src, split_t)
+    reverse_tail_span = min(forward_span * 0.85, bounce_s * 1.15)
+
+    slot_frames = max(3, int(round(slot_dur * fps)))
+    apex_frame = max(1, min(slot_frames - 1, int(round(split_t * fps))))
+    frame_indices = sorted(set(list(range(0, slot_frames + 1, 2)) + [apex_frame, slot_frames]))
+
+    points = []
+    kfs = []
+    for f in frame_indices:
+        t_tl = (f / float(slot_frames)) * slot_dur
+        if f == apex_frame:
+            t_tl = split_t
+        t_src = _eval_bounce_tail(t_tl, slot_dur, split_t, bounce_s, forward_span, reverse_tail_span)
+        points.append((round(t_tl, 6), round(t_src, 6)))
+        kfs.append((int(f), round(t_src * fps, 3)))
+
+    return {
+        "preset": "bounce_tail",
+        "kind": "bounce_tail",
+        "easing": "sinusoidal_bounce_tail",
+        "rate": round(forward_span / slot_dur, 6),
+        "slot_dur": round(slot_dur, 6),
+        "src_dur": round(forward_span, 6),
+        "forward_span": round(forward_span, 6),
+        "reverse_tail_span": round(reverse_tail_span, 6),
+        "bounce_s": round(bounce_s, 6),
+        "split_t": round(split_t, 6),
+        "fps": round(fps, 3),
+        "apex_tl": round(split_t, 6),
+        "apex_src": round(forward_span, 6),
+        "points": points,
+        "segments": ((round(split_t / slot_dur, 6), round(forward_span / split_t, 6)),
+                     (1.0, round(-reverse_tail_span / bounce_s, 6))),
+        "resolve_keyframes": tuple(kfs),
+    }
+
+
 # ---------------------------------------------------------------------------
 # Evaluation, Inversion, Diagnostics & Export Helpers
 # ---------------------------------------------------------------------------
 
 def eval_src(curve, t_tl):
-    """Evaluate monotonic C1 spline source timestamp S(t_tl) in [0, src_dur]."""
+    """Evaluate monotonic C1 spline (or bounce_tail) source timestamp S(t_tl)."""
+    if curve.get("kind") == "bounce_tail":
+        slot_dur = max(0.02, float(curve.get("slot_dur", 1.0)))
+        split_t = float(curve.get("split_t", slot_dur * 0.7))
+        bounce_s = float(curve.get("bounce_s", max(0.02, slot_dur - split_t)))
+        fwd = float(curve.get("forward_span", curve.get("src_dur", split_t)))
+        rev = float(curve.get("reverse_tail_span", min(fwd * 0.85, bounce_s)))
+        return _eval_bounce_tail(t_tl, slot_dur, split_t, bounce_s, fwd, rev)
+
     pts = _curve_points(curve)
     t_end = pts[-1][0]
     s_end = pts[-1][1]
@@ -869,6 +857,14 @@ def eval_src(curve, t_tl):
 
 def eval_speed(curve, t_tl):
     """Evaluate instantaneous playback speed v(t_tl) = S'(t_tl)."""
+    if curve.get("kind") == "bounce_tail":
+        slot_dur = max(0.02, float(curve.get("slot_dur", 1.0)))
+        split_t = float(curve.get("split_t", slot_dur * 0.7))
+        bounce_s = float(curve.get("bounce_s", max(0.02, slot_dur - split_t)))
+        fwd = float(curve.get("forward_span", curve.get("src_dur", split_t)))
+        rev = float(curve.get("reverse_tail_span", min(fwd * 0.85, bounce_s)))
+        return _eval_bounce_tail_speed(t_tl, slot_dur, split_t, bounce_s, fwd, rev)
+
     pts = _curve_points(curve)
     t_end = pts[-1][0]
     s_end = pts[-1][1]
@@ -893,64 +889,6 @@ def eval_speed(curve, t_tl):
     dh11 = 3.0 * u2 - 2.0 * u
     v = (dh00 * s0 + dh01 * s1) / h + dh10 * slopes[idx] + dh11 * slopes[idx + 1]
     return _clamp(v, min_rate, max_rate)
-
-
-def eval_tl(curve, t_src):
-    """Inverse spline lookup: find timeline timestamp t_tl such that S(t_tl) = t_src."""
-    pts = _curve_points(curve)
-    t_end = pts[-1][0]
-    s_end = pts[-1][1]
-    s = float(t_src)
-    if s <= 0.0:
-        return 0.0
-    if s >= s_end:
-        return float(t_end)
-    if curve.get("kind") == "constant" or len(pts) == 2:
-        return (s / s_end) * t_end if s_end > 0 else 0.0
-
-    min_rate, max_rate = _curve_bounds(curve)
-    slopes = _hermite_slopes(pts, min_rate, max_rate)
-    srcs = [p[1] for p in pts]
-    idx = min(len(pts) - 2, max(0, bisect_right(srcs, s) - 1))
-    t0, s0 = pts[idx]
-    t1, s1 = pts[idx + 1]
-    h = t1 - t0
-    if h <= 1e-12 or s1 <= s0 + 1e-12:
-        return float(t0)
-
-    m0, m1 = slopes[idx], slopes[idx + 1]
-    lo, hi = 0.0, 1.0
-    u = (s - s0) / (s1 - s0)
-
-    # Safeguarded Newton-Raphson on the strictly monotonic cubic Hermite segment.
-    for _ in range(24):
-        u2 = u * u
-        u3 = u2 * u
-        val = (
-            (2.0 * u3 - 3.0 * u2 + 1.0) * s0
-            + (u3 - 2.0 * u2 + u) * h * m0
-            + (-2.0 * u3 + 3.0 * u2) * s1
-            + (u3 - u2) * h * m1
-        )
-        err = val - s
-        if abs(err) < 1e-10:
-            break
-        if err < 0.0:
-            lo = u
-        else:
-            hi = u
-        deriv = (
-            (6.0 * u2 - 6.0 * u) * (s0 - s1)
-            + (3.0 * u2 - 4.0 * u + 1.0) * h * m0
-            + (3.0 * u2 - 2.0 * u) * h * m1
-        )
-        if deriv > 1e-9:
-            cand = u - err / deriv
-            if lo < cand < hi:
-                u = cand
-                continue
-        u = 0.5 * (lo + hi)
-    return t0 + u * h
 
 
 def source_seconds(curve, slot_seconds=None):
@@ -1098,7 +1036,24 @@ def compile_setpts(curve, slot_seconds=None, lead_seconds=0.0):
 
 
 def resolve_keyframes(curve, slot_frames, source_in, clip_fps, timeline_fps=24):
-    """Return strictly increasing ``((tl_frame, src_frame), ...)`` tuples for FCP7 XML timeremap."""
+    """Return ``((tl_frame, src_frame), ...)`` tuples for FCP7 XML timeremap."""
+    if curve.get("kind") == "bounce_tail":
+        slot_frames = max(2, int(round(slot_frames)))
+        tl_fps = max(1.0, float(timeline_fps))
+        c_fps = float(clip_fps or tl_fps)
+        slot_dur = max(0.02, float(curve.get("slot_dur", slot_frames / tl_fps)))
+        split_t = float(curve.get("split_t", slot_dur * 0.7))
+        apex_frame = max(1, min(slot_frames - 1, int(round((split_t / slot_dur) * slot_frames))))
+        sample_frames = sorted(set(list(range(0, slot_frames + 1, 2)) + [apex_frame, slot_frames]))
+        src_in = float(source_in)
+        out = []
+        for tl_frame in sample_frames:
+            t_tl = split_t if tl_frame == apex_frame else (tl_frame / float(slot_frames)) * slot_dur
+            t_src = eval_src(curve, t_tl)
+            src_frame = round(src_in + t_src * c_fps, 3)
+            out.append((int(tl_frame), src_frame))
+        return tuple(out)
+
     rate = float(curve.get("rate", 1.0))
     if curve.get("kind") == "constant" and abs(rate - 1.0) < 0.005:
         return ()

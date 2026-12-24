@@ -1,10 +1,10 @@
-"""Write CLIP vectors for cut-handle frames.
+"""Write schema-3 CLIP vectors (global, foreground crop, and hflip crop) for action units.
 
 python encode_embeddings.py yutapon_cubes
 python encode_embeddings.py --files clip1.mp4 clip2.mp4 --json
 
 Reads Documents/animeeditorplus_projects/footage/<clips>/ (or explicit files)
-and writes library/<id>/embed.json. The app itself does not need PyTorch.
+and writes library/<id>/embed.json (schema 3). The app itself does not need PyTorch.
 """
 import argparse
 import json

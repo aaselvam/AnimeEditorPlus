@@ -109,15 +109,18 @@ def main():
                         help="Flowframes device: auto (Vulkan GPU -> CPU), gpu, or cpu.")
     parser.add_argument("--interp-max-factor", type=int, default=2, choices=(2, 4),
                         help="Maximum interpolation multiplier: 2 (48fps, default) or 4 (96fps, short clips only).")
+    parser.add_argument("--hwaccel", default="auto", choices=("auto", "nvenc", "cpu"),
+                        help="Video encoder hardware acceleration: auto, nvenc, or cpu (default: auto).")
     args = parser.parse_args()
-    try:
-        limits.arm()
-    except ValueError as exc:
-        raise SystemExit(str(exc)) from exc
-    print(limits.banner(), flush=True)
     tool = media.ffmpeg()
     if not tool:
         raise SystemExit("FFmpeg was not found.")
+    hwaccel = ("nvenc" if limits.probe_nvenc(tool) else "cpu") if args.hwaccel == "auto" else args.hwaccel
+    try:
+        limits.arm(hwaccel=hwaccel)
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
+    print(limits.banner(), flush=True)
     song = resolve_song(args.song)
     clip_dir = resolve_clips(args.clips)
     paths.EDITS.mkdir(parents=True, exist_ok=True)

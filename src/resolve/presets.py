@@ -93,10 +93,12 @@ def path(name, start, end, ease_in="Expo", ease_out="Expo"):
     return "\n".join(lines)
 
 
-def macro(name, output, receiver, tools, second=None):
+def macro(name, output, receiver, tools, second=None, extra_inputs=None):
     inputs = [f'\t\t\t\tMainInput1 = InstanceInput {{ SourceOp = "{receiver}", Source = "Input", }},']
     if second:
         inputs.append(f'\t\t\t\tMainInput2 = InstanceInput {{ SourceOp = "{second}", Source = "Input", }},')
+    for extra in extra_inputs or ():
+        inputs.append(extra)
     block = "\n".join(inputs)
     return f"""{{
 	Tools = ordered() {{
@@ -120,17 +122,18 @@ def progress(ease_in="Sine", ease_out="Sine"):
     return eased_lut("Progress", 1, 0, ease_in, ease_out)
 
 
-def mover(name, start, end, size=1.0, angle=None, ease_in="Expo", ease_out="Expo", edges="Mirror"):
+def mover(name, start, end, size=1.0, angle=None, ease_in="Expo", ease_out="Expo", edges="Mirror", pivot=None):
     size_line = f"Size = Input {{ Value = {num(size)}, }}," if isinstance(size, (int, float)) else \
         f'Size = Input {{ SourceOp = "{size}", Source = "Value", }},'
     angle_line = ""
     if angle is not None:
         angle_line = f' Angle = Input {{ SourceOp = "{angle}", Source = "Value", }},' if isinstance(angle, str) else \
             f" Angle = Input {{ Value = {num(angle)}, }},"
+    pivot_line = f" Pivot = Input {{ Value = {{ {num(pivot[0])}, {num(pivot[1])} }}, }}," if pivot else ""
     edge_line = f' Edges = Input {{ Value = 3, }},' if edges == "Mirror" else ""
     return (
         f'\t\t\t\t{name} = Transform {{ Inputs = {{ Center = Input {{ SourceOp = "{name}Path", Source = "Value", }}, '
-        f'{size_line}{angle_line}{edge_line} }}, ViewInfo = OperatorInfo {{ Pos = {{ 0, 0 }} }}, }},\n'
+        f'{size_line}{angle_line}{pivot_line}{edge_line} }}, ViewInfo = OperatorInfo {{ Pos = {{ 0, 0 }} }}, }},\n'
         + path(f"{name}Path", start, end, ease_in, ease_out)
     )
 
@@ -263,7 +266,7 @@ def whip(direction):
 
 
 def whip_zoom(direction="In"):
-    """Expo ease-in-out whip zoom (In punches forward into the cut; Out pulls back cleanly)."""
+    """Expo ease-in-out whip zoom with anchor Pivot controls (In punches toward anchor; Out pulls back)."""
     if direction == "In":
         out_scale, out_off = 0.55, 1.0
         in_scale, in_off = -0.35, 1.35
@@ -273,15 +276,59 @@ def whip_zoom(direction="In"):
     tool = f"AEP_WhipZoom{direction}"
     tools = "\n".join([
         progress("Expo", "Expo"),
-        mover("Outgoing", (0.5, 0.5), (0.5, 0.5), "OutSize", ease_in="Expo", ease_out="Expo"),
+        mover("Outgoing", (0.5, 0.5), (0.5, 0.5), "OutSize", ease_in="Expo", ease_out="Expo", pivot=(0.5, 0.5)),
         eased_lut("OutSize", out_scale, out_off, "Expo", "Expo"),
-        mover("Incoming", (0.5, 0.5), (0.5, 0.5), "InSize", ease_in="Expo", ease_out="Expo"),
+        mover("Incoming", (0.5, 0.5), (0.5, 0.5), "InSize", ease_in="Expo", ease_out="Expo", pivot=(0.5, 0.5)),
         eased_lut("InSize", in_scale, in_off, "Expo", "Expo"),
         dir_blur("OutgoingBlur", "Outgoing", 0, 0.16),
         dir_blur("IncomingBlur", "Incoming", 0, 0.16),
         dissolve("Mix", "OutgoingBlur", "IncomingBlur"),
     ])
-    return macro(tool, "Mix", "Outgoing", tools, "Incoming")
+    extras = (
+        '\t\t\t\tAnchorPivot = InstanceInput { SourceOp = "Outgoing", Source = "Pivot", Name = "Anchor Pivot", DefaultX = 0.5, DefaultY = 0.5, },',
+        '\t\t\t\tIncomingPivot = InstanceInput { SourceOp = "Incoming", Source = "Pivot", Name = "Incoming Pivot", DefaultX = 0.5, DefaultY = 0.5, },',
+    )
+    return macro(tool, "Mix", "Outgoing", tools, "Incoming", extra_inputs=extras)
+
+
+def glow_match(name="AEP_GlowMatch"):
+    """Anchor-targeted exponential screen-blended localized highlight bloom transition."""
+    tools = "\n".join([
+        progress("Expo", "Expo"),
+        mover("Outgoing", (0.5, 0.5), (0.5, 0.5), "OutSize", ease_in="Expo", ease_out="Expo", pivot=(0.5, 0.5)),
+        eased_lut("OutSize", 0.08, 1.0, "Expo", "Expo"),
+        mover("Incoming", (0.5, 0.5), (0.5, 0.5), "InSize", ease_in="Expo", ease_out="Expo", pivot=(0.5, 0.5)),
+        eased_lut("InSize", -0.08, 1.08, "Expo", "Expo"),
+        dissolve("Mix", "Outgoing", "Incoming"),
+        f"""\t\t\t\tGlowRegion = EllipseMask {{ Inputs = {{
+\t\t\t\t\tFilter = Input {{ Value = FuID {{ "Fast Gaussian" }}, }},
+\t\t\t\t\tSoftEdge = Input {{ Value = 0.18, }},
+\t\t\t\t\tWidth = Input {{ Value = 0.45, }},
+\t\t\t\t\tHeight = Input {{ Value = 0.45, }},
+\t\t\t\t\tCenter = Input {{ Value = {{ 0.5, 0.5 }}, }},
+\t\t\t\t}}, ViewInfo = OperatorInfo {{ Pos = {{ 220, 90 }} }}, }},""",
+        f"""\t\t\t\tGlowBloom = SoftGlow {{ Inputs = {{
+\t\t\t\t\tInput = Input {{ SourceOp = "Mix", Source = "Output", }},
+\t\t\t\t\tEffectMask = Input {{ SourceOp = "GlowRegion", Source = "Mask", }},
+\t\t\t\t\tThreshold = Input {{ Value = 0.36, }},
+\t\t\t\t\tGain = Input {{ Value = 0, Expression = "2.4*(sin(pi*Progress.Value)*sin(pi*Progress.Value))", }},
+\t\t\t\t\tXGlowSize = Input {{ Value = 34, }},
+\t\t\t\t\tRedScale = Input {{ Value = 1.16, }},
+\t\t\t\t\tGreenScale = Input {{ Value = 1.04, }},
+\t\t\t\t\tBlueScale = Input {{ Value = 0.90, }},
+\t\t\t\t}}, ViewInfo = OperatorInfo {{ Pos = {{ 330, 20 }} }}, }},""",
+        f"""\t\t\t\tGlowMerge = Merge {{ Inputs = {{
+\t\t\t\t\tBackground = Input {{ SourceOp = "Mix", Source = "Output", }},
+\t\t\t\t\tForeground = Input {{ SourceOp = "GlowBloom", Source = "Output", }},
+\t\t\t\t\tApplyMode = Input {{ Value = FuID {{ "Screen" }}, }},
+\t\t\t\t\tBlend = Input {{ Value = 0, Expression = "0.95*(sin(pi*Progress.Value)*sin(pi*Progress.Value))", }},
+\t\t\t\t\tPerformDepthMerge = Input {{ Value = 0, }},
+\t\t\t\t}}, ViewInfo = OperatorInfo {{ Pos = {{ 440, 20 }} }}, }},""",
+    ])
+    extras = (
+        '\t\t\t\tAnchorCenter = InstanceInput { SourceOp = "GlowRegion", Source = "Center", Name = "Anchor Center", DefaultX = 0.5, DefaultY = 0.5, },',
+    )
+    return macro(name, "GlowMerge", "Outgoing", tools, "Incoming", extra_inputs=extras)
 
 
 def spin(direction="CW"):
@@ -712,6 +759,28 @@ def echo_burst_effect():
     return macro("AEP_EchoBurst", "EchoMerge", "EchoA", tools, "EchoB")
 
 
+def split_sync_effect():
+    """Dual-momentum horizontal/vertical split-screen sliding smoothly into full-frame Clip B."""
+    tools = "\n".join([
+        progress("Cubic", "Expo"),
+        mover("SplitA", (0.5, 0.5), (0.5, 0.5), 1.0, ease_in="Cubic", ease_out="Expo"),
+        mover("SplitB", (0.5, 0.5), (0.5, 0.5), 1.0, ease_in="Cubic", ease_out="Expo"),
+        f"""\t\t\t\tSplitMask = RectangleMask {{ Inputs = {{
+\t\t\t\t\tFilter = Input {{ Value = FuID {{ "Fast Gaussian" }}, }},
+\t\t\t\t\tWidth = Input {{ Value = 0.5, Expression = "0.5 + 0.5 * math.max(0, (Progress.Value - 0.55) / 0.45)", }},
+\t\t\t\t\tHeight = Input {{ Value = 1.0, }},
+\t\t\t\t\tCenter = Input {{ Value = {{ 0.75, 0.5 }}, Expression = "Point(0.75 - 0.25 * math.max(0, (Progress.Value - 0.55) / 0.45), 0.5)", }},
+\t\t\t\t}}, ViewInfo = OperatorInfo {{ Pos = {{ 0, 60 }} }}, }},""",
+        f"""\t\t\t\tSplitMerge = Merge {{ Inputs = {{
+\t\t\t\t\tBackground = Input {{ SourceOp = "SplitA", Source = "Output", }},
+\t\t\t\t\tForeground = Input {{ SourceOp = "SplitB", Source = "Output", }},
+\t\t\t\t\tEffectMask = Input {{ SourceOp = "SplitMask", Source = "Mask", }},
+\t\t\t\t\tPerformDepthMerge = Input {{ Value = 0, }},
+\t\t\t\t}}, ViewInfo = OperatorInfo {{ Pos = {{ 180, 0 }} }}, }},""",
+    ])
+    return macro("AEP_SplitSync", "SplitMerge", "SplitA", tools, "SplitB")
+
+
 # --- Phase 6: Adjustment Clip Looks & Dynamic Letterbox ---
 
 def adjustment_look(name, contrast, saturation, gain, gamma, lift,
@@ -802,6 +871,7 @@ def write(folder=OUT):
         (transitions / "AEP Camera Shake Soft.setting", camera_shake("AEP_CameraShakeSoft", 0.015, 0.017, 1.6, 0.045, 0.38, 0.09)),
         (transitions / "AEP Camera Shake Hit.setting", camera_shake("AEP_CameraShakeHit", 0.033, 0.037, 4.0, 0.10, 0.58, 0.20)),
         (transitions / "AEP Optical Flash.setting", optical_flash("AEP_OpticalFlash")),
+        (transitions / "AEP Glow Match.setting", glow_match("AEP_GlowMatch")),
         (transitions / "AEP Warm Leak.setting", tinted_leak("AEP_WarmLeak", 1.0, 0.46, 0.12, 30.0, 0.90)),
         (transitions / "AEP Neon Leak.setting", tinted_leak("AEP_NeonLeak", 0.92, 0.18, 0.95, 28.0, 0.86)),
         (transitions / "AEP Glitch Tear.setting", glitch_tear("AEP_GlitchTear")),
@@ -818,6 +888,7 @@ def write(folder=OUT):
         (effects / "AEP Double Exposure.setting", double_exposure_effect()),
         (effects / "AEP Silhouette Wipe.setting", silhouette_wipe_effect()),
         (effects / "AEP Echo Burst.setting", echo_burst_effect()),
+        (effects / "AEP Split Sync.setting", split_sync_effect()),
         (effects / "AEP Cyberpunk Neon.setting", adjustment_look(
             "AEP_CyberpunkNeon", 0.16, 1.28, 1.02, 0.94, -0.02,
             (1.14, 0.96, 1.16), (-0.03, -0.01, 0.04),

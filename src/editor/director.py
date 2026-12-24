@@ -5,12 +5,13 @@ from pathlib import Path
 
 from . import audio as audio_mod, compositor as compositor_mod, grok as grok_mod, limits, velocity as velocity_mod, watch as watch_mod
 from .audio import phrase_at, segment_phrases
-from .embed import attach_embeddings, join_similarity, visual_cost
-from .eye import W, H, cosine, describe, grab, join_score, motion, still
+from .embed import attach_embeddings, join_similarity
+from .eye import W, H, cosine, describe, grab, motion, still
+from .flow import match_cut_score, pair_cost
 from .grok import api_key, see_clips
-from .handles import handle_near, handle_score, live_end, scan_card
+from .handles import live_end, scan_card
 from .library import DEFAULT, lookup
-from .looks import (STYLE_LOOK, XFADES, budget, fusion_name, scale_speed_preset,
+from .looks import (STYLE_LOOK, TRANSITIONS, budget, fusion_name,
                     speed_is_active, speed_source_seconds, speed_spec)
 from .media import ffmpeg_stream_frames
 from .watch import watch_clips
@@ -69,12 +70,12 @@ def _executed_set_pieces(plan, phrases=None, climax=None):
 
 
 def load_motion(path):
-    """Reuse cached motion features without requiring legacy motion.rgb for schemas 2-10."""
+    """Reuse cached motion features for schemas 2-11."""
     entry = lookup(path)
     if not entry:
         return None
     folder = DEFAULT / entry["id"]
-    meta, blob = folder / "motion.json", folder / "motion.rgb"
+    meta = folder / "motion.json"
     if not meta.is_file():
         return None
     try:
@@ -87,33 +88,9 @@ def load_motion(path):
         return None
     if data.get("size") != size:
         return None
-    if data.get("schema") in (2, 3, 4, 5, 6, 7, 8, 9, 10) and data.get("samples"):
+    if data.get("schema") in (2, 3, 4, 5, 6, 7, 8, 9, 10, 11) and data.get("samples"):
         return data["samples"]
-    if data.get("schema") != 1 or not blob.is_file():
-        return None
-    try:
-        raw = blob.read_bytes()
-    except OSError:
-        return None
-    samples = []
-    for index, item in enumerate(data.get("samples") or []):
-        chunk = raw[index * FRAME:(index + 1) * FRAME]
-        if len(chunk) < FRAME:
-            return None
-        samples.append({"t": item["t"], "look": item["look"], "move": item["move"], "raw": chunk})
-    return samples or None
-
-
-def save_motion(path, samples):
-    entry = lookup(path)
-    if not entry or not samples:
-        return
-    folder = DEFAULT / entry["id"]
-    folder.mkdir(parents=True, exist_ok=True)
-    slim = [{"t": item["t"], "look": item["look"], "move": item["move"]} for item in samples]
-    payload = {"schema": 1, "size": Path(path).stat().st_size, "samples": slim}
-    (folder / "motion.json").write_text(json.dumps(payload), encoding="utf-8")
-    (folder / "motion.rgb").write_bytes(b"".join(item["raw"] for item in samples))
+    return None
 
 
 def sample_clip(ffmpeg, clip, index, probe, preloaded=None):
@@ -142,7 +119,6 @@ def sample_clip(ffmpeg, clip, index, probe, preloaded=None):
     if not samples:
         raw = grab(ffmpeg, clip.path, 0, probe)
         samples.append({"t": 0.0, "look": describe(raw), "move": {"dx": 0, "dy": 0, "mag": 0, "sad": 0}, "raw": raw})
-    save_motion(clip.path, samples)
     return {"clip": index, "seconds": seconds, "samples": samples, "path": clip.path}
 
 
@@ -185,24 +161,6 @@ def release_track_samples(tracks):
         if isinstance(track, dict):
             track.pop("samples", None)
             track.pop("motion", None)
-
-
-def excerpt_join(prev, item, tracks):
-    left = tracks[prev["clip"] - 1] if tracks else None
-    right = tracks[item["clip"] - 1] if tracks else None
-    out_t = prev["start"] + prev.get("dur", 0)
-    in_t = item.get("start", 0)
-    base = None
-    if left and right and left.get("card") and right.get("card"):
-        outgoing = handle_near(left["card"], out_t, {"peak", "exit", "impact"}) or handle_near(left["card"], out_t)
-        incoming = handle_near(right["card"], in_t, {"enter", "peak", "impact"}) or handle_near(right["card"], in_t)
-        # Only trust a handle when the cut actually lands on it. A distant handle is a different picture.
-        if (outgoing and incoming and abs(outgoing["t"] - out_t) <= 0.45
-                and abs(incoming["t"] - in_t) <= 0.45):
-            base = handle_score(outgoing, incoming)
-    if base is None:
-        base = join_score(prev, item)
-    return base + (visual_cost(left, right, out_t, in_t) if left and right else 0)
 
 
 def phrase_marks(beats, start, duration, kicks=None, downbeats=None, drops=None, snares=None, risers=None):
@@ -458,30 +416,6 @@ def speed_whip(left, right):
     if abs(ox) + abs(oy) + abs(ix) + abs(iy) < 2:
         return None
     return whip_name(left, right)
-
-
-def carried(flow, left, right):
-    for step in flow or []:
-        try:
-            if int(step.get("from", 0)) == left.get("clip") and int(step.get("to", 0)) == right.get("clip"):
-                return step.get("continue") or ""
-        except (TypeError, ValueError):
-            continue
-    return ""
-
-
-def asked_bridge(flow, left, right):
-    """A bridge the editor named for this join, such as a logo flash or a speed smear."""
-    for step in flow or []:
-        try:
-            if int(step.get("from", 0)) != left.get("clip") or int(step.get("to", 0)) != right.get("clip"):
-                continue
-        except (TypeError, ValueError):
-            continue
-        name = str(step.get("bridge") or "")
-        if name in XFADES:
-            return name
-    return ""
 
 
 def slide_name(left, right):
@@ -1609,6 +1543,7 @@ def _soften_transition(choice, index=0):
         "spin_cw": "blur_dissolve",
         "spin_ccw": "dissolve",
         "zoom": "fast_dissolve",
+        "glow_match": "warm_leak",
     }
     if choice in mapping:
         alts = ("warm_leak", "dissolve", "blur_dissolve", "fast_dissolve", "exposure_flash", "cam_shake_soft")
@@ -1886,14 +1821,14 @@ def assign_speed(plan, tracks, marks, style="flow", phrases=None, brief=None, tr
         # 3. Preserve elastic beat-snapped average rate while shaping continuous velocity splines!
         if abs(planned - 1.0) >= 0.04:
             curve = None
-            if phrase_mode in {"build", "riser"} and has_riser and slot >= 1.0:
+            if phrase_mode in {"build", "riser"} and has_riser and slot >= 0.85:
                 curve = velocity_mod.riser_accel(slot, target_avg=planned)
             elif phrase_mode == "ride" and slot >= 2.4 and inner_marks:
                 offsets = [m["t"] - shot["start"] for m in inner_marks if m.get("kick") or float(m.get("accent") or 0) >= 0.65]
                 if offsets:
                     curve = velocity_mod.beat_pulse_ramp(slot, target_avg=planned, beat_offsets=offsets)
-            elif slot >= 1.0:
-                curve = velocity_mod.whip_u_curve(slot, target_avg=planned, depth=0.42)
+            elif slot >= 0.65:
+                curve = velocity_mod.whip_u_curve(slot, target_avg=planned, depth=0.40 if slot < 1.0 else 0.42)
             if curve is not None and velocity_mod.source_seconds(curve, slot) <= headroom + 0.04:
                 shot["speed"] = curve
                 shot["velocity_curve"] = curve
@@ -1926,17 +1861,17 @@ def assign_speed(plan, tracks, marks, style="flow", phrases=None, brief=None, tr
 
         # 5. Phrase-aware continuous velocity engine for hero/action/riser/flow shots.
         curve = None
-        if headroom >= slot + 0.08:
-            if phrase_mode in {"riser", "build"} and has_riser and slot >= 0.9:
+        if headroom >= slot:
+            if phrase_mode in {"riser", "build"} and has_riser and slot >= 0.85 and headroom >= slot + 0.08:
                 target_avg = min(1.25, max(1.0, (headroom - 0.08) / slot))
                 curve = velocity_mod.riser_accel(slot, target_avg=target_avg)
-            elif phrase_mode == "ride" and slot >= 2.4 and inner_marks:
+            elif phrase_mode == "ride" and slot >= 2.4 and inner_marks and headroom >= slot + 0.08:
                 offsets = [m["t"] - shot["start"] for m in inner_marks if m.get("kick") or float(m.get("accent") or 0) >= 0.65]
                 if offsets:
                     target_avg = min(1.12, max(1.0, (headroom - 0.08) / slot))
                     curve = velocity_mod.beat_pulse_ramp(slot, target_avg=target_avg, beat_offsets=offsets)
-            elif slot >= 1.0 and applied < target_cap and (style in {"flow", "whip", "mix", "zoom", "ink"}):
-                curve = velocity_mod.whip_u_curve(slot, target_avg=1.0, depth=0.42)
+            elif slot >= 0.65 and applied < target_cap and (style in {"flow", "whip", "mix", "zoom", "ink"}):
+                curve = velocity_mod.whip_u_curve(slot, target_avg=1.0, depth=0.40 if slot < 1.0 else 0.42)
 
         if curve is not None and velocity_mod.source_seconds(curve, slot) <= headroom + 0.04:
             shot["speed"] = curve
@@ -2000,6 +1935,7 @@ def _fallback_transition(choice, style, duration, counts, prev_tr, emotional=Fal
         "cam_shake_hit": ("cam_shake_hard", "whip_zoom_in", "rgb_split"),
         "cam_shake_soft": ("warm_leak", "blur_dissolve", "dissolve"),
         "optical_flash": ("exposure_flash", "warm_leak", "flash"),
+        "glow_match": ("optical_flash", "warm_leak", "exposure_flash"),
         "warm_leak": ("optical_flash", "exposure_flash", "dissolve"),
         "neon_leak": ("optical_flash", "rgb_split", "blur_dissolve"),
         "flash": ("optical_flash", "exposure_flash", "impact", "glitch"),
@@ -2129,6 +2065,185 @@ def _pick_composite_for_join(left_shot, right_shot, tracks, treatment, emotional
     return best[1] if best else None
 
 
+def _shot_link_unit(track, t_val):
+    units = (track or {}).get("link_units") or ()
+    best = None
+    best_dist = 0.45
+    for u in units:
+        if not isinstance(u, dict):
+            continue
+        u_in = float(u.get("core_in", u.get("in", 0.0)))
+        dist = abs(u_in - float(t_val))
+        if dist <= best_dist:
+            best_dist = dist
+            best = u
+    return best
+
+
+def _extract_unit_motifs(shot, track, t_val):
+    motifs = set(shot.get("shared_motifs") or ())
+    unit = _shot_link_unit(track, t_val)
+    if unit:
+        for key in ("motifs",):
+            for m in unit.get(key) or ():
+                motifs.add(str(m))
+        for sig_key in ("enter_sig", "exit_sig"):
+            sig = unit.get(sig_key) or {}
+            for m in sig.get("motifs") or ():
+                motifs.add(str(m))
+    return motifs
+
+
+def _pick_fg_carry_composite(left_shot, right_shot, tracks, emotional, right_sample=None):
+    """Attach fg_carry_wipe only when a high-contrast, non-edge-clipped subject enters (border_fg_ratio < 0.15)."""
+    if emotional or not tracks:
+        return None
+    left_ex = left_shot.get("excerpt") or {}
+    right_ex = right_shot.get("excerpt") or {}
+    try:
+        left_cid = int(left_ex.get("clip") or 0) - 1
+        right_cid = int(right_ex.get("clip") or 0) - 1
+    except (TypeError, ValueError):
+        return None
+    if not (0 <= left_cid < len(tracks) and 0 <= right_cid < len(tracks)):
+        return None
+    left_slot = float(left_shot.get("end", 0.0)) - float(left_shot.get("start", 0.0))
+    right_slot = float(right_shot.get("end", 0.0)) - float(right_shot.get("start", 0.0))
+    if min(left_slot, right_slot) < 0.55:
+        return None
+    left_headroom = _source_headroom(left_shot, tracks)
+    right_headroom = _source_headroom(right_shot, tracks)
+    if left_headroom is None or right_headroom is None:
+        return None
+    if left_headroom < float(left_ex.get("dur") or 0.0) - 0.05:
+        return None
+    if right_headroom < float(right_ex.get("dur") or 0.0) - 0.05:
+        return None
+
+    right_track = tracks[right_cid]
+    in_t = float(right_ex.get("start") or 0.0)
+    unit = _shot_link_unit(right_track, in_t)
+    head = dict(right_ex.get("head") or {})
+    rs_look = dict((right_sample or {}).get("look") or {})
+
+    cand = {}
+    if unit and isinstance(unit.get("enter_sig"), dict):
+        cand = dict(unit["enter_sig"])
+    elif rs_look:
+        cand = dict(rs_look)
+    elif head:
+        cand = dict(head)
+
+    if not compositor_mod.can_fg_carry_wipe(cand):
+        return None
+
+    contrast = cand.get("contrast")
+    if contrast is None:
+        contrast = rs_look.get("contrast", head.get("contrast"))
+    try:
+        contrast_f = float(contrast) if contrast is not None else 0.0
+    except (TypeError, ValueError):
+        contrast_f = 0.0
+    if contrast_f < 32.0:
+        return None
+
+    fg_dict = cand.get("fg") if isinstance(cand.get("fg"), dict) else {}
+    blob = fg_dict.get("blob", cand.get("blob", rs_look.get("blob", head.get("blob"))))
+    if blob is not None:
+        try:
+            blob_f = float(blob)
+            if blob_f < 0.08 or blob_f > 0.65:
+                return None
+        except (TypeError, ValueError):
+            pass
+
+    cx = fg_dict.get("cx", cand.get("cx", rs_look.get("cx", head.get("cx", 0.5))))
+    cy = fg_dict.get("cy", cand.get("cy", rs_look.get("cy", head.get("cy", 0.5))))
+    try:
+        ax = max(0.18, min(0.82, float(cx)))
+        ay = max(0.18, min(0.82, float(cy)))
+    except (TypeError, ValueError):
+        ax, ay = 0.5, 0.5
+
+    ov_s = round(min(0.21, 0.35 * min(left_slot, right_slot)), 3)
+    if ov_s < 0.12:
+        return None
+    spec = {
+        "kind": "fg_carry_wipe",
+        "overlap_s": ov_s,
+        "anchor_xy": [round(ax, 3), round(ay, 3)],
+        "reason": f"border-safe fg carryover (contrast={contrast_f:.0f})",
+    }
+    if not compositor_mod.is_valid_composite(spec):
+        return None
+    return compositor_mod.normalize_composite(spec, max_overlap_s=0.25)
+
+
+def _pick_split_sync_composite(left_shot, right_shot, tracks, cur_ph, emotional,
+                               left_sample=None, right_sample=None):
+    """Schedule optional split_sync dual-momentum set-piece in kinetic flurry mode (max 1 per 30 s)."""
+    if emotional or not tracks or not cur_ph or cur_ph.get("mode") != "flurry":
+        return None
+    left_ex = left_shot.get("excerpt") or {}
+    right_ex = right_shot.get("excerpt") or {}
+    try:
+        left_cid = int(left_ex.get("clip") or 0) - 1
+        right_cid = int(right_ex.get("clip") or 0) - 1
+    except (TypeError, ValueError):
+        return None
+    if not (0 <= left_cid < len(tracks) and 0 <= right_cid < len(tracks)):
+        return None
+    left_slot = float(left_shot.get("end", 0.0)) - float(left_shot.get("start", 0.0))
+    right_slot = float(right_shot.get("end", 0.0)) - float(right_shot.get("start", 0.0))
+    if min(left_slot, right_slot) < 0.92:
+        return None
+    left_headroom = _source_headroom(left_shot, tracks)
+    right_headroom = _source_headroom(right_shot, tracks)
+    if left_headroom is None or right_headroom is None:
+        return None
+    if left_headroom < float(left_ex.get("dur") or 0.0) - 0.05:
+        return None
+    if right_headroom < float(right_ex.get("dur") or 0.0) - 0.05:
+        return None
+
+    out_mv = dict(left_ex.get("exit") or (left_sample or {}).get("move") or {})
+    in_mv = dict(right_ex.get("enter") or (right_sample or {}).get("move") or {})
+    out_mag = float(out_mv.get("mag") or 0.0)
+    in_mag = float(in_mv.get("mag") or 0.0)
+    dir_match = out_mag >= 6.0 and in_mag >= 6.0 and cosine(out_mv, in_mv) >= 0.65
+
+    left_motifs = _extract_unit_motifs(left_shot, tracks[left_cid],
+                                       float(left_ex.get("start") or 0.0) + float(left_ex.get("dur") or 0.0))
+    right_motifs = _extract_unit_motifs(right_shot, tracks[right_cid], float(right_ex.get("start") or 0.0))
+    shared = set(right_shot.get("shared_motifs") or ()) | (left_motifs & right_motifs)
+    motif_match = bool(shared)
+
+    if not (dir_match or motif_match):
+        return None
+
+    dx = float(out_mv.get("dx") or 0.0) + float(in_mv.get("dx") or 0.0)
+    dy = float(out_mv.get("dy") or 0.0) + float(in_mv.get("dy") or 0.0)
+    if dir_match and abs(dy) > abs(dx):
+        direction = "down" if dy >= 0.0 else "up"
+    elif dir_match:
+        direction = "right" if dx >= 0.0 else "left"
+    else:
+        direction = "right"
+
+    ov_s = round(max(0.50, min(0.85, 0.55 * min(left_slot, right_slot))), 3)
+    reason = "dual-momentum flurry split" if dir_match else f"motif split ({sorted(shared)[0]})"
+    spec = {
+        "kind": "split_sync",
+        "overlap_s": ov_s,
+        "direction": direction,
+        "anchor_xy": [0.5, 0.5],
+        "reason": reason,
+    }
+    if not compositor_mod.is_valid_composite(spec):
+        return None
+    return compositor_mod.normalize_composite(spec, max_overlap_s=0.90)
+
+
 def dress(plan, beats, start, duration, flow=None, kicks=None, downbeats=None, style="flow",
           tracks=None, drops=None, brief=None, snares=None, risers=None, treatment=None, cuts=None,
           interp_enabled=False):
@@ -2170,6 +2285,8 @@ def dress(plan, beats, start, duration, flow=None, kicks=None, downbeats=None, s
         max_composites = 0
     composites_used = 0
     last_composite_i = -3
+    max_split_sync = max(1, int(duration // 30.0)) if duration >= 4.0 else 0
+    split_sync_used = 0
     for i in range(1, len(plan)):
         shot = plan[i]
         left, right = plan[i - 1]["excerpt"], shot["excerpt"]
@@ -2211,55 +2328,143 @@ def dress(plan, beats, start, duration, flow=None, kicks=None, downbeats=None, s
                 right_sample = at_time(rt, float(right.get("start") or 0.0))
             except (IndexError, KeyError, TypeError, ValueError):
                 action = False
-        asked = asked_bridge(flow, left, right)
-        local = pick_join(
-            style, left, right, mark, carried(flow, left, right),
-            near and mark is hardest, quiet, action, index=i,
-            left_sample=left_sample, right_sample=right_sample,
-            match_score=shot.get("match_cut_score"),
-            recent=recent_heavy[-3:], treatment=treatment, emotional=emotional,
-        )
-        # Phrase-aware drop/ride cadence for multi-phrase edits.
-        # Butt-mode optical impacts (cam_shake_*, optical_flash, neon_leak) preserve exact 1:1
-        # visual match timing while giving macro beat drops real visceral punch!
+        planned_tr = str(shot.get("planned_transition") or "").strip()
+        has_planned = bool(planned_tr) and (style == "flow")
         is_drop_cut = bool(
             (on_boundary and (cur_ph.get("is_drop") or (prev_ph["mode"] == "build" and cur_ph["mode"] == "flurry")))
             or float(mark.get("drop") or 0) >= 0.45
         )
-        if not asked and multi_phrase and style == "flow":
-            look_name = str((treatment or {}).get("look") or "").lower()
-            if is_drop_cut:
-                if emotional:
-                    cands = ("cam_shake_soft", "neon_leak", "exposure_flash", "dissolve") if look_name == "cyberpunk_neon" else ("cam_shake_soft", "warm_leak", "exposure_flash", "dissolve")
-                else:
-                    cands = ("cam_shake_hard", "neon_leak", "optical_flash", "whip_zoom_in") if look_name == "cyberpunk_neon" else ("cam_shake_hard", "optical_flash", "whip_zoom_in", "glitch_tear")
-                local = _pick_unused(cands, recent_heavy[-3:])
-            elif local == "match" and len(recent_heavy) >= 2 and recent_heavy[-1] == "match" and recent_heavy[-2] == "match":
-                # Keep flow cuts kinetic after 2 consecutive hard matches so edits stay varied and electric.
-                if emotional:
-                    local = _pick_unused(("dissolve", "blur_dissolve", "fast_dissolve"), recent_heavy[-2:])
-                else:
-                    dir_whip = speed_whip(left, right) or whip_name(left, right)
-                    local = _pick_unused((dir_whip, "whip_zoom_in", "blur_dissolve", "fast_dissolve"), recent_heavy[-3:])
-            elif local not in {"match"}:
-                if on_boundary and cur_ph["mode"] == "ride" and not (scale_jump(left, right) or motion_stops(left, right)):
-                    cands = ("dissolve", "blur_dissolve") if emotional else ("whip_zoom_out", "blur_dissolve", "dissolve")
-                    local = _pick_unused(cands, recent_heavy[-2:])
-                elif cur_ph and cur_ph["mode"] == "flurry" and local == "cut" and (action or near):
-                    local = "fast_dissolve" if prev_tr != "fast_dissolve" else "dissolve"
-        if not asked and emotional:
-            if shot.get("anchor") and not is_drop_cut:
-                local = "warm_leak" if prev_tr != "warm_leak" else "exposure_flash"
+        if has_planned:
+            if planned_tr in {"luma_portal_dark", "luma_portal_bright", "silhouette_wipe"}:
+                if (tracks and composites_used < max_composites
+                        and i - last_composite_i >= 2
+                        and not (shot.get("anchor") and float(shot.get("semantic_fit") or 0.0) >= 0.90)):
+                    comp = _pick_composite_for_join(plan[i - 1], shot, tracks, treatment, emotional)
+                    if comp is not None:
+                        shot["composite"] = comp
+                        shot["transition"] = "dissolve"
+                        prev_tr = "dissolve"
+                        bridge_streak = 0
+                        recent_heavy.append(comp["kind"])
+                        composites_used += 1
+                        last_composite_i = i
+                        continue
+                local = "optical_flash" if (planned_tr == "luma_portal_bright" and not emotional) else (
+                    "dissolve" if emotional else "blur_dissolve"
+                )
+            elif planned_tr == "fg_carry_wipe":
+                if (not emotional and tracks and composites_used < max_composites
+                        and i - last_composite_i >= 2
+                        and not (shot.get("anchor") and float(shot.get("semantic_fit") or 0.0) >= 0.90)):
+                    comp = _pick_fg_carry_composite(plan[i - 1], shot, tracks, emotional, right_sample=right_sample)
+                    if comp is not None:
+                        shot["composite"] = comp
+                        shot["transition"] = "dissolve"
+                        prev_tr = "dissolve"
+                        bridge_streak = 0
+                        recent_heavy.append(comp["kind"])
+                        composites_used += 1
+                        last_composite_i = i
+                        continue
+                local = "fast_dissolve" if emotional else "cut"
+            elif planned_tr == "split_sync":
+                if (not emotional and tracks and composites_used < max_composites
+                        and split_sync_used < max_split_sync
+                        and i - last_composite_i >= 2
+                        and not (shot.get("anchor") and float(shot.get("semantic_fit") or 0.0) >= 0.90)):
+                    comp = _pick_split_sync_composite(
+                        plan[i - 1], shot, tracks, cur_ph, emotional,
+                        left_sample=left_sample, right_sample=right_sample,
+                    )
+                    if comp is not None:
+                        shot["composite"] = comp
+                        shot["transition"] = "dissolve"
+                        prev_tr = "dissolve"
+                        bridge_streak = 0
+                        recent_heavy.append(comp["kind"])
+                        composites_used += 1
+                        split_sync_used += 1
+                        last_composite_i = i
+                        continue
+                local = "fast_dissolve"
+            elif planned_tr == "glow_match":
+                local = "warm_leak" if emotional else "glow_match"
+            elif planned_tr in TRANSITIONS:
+                local = planned_tr
             else:
-                local = _soften_transition(local, index=i)
-        choice = asked or local
+                local = pick_join(
+                    style, left, right, mark, "",
+                    near and mark is hardest, quiet, action, index=i,
+                    left_sample=left_sample, right_sample=right_sample,
+                    match_score=shot.get("match_cut_score"),
+                    recent=recent_heavy[-3:], treatment=treatment, emotional=emotional,
+                )
+                has_planned = False
+            if has_planned and emotional:
+                if shot.get("anchor") and not is_drop_cut:
+                    local = "warm_leak" if prev_tr != "warm_leak" else "exposure_flash"
+                else:
+                    local = _soften_transition(local, index=i)
+            elif has_planned and is_drop_cut and local == "cut":
+                look_name = str((treatment or {}).get("look") or "").lower()
+                cands = ("cam_shake_hard", "neon_leak", "optical_flash", "whip_zoom_in") if look_name == "cyberpunk_neon" else ("cam_shake_hard", "optical_flash", "whip_zoom_in", "glitch_tear")
+                local = _pick_unused(cands, recent_heavy[-3:])
+        else:
+            local = pick_join(
+                style, left, right, mark, "",
+                near and mark is hardest, quiet, action, index=i,
+                left_sample=left_sample, right_sample=right_sample,
+                match_score=shot.get("match_cut_score"),
+                recent=recent_heavy[-3:], treatment=treatment, emotional=emotional,
+            )
+            # Phrase-aware drop/ride cadence for multi-phrase edits.
+            # Butt-mode optical impacts (cam_shake_*, optical_flash, neon_leak) preserve exact 1:1
+            # visual match timing while giving macro beat drops real visceral punch!
+            if multi_phrase and style == "flow":
+                look_name = str((treatment or {}).get("look") or "").lower()
+                if is_drop_cut:
+                    if emotional:
+                        cands = ("cam_shake_soft", "neon_leak", "exposure_flash", "dissolve") if look_name == "cyberpunk_neon" else ("cam_shake_soft", "warm_leak", "exposure_flash", "dissolve")
+                    else:
+                        cands = ("cam_shake_hard", "neon_leak", "optical_flash", "whip_zoom_in") if look_name == "cyberpunk_neon" else ("cam_shake_hard", "optical_flash", "whip_zoom_in", "glitch_tear")
+                    local = _pick_unused(cands, recent_heavy[-3:])
+                elif local == "match" and len(recent_heavy) >= 2 and recent_heavy[-1] == "match" and recent_heavy[-2] == "match":
+                    # Keep flow cuts kinetic after 2 consecutive hard matches so edits stay varied and electric.
+                    if emotional:
+                        local = _pick_unused(("dissolve", "blur_dissolve", "fast_dissolve"), recent_heavy[-2:])
+                    else:
+                        dir_whip = speed_whip(left, right) or whip_name(left, right)
+                        local = _pick_unused((dir_whip, "whip_zoom_in", "blur_dissolve", "fast_dissolve"), recent_heavy[-3:])
+                elif local not in {"match"}:
+                    if on_boundary and cur_ph["mode"] == "ride" and not (scale_jump(left, right) or motion_stops(left, right)):
+                        cands = ("dissolve", "blur_dissolve") if emotional else ("whip_zoom_out", "blur_dissolve", "dissolve")
+                        local = _pick_unused(cands, recent_heavy[-2:])
+                    elif cur_ph and cur_ph["mode"] == "flurry" and local == "cut" and (action or near):
+                        local = "fast_dissolve" if prev_tr != "fast_dissolve" else "dissolve"
+            if emotional:
+                if shot.get("anchor") and not is_drop_cut:
+                    local = "warm_leak" if prev_tr != "warm_leak" else "exposure_flash"
+                else:
+                    local = _soften_transition(local, index=i)
+        choice = local
         shot["transition"] = "cut"
         # Try attaching a verified Phase 5 V2 composite on eligible non-match joins
         # (never swallow the climax anchor's main moment inside a long portal!).
-        if (not asked and tracks and composites_used < max_composites
+        if (not (has_planned and not emotional)
+                and tracks and composites_used < max_composites
                 and i - last_composite_i >= 2 and choice != "match"
                 and not (shot.get("anchor") and float(shot.get("semantic_fit") or 0.0) >= 0.90)):
             comp = _pick_composite_for_join(plan[i - 1], shot, tracks, treatment, emotional)
+            if comp is None and not emotional and style == "flow":
+                if split_sync_used < max_split_sync:
+                    comp = _pick_split_sync_composite(
+                        plan[i - 1], shot, tracks, cur_ph, emotional,
+                        left_sample=left_sample, right_sample=right_sample,
+                    )
+                if comp is None and choice in {"cut", "dissolve", "fast_dissolve", "blur_dissolve"}:
+                    comp = _pick_fg_carry_composite(
+                        plan[i - 1], shot, tracks, emotional, right_sample=right_sample,
+                    )
             if comp is not None:
                 shot["composite"] = comp
                 shot["transition"] = "dissolve"
@@ -2267,6 +2472,8 @@ def dress(plan, beats, start, duration, flow=None, kicks=None, downbeats=None, s
                 bridge_streak = 0
                 recent_heavy.append(comp["kind"])
                 composites_used += 1
+                if comp["kind"] == "split_sync":
+                    split_sync_used += 1
                 last_composite_i = i
                 continue
         if choice == "match":
@@ -2285,23 +2492,29 @@ def dress(plan, beats, start, duration, flow=None, kicks=None, downbeats=None, s
             or choice in {"dissolve", "fast_dissolve", "blur_dissolve"}
         )
         max_streak = 4 if (cur_ph and cur_ph["mode"] == "flurry") else 3
-        if not asked and style == "flow" and flow_bridge and bridge_streak >= max_streak and not (scale_jump(left, right) or motion_stops(left, right)):
-            prev_tr = "cut"
-            bridge_streak = 0
-            recent_heavy.append("cut")
-            continue
-        if not asked and not flow_bridge and i - last_heavy < 2:
-            choice = _fallback_transition(choice, style, duration, counts, prev_tr, emotional=emotional) or "cut"
-            if choice == "cut":
+        if not (has_planned and not emotional):
+            if style == "flow" and flow_bridge and bridge_streak >= max_streak and not (scale_jump(left, right) or motion_stops(left, right)):
                 prev_tr = "cut"
                 bridge_streak = 0
                 recent_heavy.append("cut")
                 continue
+            if not flow_bridge and i - last_heavy < 2:
+                choice = _fallback_transition(choice, style, duration, counts, prev_tr, emotional=emotional) or "cut"
+                if choice == "cut":
+                    prev_tr = "cut"
+                    bridge_streak = 0
+                    recent_heavy.append("cut")
+                    continue
         cap = budget(choice, duration, style)
-        if asked:
-            cap = max(cap, 2)
-        if cap <= 0 or counts.get(choice, 0) >= cap or (not asked and choice == prev_tr and not choice.endswith("dissolve")):
-            alt = None if asked else _fallback_transition(choice, style, duration, counts, prev_tr, emotional=emotional)
+        if has_planned and not emotional:
+            # Jointly planned flow transitions (directional whip chains, whip_zoom_in, spins, optical_flash)
+            # are already budgeted during beam search; only enforce a generous safety ceiling.
+            eff_cap = max(cap, 4 if (str(choice).startswith("whip_") or choice in {"spin_cw", "spin_ccw", "optical_flash", "glow_match"}) else 2)
+            over_cap = (cap <= 0 and choice not in TRANSITIONS) or counts.get(choice, 0) >= eff_cap
+        else:
+            over_cap = cap <= 0 or counts.get(choice, 0) >= cap or (choice == prev_tr and not choice.endswith("dissolve"))
+        if over_cap:
+            alt = _fallback_transition(choice, style, duration, counts, prev_tr, emotional=emotional)
             if not alt:
                 prev_tr = "cut"
                 bridge_streak = 0
@@ -2341,7 +2554,32 @@ def review_joins(ffmpeg, clips, plan, work, tracks=None):
     for i, shot in enumerate(plan[:-1]):
         left = shot["excerpt"]
         right = plan[i + 1]["excerpt"]
-        score = excerpt_join(left, right, tracks) if tracks else join_score(left, right)
+        out_t = float(left.get("start", 0.0)) + float(left.get("dur", 0.0))
+        in_t = float(right.get("start", 0.0))
+        if tracks and 0 <= left["clip"] - 1 < len(tracks) and 0 <= right["clip"] - 1 < len(tracks):
+            left_track = tracks[left["clip"] - 1]
+            right_track = tracks[right["clip"] - 1]
+        else:
+            left_track = {
+                "clip": left["clip"],
+                "samples": [{"t": out_t, "look": left.get("tail") or {}, "move": left.get("exit") or {}}],
+            }
+            right_track = {
+                "clip": right["clip"],
+                "samples": [{"t": in_t, "look": right.get("head") or {}, "move": right.get("enter") or {}}],
+            }
+        score = pair_cost(
+            left_track, out_t, right_track, in_t,
+            out_phase=str(left.get("phase") or ""),
+            in_phase=str(right.get("phase") or ""),
+            left_seg=left,
+            right_seg=right,
+        )
+        m_score = match_cut_score(
+            left_track, out_t, right_track, in_t,
+            left_seg=left,
+            right_seg=right,
+        )
         sim = join_similarity(left, right, tracks) if tracks else None
         tail = work / f"join-{i:02d}-out.jpg"
         head = work / f"join-{i:02d}-in.jpg"
@@ -2351,22 +2589,16 @@ def review_joins(ffmpeg, clips, plan, work, tracks=None):
             "at": shot["end"],
             "from": left["clip"],
             "to": right["clip"],
-            "in_from": round(left["start"] + left["dur"], 2),
-            "in_to": round(right["start"], 2),
+            "in_from": round(out_t, 2),
+            "in_to": round(in_t, 2),
             "score": round(score, 1),
+            "match_cut_score": round(m_score, 3),
             "sim": None if sim is None else round(sim, 3),
             "out": str(tail),
             "in": str(head),
         })
     (work / "joins.json").write_text(json.dumps(notes, indent=2), encoding="utf-8")
     return notes
-
-
-def parse_plan(text):
-    start, end = text.find("{"), text.rfind("}")
-    if start < 0 or end < 0:
-        raise ValueError("Model did not return JSON.")
-    return json.loads(text[start:end + 1])
 
 
 def _copy_plan(plan):
@@ -2381,8 +2613,388 @@ def _copy_plan(plan):
             s["composite"] = dict(shot["composite"])
         if isinstance(shot.get("planned_apex"), dict):
             s["planned_apex"] = dict(shot["planned_apex"])
+        if isinstance(shot.get("transform"), dict):
+            s["transform"] = dict(shot["transform"])
+        if isinstance(shot.get("transition_anchor_xy"), (list, tuple)):
+            s["transition_anchor_xy"] = list(shot["transition_anchor_xy"])
         cloned.append(s)
     return cloned
+
+
+def _shot_join_features(shot, side, tracks_by_clip, use_clip=False):
+    """Extract (unit_dict, feat_tuple, embed_source, shot_bounds, motifs) for a shot edge."""
+    from . import flow as flow_mod
+
+    excerpt = shot.get("excerpt") if isinstance(shot.get("excerpt"), dict) else {}
+    cid = excerpt.get("clip", shot.get("clip"))
+    track = tracks_by_clip.get(cid)
+    s_in = float(excerpt.get("start") or 0.0)
+    s_dur = float(excerpt.get("dur") or max(0.2, float(shot.get("end") or 0.0) - float(shot.get("start") or 0.0)))
+    s_out = s_in + s_dur
+    tx = shot.get("transform") if isinstance(shot.get("transform"), dict) else {}
+    is_rev = bool(tx.get("reverse"))
+    # Reversing a shot flips which source edge acts as head vs tail.
+    eff_side = ("tail" if side == "head" else "head") if is_rev else side
+    t_val = s_in if eff_side == "head" else s_out
+
+    samples = track.get("samples") if isinstance(track, dict) else None
+    if isinstance(samples, list) and samples:
+        sample = min(samples, key=lambda item: abs(float(item.get("t") or 0.0) - t_val))
+        feat = flow_mod._sample_feat(sample, track, t_val, None, use_clip)
+    else:
+        look = excerpt.get(eff_side) if isinstance(excerpt.get(eff_side), dict) else {}
+        mv_key = "enter" if eff_side == "head" else "exit"
+        mv = excerpt.get(mv_key) if isinstance(excerpt.get(mv_key), dict) else {}
+        cam = look.get("camera") if isinstance(look.get("camera"), dict) else {}
+        synth_sample = {"look": look, "move": mv, "camera": cam, "hold": bool(look.get("hold", False))}
+        feat = flow_mod._sample_feat(synth_sample, track, t_val, None, False)
+
+    if is_rev:
+        feat = flow_mod._negate_feat_motion(feat)
+    if tx.get("hflip"):
+        h_vec = (
+            flow_mod.nearest_fg_vector(track, t_val, slack=0.45, hflip=True)
+            if (use_clip and track) else None
+        )
+        feat = flow_mod.transform_feat_hflip(feat, vec_hflip=h_vec)
+    if tx.get("vflip"):
+        feat = flow_mod.transform_feat_vflip(feat)
+
+    mv, mag, blob, cx, cy, cam_feat, _hold, _vec, grid, eoh = feat
+    cam_clean = {k: v for k, v in (cam_feat or {}).items() if not str(k).startswith("_")}
+    sig = {
+        "t": round(t_val, 3),
+        "dx": float((mv or {}).get("dx") or 0.0),
+        "dy": float((mv or {}).get("dy") or 0.0),
+        "mag": float(mag or 0.0),
+        "fg": {"cx": float(cx), "cy": float(cy), "blob": float(blob)},
+        "camera": cam_clean,
+        "fg_grid": grid,
+        "eoh": eoh,
+    }
+    if isinstance(cam_feat, dict):
+        if cam_feat.get("_y") is not None:
+            sig["y"] = float(cam_feat["_y"])
+        rgb = cam_feat.get("_rgb")
+        if isinstance(rgb, (list, tuple)) and len(rgb) >= 3:
+            sig["r"], sig["g"], sig["b"] = float(rgb[0]), float(rgb[1]), float(rgb[2])
+    is_jitter = bool(shot.get("in_place_jitter") or excerpt.get("in_place_jitter"))
+    atype = str(shot.get("action_type") or excerpt.get("action_type") or "")
+    unit = {
+        "clip": cid,
+        "in": s_in,
+        "out": s_out,
+        "in_place_jitter": is_jitter,
+        "action_type": atype or ("reaction_hold" if is_jitter else "melee_clash"),
+        "can_hflip": bool(shot.get("can_hflip", True)),
+        "can_reverse": bool(shot.get("can_reverse", (not is_jitter) and atype != "reaction_hold")),
+        "enter_sig": sig if side == "head" else {},
+        "exit_sig": sig if side == "tail" else {},
+    }
+    motifs = tuple(shot.get("motifs") or shot.get("shared_motifs") or ())
+    return unit, feat, track, None, motifs
+
+
+def _unit_to_feat(unit, side, track, use_clip=False):
+    from . import flow as flow_mod
+
+    sig = unit.get("enter_sig" if side == "head" else "exit_sig") or {}
+    t_val = float(unit.get("in" if side == "head" else "out", sig.get("t", 0.0)))
+    sb = unit.get("shot_bounds")
+    sb_t = (float(sb[0]), float(sb[1])) if isinstance(sb, (list, tuple)) and len(sb) >= 2 else None
+    return flow_mod._sig_to_feat(sig, track, shot_bounds=sb_t, use_clip=use_clip, t_override=t_val)
+
+
+def _apply_join_update(shot, tx, tx_m, out_feat, in_feat, emotional=False):
+    from . import flow as flow_mod
+
+    shot["flow"] = round(float(tx_m["raw_cost"]), 1)
+    shot["transform_lift"] = round(float(tx_m["transform_lift"]), 3)
+    shot["match_cut_score"] = round(float(tx_m["match_score"]), 3)
+    shot["stopped"] = bool(tx_m["stopped"])
+    shot["scale_gap"] = round(float(tx_m["gap"]), 4)
+    if tx_m.get("shared_motifs"):
+        shot["shared_motifs"] = list(tx_m["shared_motifs"])
+    planned_tr, _off, anchor_xy = flow_mod.plan_join_transition(
+        tx_m.get("tx_out_feat", out_feat), tx_m.get("tx_in_feat", in_feat),
+        transform=tx, match_score=tx_m["match_score"], gap=tx_m["gap"],
+        phrase_mode=("emotional" if emotional else "action"),
+        shared_motifs=tx_m.get("shared_motifs") or (),
+    )
+    shot["planned_transition"] = planned_tr
+    shot["transition_anchor_xy"] = [round(float(anchor_xy[0]), 4), round(float(anchor_xy[1]), 4)]
+    if not shot.get("anchor") and str(shot.get("transition") or "cut") in {"cut", "dissolve", "blur_dissolve"}:
+        if planned_tr and planned_tr != "cut":
+            shot["transition"] = planned_tr
+            shot["preset"] = fusion_name(planned_tr)
+
+
+def _repair_static_reaction_bloat(cand, idx, tracks, tracks_by_clip, brief, emotional,
+                                  unit_cache, max_bounce_budget):
+    from . import flow as flow_mod, handles as handles_mod, judge as judge_mod
+
+    shot = cand[idx]
+    if shot.get("anchor") or not tracks:
+        return False
+    slot = max(0.1, float(shot.get("end") or 0.0) - float(shot.get("start") or 0.0))
+    if slot < 0.40:
+        return False
+
+    cur_cid = (shot.get("excerpt") or {}).get("clip", shot.get("clip"))
+    prev_cid = (cand[idx - 1].get("excerpt") or {}).get("clip", cand[idx - 1].get("clip")) if idx > 0 else None
+    next_cid = (cand[idx + 1].get("excerpt") or {}).get("clip", cand[idx + 1].get("clip")) if idx + 1 < len(cand) else None
+
+    used_spans_other = []
+    for j, other in enumerate(cand):
+        if j == idx:
+            continue
+        ex = other.get("excerpt")
+        if not isinstance(ex, dict):
+            continue
+        o_cid = ex.get("clip", other.get("clip"))
+        o_in = float(ex.get("start") or 0.0)
+        o_out = o_in + float(ex.get("dur") or (float(other.get("end") or 0.0) - float(other.get("start") or 0.0)))
+        used_spans_other.append((o_cid, o_in, o_out))
+
+    use_clip = flow_mod.USE_CLIP is not False
+    left_unit, left_feat, left_tr, _lsb, left_motifs = (
+        _shot_join_features(cand[idx - 1], "tail", tracks_by_clip, use_clip=use_clip)
+        if idx > 0 else (None, None, None, None, ())
+    )
+    right_unit, right_feat, right_tr, _rsb, right_motifs = (
+        _shot_join_features(cand[idx + 1], "head", tracks_by_clip, use_clip=use_clip)
+        if idx + 1 < len(cand) else (None, None, None, None, ())
+    )
+    bounce_count = sum(
+        1 for s in cand if isinstance(s.get("transform"), dict) and s["transform"].get("bounce_tail_s")
+    )
+    prev_has_bounce = idx > 0 and isinstance(cand[idx - 1].get("transform"), dict) and bool(cand[idx - 1]["transform"].get("bounce_tail_s"))
+    blocked_in = ["reverse", "vflip"]
+    if bounce_count >= max_bounce_budget or prev_has_bounce or (idx > 0 and cand[idx - 1].get("anchor")):
+        blocked_in.append("bounce_tail")
+
+    spd = shot.get("speed")
+    cur_rate = 1.0
+    if isinstance(spd, dict) and spd.get("rate") is not None:
+        try:
+            cur_rate = max(0.5, float(spd["rate"]))
+        except (TypeError, ValueError):
+            cur_rate = 1.0
+
+    best = None
+    for tr in tracks:
+        if not isinstance(tr, dict):
+            continue
+        cid = tr.get("clip")
+        samples = tr.get("samples")
+        secs = float(tr.get("seconds") or 0.0)
+        if cid is None or not isinstance(samples, list) or not samples or secs < 0.5:
+            continue
+        if cid == prev_cid or cid == next_cid:
+            continue
+        if brief is not None and judge_mod._track_is_avoid(tr, brief):
+            continue
+
+        if cid not in unit_cache:
+            unit_cache[cid] = handles_mod.extract_link_units(
+                samples, secs, card=tr.get("card"), moments=tr.get("moments"),
+            )
+        units = unit_cache[cid]
+        tr_use_clip = bool(use_clip and tr.get("vectors"))
+        for unit in units:
+            if (unit.get("in_place_jitter")
+                    or unit.get("action_type") == "reaction_hold"
+                    or unit.get("static_reaction")
+                    or unit.get("unreadable_dark")):
+                continue
+            coh = float(unit.get("coherent_travel") or 0.0)
+            asal = float(unit.get("action_salience") or 0.0)
+            if coh < 0.30 and asal < 0.45:
+                continue
+
+            u_in = float(unit.get("in") or 0.0)
+            u_out = float(unit.get("out") or 0.0)
+            u_dur = u_out - u_in
+            sb = unit.get("shot_bounds") or [u_in, u_out]
+            sb_out = min(secs, float(sb[1]))
+            max_avail = sb_out - u_in
+            if u_dur < min(slot * 0.68, 0.45) or max_avail < slot * 0.72:
+                continue
+
+            want_src = slot * cur_rate if 0.72 <= cur_rate <= 1.38 else slot
+            src_dur = round(min(max_avail, max(slot * 0.72, min(max(u_dur, want_src), max(slot, want_src)))), 2)
+            if src_dur > u_dur + 0.05 and max_avail >= slot:
+                src_dur = round(min(max_avail, max(u_dur, slot)), 2)
+            rate = src_dur / slot
+            if rate < 0.68 or rate > 1.42 or u_in + src_dur > secs + 0.04:
+                continue
+
+            if any(o_cid == cid and judge_mod._spans_overlap(o_in, o_out, u_in, u_in + src_dur)
+                   for o_cid, o_in, o_out in used_spans_other):
+                continue
+
+            u_motifs = tuple((unit.get("enter_sig") or {}).get("motifs") or ())
+            sb_t = (float(sb[0]), float(sb[1])) if len(sb) >= 2 else None
+            in_feat = _unit_to_feat(unit, "head", tr, use_clip=tr_use_clip)
+            out_feat = _unit_to_feat(unit, "tail", tr, use_clip=tr_use_clip)
+
+            in_tx, in_m = (None, None)
+            in_cost = 0.0
+            if idx > 0 and left_feat is not None:
+                in_tx, in_m = flow_mod.best_transform_for_pair(
+                    left_unit, unit, left_feat, in_feat,
+                    out_motifs=left_motifs, in_motifs=u_motifs,
+                    embed_source_right=(tr if tr_use_clip else None),
+                    shot_bounds_right=sb_t, tracks=tracks_by_clip,
+                    blocked_transforms=tuple(blocked_in),
+                )
+                in_cost = float(in_m["cost"])
+
+            out_m = None
+            out_cost = 0.0
+            if idx + 1 < len(cand) and right_feat is not None:
+                eff_unit_out = out_feat
+                if isinstance(in_tx, dict) and in_tx.get("hflip"):
+                    eff_unit_out = flow_mod.transform_feat_hflip(out_feat)
+                _otx, out_m = flow_mod.best_transform_for_pair(
+                    unit, right_unit, eff_unit_out, right_feat,
+                    out_motifs=u_motifs, in_motifs=right_motifs,
+                    embed_source_right=(right_tr if (use_clip and right_tr and right_tr.get("vectors")) else None),
+                    tracks=tracks_by_clip,
+                    blocked_transforms=("hflip", "reframe", "reverse", "bounce_tail", "vflip"),
+                )
+                out_cost = float(out_m["raw_cost"])
+
+            act_bonus = 35.0 * coh + 25.0 * asal + (2.0 if cid == cur_cid else 0.0)
+            score = (in_cost + out_cost) - act_bonus
+            if best is None or score < best[0]:
+                best = (score, tr, unit, u_in, src_dur, in_tx, in_m, out_m, in_feat, out_feat)
+
+    if best is None:
+        return False
+
+    _score, best_tr, best_unit, best_in, best_src_dur, in_tx, in_m, out_m, in_feat, out_feat = best
+    new_ex = window(best_tr, best_in, best_src_dur)
+    new_ex["phase"] = best_unit.get("action_type") or "action"
+    shot["excerpt"] = new_ex
+    shot["phase"] = new_ex["phase"]
+    shot["action_type"] = best_unit.get("action_type") or ""
+    shot["in_place_jitter"] = False
+    shot["coherent_travel"] = float(best_unit.get("coherent_travel") or 0.0)
+    shot["framing_class"] = best_unit.get("framing_class") or ""
+    shot["unreadable_dark"] = bool(best_unit.get("unreadable_dark", False))
+    shot["static_reaction"] = bool(best_unit.get("static_reaction", False))
+    shot["apex_t"] = best_unit.get("apex")
+    shot["motifs"] = list((best_unit.get("enter_sig") or {}).get("motifs") or ())
+
+    sb = best_unit.get("shot_bounds") or [best_in, best_in + best_src_dur]
+    headroom = min(float(best_tr.get("seconds") or sb[1]), float(sb[1])) - best_in
+    keep_ramp = (
+        isinstance(spd, dict)
+        and str(spd.get("kind") or "") in {"spline", "ramp"}
+        and velocity_mod.source_seconds(spd, slot) <= headroom + 0.04
+    )
+    if keep_ramp:
+        used_src = round(velocity_mod.source_seconds(spd, slot), 2)
+        if abs(used_src - best_src_dur) > 0.04 and used_src >= 0.40:
+            shot["excerpt"] = window(best_tr, best_in, used_src)
+            shot["excerpt"]["phase"] = new_ex["phase"]
+    else:
+        rate = round(best_src_dur / slot, 4)
+        shot["speed"] = {"kind": "constant", "rate": rate}
+        shot["planned_speed"] = rate
+        shot.pop("velocity_curve", None)
+
+    if idx > 0 and in_m is not None:
+        if isinstance(in_tx, dict) and "bounce_tail_s" in in_tx:
+            prev_tx = dict(cand[idx - 1].get("transform") or {})
+            prev_tx["bounce_tail_s"] = in_tx["bounce_tail_s"]
+            cand[idx - 1]["transform"] = prev_tx
+            shot["transform"] = None
+        else:
+            shot["transform"] = dict(in_tx) if isinstance(in_tx, dict) else None
+        _apply_join_update(shot, in_tx, in_m, left_feat, in_feat, emotional=emotional)
+    else:
+        shot["transform"] = None
+        shot["transform_lift"] = 0.0
+
+    if idx + 1 < len(cand) and out_m is not None:
+        _apply_join_update(cand[idx + 1], None, out_m, out_feat, right_feat, emotional=emotional)
+    return True
+
+
+def _repair_weak_join(cand, idx, tracks_by_clip, emotional, max_bounce_budget):
+    from . import flow as flow_mod
+
+    if not (1 <= idx < len(cand)):
+        return False
+    left_shot, right_shot = cand[idx - 1], cand[idx]
+    if right_shot.get("anchor"):
+        return False
+    existing_tx = right_shot.get("transform")
+    if isinstance(existing_tx, dict) and any(existing_tx.values()):
+        return False
+
+    use_clip = flow_mod.USE_CLIP is not False
+    left_unit, out_feat, _ltr, _lsb, left_motifs = _shot_join_features(
+        left_shot, "tail", tracks_by_clip, use_clip=use_clip,
+    )
+    right_unit, in_feat, right_tr, _rsb, right_motifs = _shot_join_features(
+        right_shot, "head", tracks_by_clip, use_clip=use_clip,
+    )
+
+    bounce_count = sum(
+        1 for s in cand if isinstance(s.get("transform"), dict) and s["transform"].get("bounce_tail_s")
+    )
+    left_slot = float(left_shot.get("end") or 0.0) - float(left_shot.get("start") or 0.0)
+    left_tx = left_shot.get("transform") if isinstance(left_shot.get("transform"), dict) else {}
+    blocked = ["reverse", "vflip"]
+    if (bounce_count >= max_bounce_budget
+            or left_shot.get("anchor")
+            or left_tx.get("bounce_tail_s")
+            or left_slot < 0.65):
+        blocked.append("bounce_tail")
+
+    tx, tx_m = flow_mod.best_transform_for_pair(
+        left_unit, right_unit, out_feat, in_feat,
+        out_phase=str((left_shot.get("excerpt") or {}).get("phase") or left_shot.get("phase") or ""),
+        in_phase=str((right_shot.get("excerpt") or {}).get("phase") or right_shot.get("phase") or ""),
+        use_clip=bool(use_clip and right_tr and right_tr.get("vectors")),
+        out_motifs=left_motifs, in_motifs=right_motifs,
+        embed_source_right=(right_tr if (use_clip and right_tr and right_tr.get("vectors")) else None),
+        tracks=tracks_by_clip,
+        allows_bounce=left_unit.get("can_reverse", True),
+        blocked_transforms=tuple(blocked),
+    )
+    if tx is None or float(tx_m.get("transform_lift") or 0.0) < 6.0:
+        return False
+
+    is_bounce = isinstance(tx, dict) and ("bounce_tail_s" in tx)
+    if is_bounce:
+        prev_tx = dict(left_tx)
+        prev_tx["bounce_tail_s"] = tx["bounce_tail_s"]
+        left_shot["transform"] = prev_tx
+    else:
+        # Guard against breaking the outgoing join of right_shot when applying hflip/reframe.
+        if idx + 1 < len(cand):
+            nxt_shot = cand[idx + 1]
+            _, r_out_base, _, _, r_motifs = _shot_join_features(right_shot, "tail", tracks_by_clip, use_clip=use_clip)
+            _, nxt_in, _, _, nxt_motifs = _shot_join_features(nxt_shot, "head", tracks_by_clip, use_clip=use_clip)
+            base_nxt_c, _, _, _, _ = flow_mod._pair_metrics(
+                r_out_base, nxt_in, use_clip=False, out_motifs=r_motifs, in_motifs=nxt_motifs,
+            )
+            r_out_tx = flow_mod.transform_feat_hflip(r_out_base) if tx.get("hflip") else r_out_base
+            tx_nxt_c, _, _, _, _ = flow_mod._pair_metrics(
+                r_out_tx, nxt_in, use_clip=False, out_motifs=r_motifs, in_motifs=nxt_motifs,
+            )
+            if (tx_nxt_c - base_nxt_c) >= float(tx_m["transform_lift"]):
+                return False
+            if abs(tx_nxt_c - base_nxt_c) > 0.5:
+                nxt_shot["flow"] = round(float(nxt_shot.get("flow") or tx_nxt_c) + (tx_nxt_c - base_nxt_c), 1)
+        right_shot["transform"] = dict(tx)
+
+    _apply_join_update(right_shot, tx, tx_m, out_feat, in_feat, emotional=emotional)
+    return True
 
 
 def polish_plan(plan, tracks, marks, phrases, brief=None, treatment=None, climax=None, max_iters=2):
@@ -2406,6 +3018,12 @@ def polish_plan(plan, tracks, marks, phrases, brief=None, treatment=None, climax
 
     before_issues = len(judge_mod.inspect_plan(plan, clip_count, brief=brief))
     emotional = _is_emotional_brief(brief)
+    tracks_by_clip = {
+        tr["clip"]: tr for tr in (tracks or ()) if isinstance(tr, dict) and tr.get("clip") is not None
+    }
+    total_dur = max(1.0, float((plan[-1].get("end") or 0.0) - (plan[0].get("start") or 0.0))) if plan else 15.0
+    max_bounce_budget = max(1, int(2.0 * total_dur / 30.0 + 1e-6)) if total_dur >= 12.0 else (1 if total_dur >= 6.0 else 0)
+    unit_cache = {}
     best_plan = plan
     best_score = before
     cur_plan = _copy_plan(plan)
@@ -2421,7 +3039,15 @@ def polish_plan(plan, tracks, marks, phrases, brief=None, treatment=None, climax
         for defect in defects:
             kind = defect.get("kind")
             idx = int(defect.get("shot_index", -1))
-            if kind == "repeated_transition" and 1 <= idx < len(cand):
+            if kind == "static_reaction_bloat" and not emotional and 0 <= idx < len(cand):
+                if _repair_static_reaction_bloat(
+                    cand, idx, tracks, tracks_by_clip, brief, emotional, unit_cache, max_bounce_budget,
+                ):
+                    changed = True
+            elif kind == "weak_join" and 1 <= idx < len(cand):
+                if _repair_weak_join(cand, idx, tracks_by_clip, emotional, max_bounce_budget):
+                    changed = True
+            elif kind == "repeated_transition" and 1 <= idx < len(cand):
                 shot = cand[idx]
                 if shot.get("anchor"):
                     continue
@@ -2568,6 +3194,8 @@ def cut_record(plan, planner, director, phrases=None, brief=None, climax=None,
             "phrase_boundary": bool(shot.get("phrase_boundary")),
             "preset": shot.get("preset") or fusion_name(shot.get("transition")),
             "transition": shot.get("transition"),
+            "planned_transition": shot.get("planned_transition"),
+            "transition_anchor_xy": shot.get("transition_anchor_xy"),
             "effect": shot.get("effect") or "none",
             "focus_xy": shot.get("focus_xy"),
             "speed": spd["preset"],
@@ -2578,6 +3206,14 @@ def cut_record(plan, planner, director, phrases=None, brief=None, climax=None,
             "match_cut_score": shot.get("match_cut_score"),
             "shared_motifs": list(shot.get("shared_motifs") or ()),
             "composite": comp,
+            "transform": shot.get("transform"),
+            "transform_lift": shot.get("transform_lift"),
+            "action_type": shot.get("action_type") or "",
+            "in_place_jitter": bool(shot.get("in_place_jitter", False)),
+            "coherent_travel": shot.get("coherent_travel"),
+            "framing_class": shot.get("framing_class") or "",
+            "unreadable_dark": bool(shot.get("unreadable_dark", False)),
+            "static_reaction": bool(shot.get("static_reaction", False)),
             "moment_id": shot.get("moment_id") or "",
             "moment_action": shot.get("moment_action") or "",
             "mood": shot.get("mood") or "",

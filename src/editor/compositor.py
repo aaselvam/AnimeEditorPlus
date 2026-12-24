@@ -12,10 +12,13 @@ COMPOSITE_KINDS = (
     "double_exposure",
     "silhouette_wipe",
     "echo_burst",
+    "fg_carry_wipe",
+    "split_sync",
 )
 
 _DIRECTIONS = ("left", "right", "up", "down")
 _BLEND_MODES = ("normal", "screen", "addition")
+_BORDER_GRID_CELLS = (0, 1, 2, 3, 4, 7, 8, 9, 10, 11)
 
 _DEFAULT_OVERLAP_S = {
     "luma_portal_dark": 1.05,
@@ -23,6 +26,8 @@ _DEFAULT_OVERLAP_S = {
     "double_exposure": 0.90,
     "silhouette_wipe": 0.55,
     "echo_burst": 0.25,
+    "fg_carry_wipe": 0.21,
+    "split_sync": 0.70,
 }
 _MIN_OVERLAP_S = {
     "luma_portal_dark": 0.40,
@@ -30,6 +35,8 @@ _MIN_OVERLAP_S = {
     "double_exposure": 0.40,
     "silhouette_wipe": 0.25,
     "echo_burst": 0.17,
+    "fg_carry_wipe": 0.12,
+    "split_sync": 0.50,
 }
 
 _LUMA_MIXER = (
@@ -53,6 +60,63 @@ def _matte_dims(width, height):
     mw = max(64, min(width, (int(width) // 3) & ~1))
     mh = max(36, min(height, (int(height) // 3) & ~1))
     return mw, mh
+
+
+def _border_ratio_from_grid(grid):
+    if not isinstance(grid, (list, tuple)) or len(grid) != 12:
+        return None
+    total = 0.0
+    for idx in _BORDER_GRID_CELLS:
+        cell = grid[idx]
+        if isinstance(cell, (list, tuple)) and cell and _is_finite_number(cell[0]):
+            total += max(0.0, min(1.0, float(cell[0]) / 100.0))
+        else:
+            return None
+    return round(total / len(_BORDER_GRID_CELLS), 3)
+
+
+def can_fg_carry_wipe(feat_or_unit):
+    """Strictly gate fg_carry_wipe by border_fg_ratio < 0.15 so edge-clipped subjects are never masked."""
+    if not isinstance(feat_or_unit, dict):
+        return False
+
+    containers = [feat_or_unit]
+    for sub_key in ("enter_sig", "head", "look"):
+        sub = feat_or_unit.get(sub_key)
+        if isinstance(sub, dict):
+            containers.append(sub)
+
+    ratio = None
+    for c in containers:
+        val = c.get("border_fg_ratio")
+        if _is_finite_number(val):
+            ratio = float(val)
+            break
+    if ratio is None:
+        for c in containers:
+            computed = _border_ratio_from_grid(c.get("fg_grid"))
+            if computed is not None:
+                ratio = computed
+                break
+    if ratio is None or ratio < 0.0 or ratio >= 0.15:
+        return False
+
+    contrast = None
+    blob = None
+    for c in containers:
+        if contrast is None and _is_finite_number(c.get("contrast")):
+            contrast = float(c["contrast"])
+        if blob is None and _is_finite_number(c.get("blob")):
+            blob = float(c["blob"])
+        fg = c.get("fg")
+        if blob is None and isinstance(fg, dict) and _is_finite_number(fg.get("blob")):
+            blob = float(fg["blob"])
+
+    if contrast is not None and contrast < 16.0:
+        return False
+    if blob is not None and (blob < 0.05 or blob > 0.78):
+        return False
+    return True
 
 
 def is_valid_composite(spec):
@@ -102,7 +166,10 @@ def normalize_composite(spec, max_overlap_s=1.5):
     if kind not in COMPOSITE_KINDS:
         raise ValueError(f"Unsupported composite kind: {kind!r}")
 
-    max_ov = max(0.20, float(max_overlap_s))
+    if kind == "split_sync":
+        max_ov = min(0.90, max(0.50, float(max_overlap_s)))
+    else:
+        max_ov = max(0.20, float(max_overlap_s))
     min_ov = min(_MIN_OVERLAP_S[kind], max_ov)
     raw_ov = spec.get("overlap_s")
     overlap_s = _DEFAULT_OVERLAP_S[kind] if not _is_finite_number(raw_ov) else float(raw_ov)
@@ -116,10 +183,12 @@ def normalize_composite(spec, max_overlap_s=1.5):
         anchor_xy = [0.5, 0.5]
 
     raw_ts = spec.get("threshold_start")
-    thr_start = _clamp(0.06 if not _is_finite_number(raw_ts) else raw_ts, 0.01, 0.50)
+    default_ts = 0.08 if kind == "fg_carry_wipe" else 0.06
+    thr_start = _clamp(default_ts if not _is_finite_number(raw_ts) else raw_ts, 0.01, 0.50)
 
     raw_te = spec.get("threshold_end")
-    thr_end = _clamp(0.42 if not _is_finite_number(raw_te) else raw_te,
+    default_te = 0.36 if kind == "fg_carry_wipe" else 0.42
+    thr_end = _clamp(default_te if not _is_finite_number(raw_te) else raw_te,
                      min(0.90, thr_start + 0.05), 0.90)
 
     raw_soft = spec.get("softness")
@@ -391,6 +460,80 @@ def _echo_burst_graph(norm, n, fps, width, height):
     ])
 
 
+def _fg_carry_wipe_graph(norm, n, fps, width, height):
+    """V2 luma/chroma difference matte bringing incoming Clip B's subject early over Clip A."""
+    mw, mh = _matte_dims(width, height)
+    thr_s = norm["threshold_start"]
+    thr_e = norm["threshold_end"]
+    sigma = _clamp(norm["softness"] * 34.0, 2.5, 9.0)
+    in_d = max(1.0 / float(fps), min(2.0 / float(fps), (n - 1) / float(fps)))
+    cut_st = max(0.0, (n - 2.0) / float(fps))
+    cut_d = max(0.5 / float(fps), 1.0 / float(fps))
+    prep = _prep_chain(width, height, fps)
+    return ";".join([
+        f"[0:v]{prep},format=rgba[a_rgba]",
+        f"[1:v]{prep},split=3[b_fg][b_full][b_mraw]",
+        f"[b_mraw]scale={mw}:{mh}:flags=bilinear,format=gbrp,split=2[bm_sharp][bm_blur_in]",
+        "[bm_blur_in]gblur=sigma=14.0[bm_bg]",
+        (
+            f"[bm_sharp][bm_bg]blend=all_mode=difference:shortest=1,{_LUMA_MIXER},"
+            f"colorlevels=rimin={thr_s:.4f}:gimin={thr_s:.4f}:bimin={thr_s:.4f}:"
+            f"rimax={thr_e:.4f}:gimax={thr_e:.4f}:bimax={thr_e:.4f},"
+            f"gblur=sigma={sigma:.2f},"
+            f"fade=t=in:st=0:d={in_d:.4f}:color=black,"
+            f"scale={width}:{height}:flags=bilinear,"
+            "format=gbrp,extractplanes=r,format=gray[m_alpha]"
+        ),
+        "[b_fg]format=rgba[b_fg_rgba]",
+        "[b_fg_rgba][m_alpha]alphamerge,format=rgba[b_keyed]",
+        "[a_rgba][b_keyed]overlay=0:0:format=rgb:shortest=1[carry]",
+        f"[b_full]format=rgba,fade=t=in:st={cut_st:.4f}:d={cut_d:.4f}:alpha=1[b_bg_cut]",
+        f"[carry][b_bg_cut]overlay=0:0:format=rgb:shortest=1,format=yuv420p,setsar=1,settb=1/{fps}[out]",
+    ])
+
+
+def _split_sync_graph(norm, n, fps, width, height):
+    """Dual-momentum horizontal/vertical split-screen sliding into full-frame Clip B."""
+    direction = norm["direction"]
+    hw = max(2, (width // 2) & ~1)
+    hh = max(2, (height // 2) & ~1)
+    slide_st = max(1.0 / float(fps), round(n * 0.58) / float(fps))
+    slide_dur = max(1.0 / float(fps), max(1, n - 1) / float(fps) - slide_st)
+    src_d = (n / float(fps)) + 0.5
+    ease = f"pow(min(1,max(0,(t-{slide_st:.4f})/{slide_dur:.4f})),2.2)"
+
+    if direction == "right":
+        ox, oy = f"{hw}*(1-{ease})", "0"
+        sx, sy = f"{hw}*(1-{ease})-2", "0"
+        seam_w, seam_h = 4, height
+    elif direction == "left":
+        ox, oy = f"-{hw}*(1-{ease})", "0"
+        sx, sy = f"{hw}+{hw}*{ease}-2", "0"
+        seam_w, seam_h = 4, height
+    elif direction == "down":
+        ox, oy = "0", f"{hh}*(1-{ease})"
+        sx, sy = "0", f"{hh}*(1-{ease})-2"
+        seam_w, seam_h = width, 4
+    else:
+        ox, oy = "0", f"-{hh}*(1-{ease})"
+        sx, sy = "0", f"{hh}+{hh}*{ease}-2"
+        seam_w, seam_h = width, 4
+
+    prep = _prep_chain(width, height, fps)
+    return ";".join([
+        f"[0:v]{prep}[a_base]",
+        f"[1:v]{prep}[b_fg]",
+        (
+            f"color=c=white:s={seam_w}x{seam_h}:r={fps}:d={src_d:.4f},"
+            f"format=rgba,settb=1/{fps},setpts=PTS-STARTPTS,"
+            f"fade=t=out:st={slide_st:.4f}:d={slide_dur:.4f}:alpha=1,"
+            f"trim=end_frame={n},setpts=PTS-STARTPTS[seam]"
+        ),
+        f"[a_base][b_fg]overlay=x='{ox}':y='{oy}':eval=frame:shortest=1[split_ab]",
+        f"[split_ab][seam]overlay=x='{sx}':y='{sy}':eval=frame:shortest=1,format=yuv420p,setsar=1,settb=1/{fps}[out]",
+    ])
+
+
 def build_composite_graph(spec, overlap_frames, fps=24, width=1920, height=1080):
     """Build FFmpeg filter_complex consuming [0:v] & [1:v] and producing [out]."""
     norm = normalize_composite(spec)
@@ -412,6 +555,10 @@ def build_composite_graph(spec, overlap_frames, fps=24, width=1920, height=1080)
         return _double_exposure_graph(norm, n, fps_i, w, h)
     if kind == "silhouette_wipe":
         return _silhouette_wipe_graph(norm, n, fps_i, w, h)
+    if kind == "fg_carry_wipe":
+        return _fg_carry_wipe_graph(norm, n, fps_i, w, h)
+    if kind == "split_sync":
+        return _split_sync_graph(norm, n, fps_i, w, h)
     return _echo_burst_graph(norm, n, fps_i, w, h)
 
 

@@ -10,27 +10,6 @@ _ALPHA_LMID = 1.0 - exp(-2.0 * pi * 600.0 / RATE)
 _ALPHA_SMID = 1.0 - exp(-2.0 * pi * 2800.0 / RATE)
 
 
-def features(samples):
-    # Two one-pole filters separate bass hits from mids and sharp transients.
-    bass = low = 0.0
-    previous = [0.0] * 3
-    energy, flux, bass_level = [], [], []
-    for pos in range(0, len(samples) - HOP + 1, HOP):
-        b = m = h = 0.0
-        for sample in samples[pos:pos + HOP]:
-            bass += .075 * (sample - bass)
-            low += .6 * (sample - low)
-            b += bass * bass
-            m += (low - bass) ** 2
-            h += (sample - low) ** 2
-        levels = [log1p(200 * sqrt(x / HOP)) for x in (b, m, h)]
-        energy.append(sqrt((b + m + h) / HOP))
-        flux.append(sum(max(0, a - p) for a, p in zip(levels, previous)))
-        bass_level.append(sqrt(b / HOP))
-        previous = levels
-    return energy, flux, bass_level
-
-
 def band_features(samples):
     """Compute legacy (energy, flux, bass_level) plus 4-band cascaded one-pole RMS curves.
 

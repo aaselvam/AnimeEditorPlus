@@ -14,9 +14,9 @@ This is the expensive local vision path. It never keeps the decoded frames after
 
 ## Per-frame look
 
-`describe` measures luma, color, contrast, and center of mass on 32×18 (skipping 32×18 foreground when 64×36 is available).
+`describe` measures luma, color, contrast, center of mass, and bright focal glow anchors (`br_cx`, `br_cy`, `br_area`, `br_hue`) on 32×18 (skipping 32×18 foreground when 64×36 is available).
 
-`foreground` and `_largest_blob` run on 64×36 (sharing the computed foreground mask) and estimate subject position and how much of the frame the largest shape fills. That blob size is the scale cue used later by the beam. `fg_grid` writes a 4×3 spatial foreground grid, and `edge_orientation_hist` writes an 8-bin edge orientation histogram for shape/composition matching.
+`foreground` and `_largest_blob` run on 64×36 (sharing the computed foreground mask) and estimate subject position, border occlusion (`border_fg_ratio`), and how much of the frame the largest shape fills. That blob size is the scale cue used later by the beam. `fg_grid` writes a 4×3 spatial foreground grid, and `edge_orientation_hist` writes an 8-bin edge orientation histogram for shape/composition matching.
 
 `held` / `held_luma` treats two frames as the same cel when mean luma change is below 2. Held frames reuse the previous unique frame's look and do not count as stopped motion.
 
@@ -24,7 +24,7 @@ This is the expensive local vision path. It never keeps the decoded frames after
 
 `split_motion` divides the frame into nine blocks. On 64×36 frames with `search >= 4`, it runs a 2-level coarse-to-fine SAD search (32×18 ±3 coarse pass, 64×36 ±1 refinement) using C-level `sum(map(abs, map(sub, ...)))` and exact row-level early exit. Edge blocks estimate camera translation plus `camera.zoom` and `camera.roll`. The center block minus camera is subject motion.
 
-`action_motion` then searches ±3 pixels around foreground pixels that disagree with the camera, reusing precomputed integer luma bytes.
+`action_motion` then searches ±3 pixels around foreground pixels that disagree with the camera, reusing precomputed integer luma bytes. Each active sample records `rel_mag` (luminance-normalized motion energy) and `coherence` (structured block-flow + temporal consistency vs. flicker/jitter).
 
 ## Cards
 
@@ -38,15 +38,15 @@ This is the expensive local vision path. It never keeps the decoded frames after
 4. Splits a live span into wind-up, impact, and follow-through
 5. Picks enter, peak, impact, and exit handles
 
-## Highlight extraction ("trim the fat")
+## Highlight extraction & link units
 
-`frame_salience(samples)` scores each 10 fps sample `[0..1]` directly from cached schema-10 (or legacy schema-9) motion features (zero rescan required):
+`frame_salience(samples)` scores each 10 fps sample `[0..1]` directly from schema-11 (or backfilled schema-10/9) motion features (zero rescan required):
 
-- **Impact-frame signature**: frame-to-frame luma swings, contrast surges, and sharp motion spikes.
-- **Foreground kinetic energy**: `move.mag`, independent `subject.mag`, and active foreground coverage `act_fill`.
-- **Flowy momentum**: coherent travel across active cels, bridging short anime 2s/3s cel holds (`<= 0.36s`) without masking dead air.
+- **Luminance-normalized energy (`rel_mag`) & coherence**: prevents dark architectural sakuga from being outscored by bright flashing close-ups.
+- **Foreground kinetics & travel arcs**: `rel_mag`, `camera`, `subject`, and centroid travel across consecutive active cels.
+- **Static jitter damping**: detects `in_place_jitter` windows (large pinned `blob` with low net centroid/camera travel and oscillating `sad`) and applies a `0.45×` kinetic damping factor while leaving `expressive_salience` untouched.
 
-`highlight_segments(samples, seconds, card)` trims away static intros, dialogue holds, and dead tails by extracting Active Action Islands, finding multiple local peaks per clip, walking outward to organic onset/settle valleys (never ending on a rising swing), and keeping only the Top-K highest-salience non-redundant segments across three duration tiers: `connector` (`< 1.8s`), `action` (`1.8–3.8s`), and `hero` (`3.8–6.8s`, earned only by sustained high-salience islands).
+`highlight_segments(samples, seconds, card)` trims away static intros, dialogue holds, and dead tails into `connector`, `action`, and `hero` segments. `extract_link_units(samples, seconds, card, moments)` partitions the entire clip along `visual_shot_cuts`, direction inflections, and impact peaks into `0.50–3.2 s` atomic action units with `in_window`/`out_window`, 3-cel `enter_sig`/`exit_sig`, `action_type`, `in_place_jitter`, `coherent_travel`, and `can_hflip`/`can_reverse` flags.
 
 ## Visual shot cuts & story sub-clips
 
@@ -56,16 +56,12 @@ This is the expensive local vision path. It never keeps the decoded frames after
 
 `story_segments(samples, seconds, card=None, moments=None, max_segments=None, include_expressive=True)` merges vision-anchored moments, expressive visual-shot sub-clips (subdividing uninterrupted shots `> 5.5s` at salience valleys), and kinetic `highlight_segments` into a deduplicated sub-clip pool carrying both `kinetic_quality` and `expressive_quality` plus moment metadata.
 
-`scan_card` returns a cached card when `handles.json` schema is 4 and `motion.json` schema is 10 with `blob` and `fg_grid` present. If a fresh scan cannot run, it falls back read-only to schema 3/9 caches and does not overwrite them. Otherwise it rescans and writes both files.
+`scan_card` returns a cached card when `handles.json` schema is 4 and `motion.json` schema is 11 (or backfills schema 10 on read) with `blob` and `fg_grid` present. If a fresh scan cannot run, it falls back read-only to schema 3/9 caches and does not overwrite them. Otherwise it rescans and writes both files.
 
 `detect_portal_cues` scans sample metrics to emit deduplicated visual-transition cues (`dark_portal`, `bright_portal`, `silhouette_wipe`, and `negative_space`) for the V2 compositor and transition choreographer.
 
 ## How the planner uses a card
 
-- `entry_points` offers legal in points
-- `snap_in` moves an in point onto a live handle
-- `ride_limit` lets a chase or slash finish
-- `live_end` stops before a dead tail
-- `best_handle_pair` scores two cards for the older pair ranking
-
-Handles are the legal cut points. The beam should not invent a time that the card does not support.
+- `extract_link_units` produces full-timeline atomic action units and sliding link boundaries for `flow.py`
+- `entry_points` and `live_end` expose legal in/out limits before dead tails
+- `highlight_segments` and `story_segments` provide fallback/story-weighted highlight spans (legacy pre-beam helpers `snap_in`, `ride_limit`, and `best_handle_pair` have been removed)

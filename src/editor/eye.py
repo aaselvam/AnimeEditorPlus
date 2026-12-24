@@ -470,10 +470,6 @@ def _block_shift_window(a, b, x0, y0, x1, y1, cx, cy, radius, width, height):
     return dx, dy, best
 
 
-def _block_shift(a, b, x0, y0, x1, y1, search, width=W, height=H):
-    return _block_shift_window(a, b, x0, y0, x1, y1, 0, 0, search, width, height)
-
-
 def split_motion(prev, curr, search=6, width=W, height=H,
                  prev_luma=None, curr_luma=None, prev_small=None, curr_small=None):
     """Separate a camera shift from the subject. Held cels are handled by the caller."""
@@ -596,13 +592,130 @@ def cosine(a, b):
     return (a["dx"] * b["dx"] + a["dy"] * b["dy"]) / denom
 
 
-def join_score(left, right):
-    color = abs(left["tail"]["y"] - right["head"]["y"]) + 0.25 * abs(left["tail"]["r"] - right["head"]["r"])
-    framing = 40 * (abs(left["tail"]["cx"] - right["head"]["cx"]) + abs(left["tail"]["cy"] - right["head"]["cy"]))
-    scale = abs(left["tail"]["contrast"] - right["head"]["contrast"])
-    direction = 18 * (1 - cosine(left["exit"], right["enter"]))
-    energy = abs(left["exit"]["mag"] - right["enter"]["mag"])
-    return color + framing + scale + direction + energy
+def rel_motion(mag, mean_luma):
+    """Luminance-normalized motion magnitude so dark scenes are not penalized."""
+    return float(mag or 0.0) / max(24.0, 0.55 * float(mean_luma or 0.0) + 18.0)
+
+
+def _vec_cons(cur_vec, prev_vec, min_norm=0.4):
+    cur_n = sum(v * v for v in cur_vec) ** 0.5
+    prev_n = sum(v * v for v in prev_vec) ** 0.5
+    if cur_n < min_norm or prev_n < min_norm:
+        return None
+    cos_v = sum(a * b for a, b in zip(cur_vec, prev_vec)) / (cur_n * prev_n)
+    return max(0.0, min(1.0, (cos_v + 0.25) / 1.25))
+
+
+def motion_coherence(move, camera, subject, prev_camera=None, prev_subject=None):
+    """Score [0..1] structured motion coherence vs unexplained flicker/jitter."""
+    move = move or {}
+    camera = camera or {}
+    subject = subject or {}
+    mag = float(move.get("mag") or 0.0)
+    sad = float(move.get("sad") or 0.0)
+    if mag < 1.5:
+        return 0.0
+
+    cam_dx = float(camera.get("dx") or 0.0)
+    cam_dy = float(camera.get("dy") or 0.0)
+    cam_zoom = float(camera.get("zoom") or 0.0)
+    cam_roll = float(camera.get("roll") or 0.0)
+    cam_mag = float(camera.get("mag") or (cam_dx * cam_dx + cam_dy * cam_dy) ** 0.5)
+
+    subj_dx = float(subject.get("dx") or 0.0)
+    subj_dy = float(subject.get("dy") or 0.0)
+    subj_mag = float(subject.get("mag") or (subj_dx * subj_dx + subj_dy * subj_dy) ** 0.5)
+
+    raw_exp = max(0.0, min(1.0, 1.0 - sad / max(2.0, mag)))
+    sad_clean = max(0.0, min(1.0, 1.0 - max(0.0, sad - 10.0) / 36.0))
+    disp_ok = min(1.0, (cam_mag + subj_mag) / 2.5) if (mag >= 25.0 and (camera or subject)) else 1.0
+    spatial_exp = (0.65 * raw_exp + 0.35 * sad_clean) * (0.45 + 0.55 * disp_ok)
+
+    cons_scores = []
+    if prev_camera is not None:
+        c_cur = (cam_dx, cam_dy, cam_zoom * 1.5, cam_roll * 1.5)
+        c_prev = (
+            float(prev_camera.get("dx") or 0.0),
+            float(prev_camera.get("dy") or 0.0),
+            float(prev_camera.get("zoom") or 0.0) * 1.5,
+            float(prev_camera.get("roll") or 0.0) * 1.5,
+        )
+        c_cons = _vec_cons(c_cur, c_prev)
+        if c_cons is not None:
+            cons_scores.append(c_cons)
+    if prev_subject is not None:
+        s_cur = (subj_dx, subj_dy)
+        s_prev = (float(prev_subject.get("dx") or 0.0), float(prev_subject.get("dy") or 0.0))
+        s_cons = _vec_cons(s_cur, s_prev)
+        if s_cons is not None:
+            cons_scores.append(s_cons)
+
+    if cons_scores:
+        temp_cons = sum(cons_scores) / len(cons_scores)
+    elif prev_camera is None and prev_subject is None:
+        temp_cons = spatial_exp
+    elif (cam_mag + subj_mag) < 0.8 and (abs(float(move.get("dx") or 0.0)) + abs(float(move.get("dy") or 0.0))) < 0.8:
+        temp_cons = 0.25
+    else:
+        temp_cons = spatial_exp
+
+    return round(min(1.0, max(0.0, 0.45 * spatial_exp + 0.55 * temp_cons)), 3)
+
+
+def glow_metrics(raw, luma_buf=None, width=SCALE_W, height=SCALE_H, mean_luma=None):
+    """Track centroid, area fraction, and dominant hue of high-luma focal pixels."""
+    total = width * height
+    if not raw or total <= 0 or len(raw) < total * 3:
+        return {"br_cx": 0.5, "br_cy": 0.5, "br_area": 0.0, "br_hue": 0}
+    lum = luma_buf if (luma_buf is not None and len(luma_buf) >= total) else luma_bytes(raw)
+    if mean_luma is None:
+        mean_luma = sum(lum[:total]) / total
+    hist = [0] * 256
+    for i in range(total):
+        hist[lum[i]] += 1
+    target = int(total * 0.95)
+    acc = 0
+    p95 = 255
+    for level, cnt in enumerate(hist):
+        acc += cnt
+        if acc >= target:
+            p95 = level
+            break
+    rel_thresh = max(95, int(mean_luma + 40.0), p95)
+
+    hits = 0
+    sx = sy = 0
+    sr = sg = sb = 0
+    hue_votes = [0.0] * 12
+    idx = 0
+    for y in range(height):
+        for x in range(width):
+            v = lum[idx]
+            if v > 205 or v >= rel_thresh:
+                p = idx * 3
+                r, g, b = raw[p], raw[p + 1], raw[p + 2]
+                hits += 1
+                sx += x
+                sy += y
+                sr += r
+                sg += g
+                sb += b
+                h_bin, s_bin, _ = _rgb_to_hsv_bins(r, g, b)
+                if s_bin > 0:
+                    hue_votes[h_bin] += float(s_bin)
+            idx += 1
+    if hits <= 0:
+        return {"br_cx": 0.5, "br_cy": 0.5, "br_area": 0.0, "br_hue": 0}
+    if max(hue_votes) > 0.0:
+        br_hue = max(range(12), key=lambda k: hue_votes[k])
+    else:
+        br_hue = _rgb_to_hsv_bins(sr / hits, sg / hits, sb / hits)[0]
+    return {
+        "br_cx": round(sx / hits / width, 3),
+        "br_cy": round(sy / hits / height, 3),
+        "br_area": round(hits / total, 3),
+        "br_hue": int(br_hue),
+    }
 
 
 def _clip_seconds(path):

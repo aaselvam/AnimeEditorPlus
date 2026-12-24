@@ -4,18 +4,20 @@
 			Inputs = ordered() {
 				MainInput1 = InstanceInput { SourceOp = "Outgoing", Source = "Input", },
 				MainInput2 = InstanceInput { SourceOp = "Incoming", Source = "Input", },
+				AnchorPivot = InstanceInput { SourceOp = "Outgoing", Source = "Pivot", Name = "Anchor Pivot", DefaultX = 0.5, DefaultY = 0.5, },
+				IncomingPivot = InstanceInput { SourceOp = "Incoming", Source = "Pivot", Name = "Incoming Pivot", DefaultX = 0.5, DefaultY = 0.5, },
 			},
 			Outputs = { MainOutput1 = InstanceOutput { SourceOp = "Mix", Source = "Output", } },
 			ViewInfo = GroupInfo { Pos = { 0, 0 } },
 			Tools = ordered() {
 				Progress = LUTLookup { Inputs = { Source = Input { Value = FuID { "Duration" }, }, Curve = Input { Value = FuID { "Easing" }, }, EaseIn = Input { Value = FuID { "Expo" }, }, EaseOut = Input { Value = FuID { "Expo" }, }, Scale = Input { Value = 1, }, Offset = Input { Value = 0, }, }, },
-				Outgoing = Transform { Inputs = { Center = Input { SourceOp = "OutgoingPath", Source = "Value", }, Size = Input { SourceOp = "OutSize", Source = "Value", }, Edges = Input { Value = 3, }, }, ViewInfo = OperatorInfo { Pos = { 0, 0 } }, },
+				Outgoing = Transform { Inputs = { Center = Input { SourceOp = "OutgoingPath", Source = "Value", }, Size = Input { SourceOp = "OutSize", Source = "Value", }, Pivot = Input { Value = { 0.5, 0.5 }, }, Edges = Input { Value = 3, }, }, ViewInfo = OperatorInfo { Pos = { 0, 0 } }, },
 				OutgoingPath = XYPath { ShowKeyPoints = false, DrawMode = "ModifyOnly", Inputs = {
 					X = Input { Value = 0.5, },
 					Y = Input { Value = 0.5, },
 				}, },
 				OutSize = LUTLookup { Inputs = { Source = Input { Value = FuID { "Duration" }, }, Curve = Input { Value = FuID { "Easing" }, }, EaseIn = Input { Value = FuID { "Expo" }, }, EaseOut = Input { Value = FuID { "Expo" }, }, Scale = Input { Value = 0.55, }, Offset = Input { Value = 1, }, }, },
-				Incoming = Transform { Inputs = { Center = Input { SourceOp = "IncomingPath", Source = "Value", }, Size = Input { SourceOp = "InSize", Source = "Value", }, Edges = Input { Value = 3, }, }, ViewInfo = OperatorInfo { Pos = { 0, 0 } }, },
+				Incoming = Transform { Inputs = { Center = Input { SourceOp = "IncomingPath", Source = "Value", }, Size = Input { SourceOp = "InSize", Source = "Value", }, Pivot = Input { Value = { 0.5, 0.5 }, }, Edges = Input { Value = 3, }, }, ViewInfo = OperatorInfo { Pos = { 0, 0 } }, },
 				IncomingPath = XYPath { ShowKeyPoints = false, DrawMode = "ModifyOnly", Inputs = {
 					X = Input { Value = 0.5, },
 					Y = Input { Value = 0.5, },

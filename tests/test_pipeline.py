@@ -16,13 +16,11 @@ from src.editor.director import dress, merge_runs, window
 from src.editor.flow import beam_plan
 from src.editor.judge import inspect_plan, repair
 from src.editor.edit import Clip, Shot
-from src.editor.handles import (best_handle_pair, card_from_samples, entry_points,
-                               live_end, snap_in)
+from src.editor.handles import card_from_samples, entry_points, live_end
 from src.editor import library
 from src.editor.embed import load_record
 from src.editor.library import summarize
-from src.editor.render import handles, overlap_offsets
-from src.editor.watch import handle_times, local_moments, parse_watch
+from src.editor.watch import local_moments, parse_watch
 from src.resolve.xml import export
 
 
@@ -486,21 +484,6 @@ class ProjectTest(unittest.TestCase):
         parsed = parse_watch('noise {"clips":[{"clip":2,"about":"a punch","moments":[]}]}')
         self.assertEqual(parsed[0]["clip"], 2)
 
-    def test_transition_handles_center_on_the_cut(self):
-        plan = [
-            {"start": 0, "end": 2, "transition": "cut", "excerpt": {"start": 0.4, "clip": 1}},
-            {"start": 2, "end": 4, "transition": "dissolve", "excerpt": {"start": 1.0, "clip": 2}},
-        ]
-        preroll, tail, fade = handles(plan)
-        self.assertGreater(preroll[1], 0)
-        self.assertEqual(fade[1], preroll[1] + tail[0])
-        self.assertEqual(preroll[1], tail[0])
-        lengths = [48, 48, 48]
-        many = [{"transition": "cut"}, {"transition": "whip_right"}, {"transition": "whip_left"}]
-        offsets, stream = overlap_offsets(lengths, [0, 3, 3], [3, 3, 0], many)
-        self.assertEqual(offsets, [None, 45, 93])
-        self.assertEqual(stream, sum(lengths))
-
 
 def fake_samples(seconds, kind="hold", fps=10):
     samples = []
@@ -543,17 +526,6 @@ class HandleCardTest(unittest.TestCase):
         self.assertTrue(chase["handles"])
         self.assertTrue(all(handle["t"] < live_end(fade, 4.0) + 0.05 for handle in fade["handles"]))
 
-    def test_mid_action_handles_beat_head_and_tail(self):
-        left = card_from_samples(fake_samples(3.0, "chase"), 3.0)
-        right = card_from_samples(fake_samples(3.0, "chase"), 3.0)
-        matched = best_handle_pair(left, right)
-        self.assertIsNotNone(matched)
-        score, outgoing, incoming = matched
-        self.assertLess(score, 20)
-        self.assertGreaterEqual(outgoing["mag"], 18)
-        self.assertGreaterEqual(incoming["mag"], 18)
-        self.assertNotEqual(outgoing["role"], "enter")
-
     def test_dead_tail_is_not_an_entry_or_out_point(self):
         card = card_from_samples(fake_samples(4.0, "fade"), 4.0)
         starts = entry_points(card, 0.0, 0.6, 4.0)
@@ -567,20 +539,11 @@ class HandleCardTest(unittest.TestCase):
             ],
         }, 0.0, 0.8, 4.0)
         self.assertTrue(any(abs(start - 1.6) < 0.05 for start in aligned))
-        snapped = snap_in(card, 3.7, 4.0, 0.4)
-        self.assertLess(snapped, live_end(card, 4.0))
-
-    def test_handle_times_prefer_cut_candidates(self):
-        card = card_from_samples(fake_samples(3.0, "chase"), 3.0)
-        times = handle_times(card, 3.0)
-        handle_set = {round(item["t"], 2) for item in card["handles"]}
-        self.assertGreaterEqual(len(times), 3)
-        self.assertTrue(any(any(abs(when - t) < 0.06 for t in handle_set) for when in times))
 
 
 class EmbeddingFlowTest(unittest.TestCase):
     def test_shared_tags_and_closer_frames_score_lower(self):
-        from src.editor.embed import cosine, mark_distinctive, select_handles, visual_cost
+        from src.editor.embed import cosine, join_similarity, mark_distinctive, select_handles
 
         self.assertAlmostEqual(cosine([1.0, 0.0], [1.0, 0.0]), 1.0)
         self.assertAlmostEqual(cosine([1.0, 0.0], [0.0, 1.0]), 0.0)
@@ -598,7 +561,10 @@ class EmbeddingFlowTest(unittest.TestCase):
             {"t": 0.4, "role": "enter", "vector": [0.98, 0.2]}]}
         far = {"distinctive": ["fire"], "vectors": [
             {"t": 0.4, "role": "enter", "vector": [0.0, 1.0]}]}
-        self.assertLess(visual_cost(left, close, 1.0, 0.4), visual_cost(left, far, 1.0, 0.4))
+        self.assertGreater(
+            join_similarity({"clip": 1, "start": 0.6, "dur": 0.4}, {"clip": 2, "start": 0.4, "dur": 0.4}, [left, close, far]),
+            join_similarity({"clip": 1, "start": 0.6, "dur": 0.4}, {"clip": 3, "start": 0.4, "dur": 0.4}, [left, close, far]),
+        )
         tracks = []
         for index, extra in enumerate(("smears", "smears", "fire", "ice"), 1):
             tracks.append({"clip": index, "tags": ["yutapon_cubes", "animated", extra, f"only{index}"]})
@@ -714,9 +680,6 @@ class FlowDressTest(unittest.TestCase):
                                  moving(2, dx=0, mag=1, contrast=10, cx=0.8, y=90)),
                        quiet, 0, 4, kicks=[], style="flow")
         self.assertEqual(stills[1]["transition"], "cut")
-        flashed = dress(shot_pair(moving(1), moving(2)), self.beats, 0, 4, kicks=self.kicks,
-                        style="flow", flow=[{"from": 1, "to": 2, "bridge": "flash"}])
-        self.assertEqual(flashed[1]["transition"], "flash")
 
     def test_settle_keeps_beam_shots_and_clamps_bounds(self):
         from src.editor.director import settle
@@ -932,53 +895,6 @@ class OptimizationTest(unittest.TestCase):
                 left.get("phase") or "", right.get("phase") or "",
             )
             self.assertAlmostEqual(right["flow"], round(expected, 1), places=1)
-
-    def test_render_cluster_ranges_and_join_commands(self):
-        from src.editor import render as render_mod
-
-        plan = [
-            {"transition": "cut"},
-            {"transition": "match"},
-            {"transition": "whip_right"},
-            {"transition": "cut"},
-            {"transition": "dissolve"},
-            {"transition": "flash"},
-        ]
-        offsets = [None, None, 45, None, 93, 120]
-        self.assertEqual(render_mod.cluster_ranges(plan, offsets), [[0], [1, 2], [3, 4, 5]])
-
-        calls = []
-
-        def fake_run(args, timeout=600):
-            calls.append(list(args))
-
-        with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
-            folder = Path(tmp)
-            parts = [folder / f"s{i}.mp4" for i in range(3)]
-            for p in parts:
-                p.write_bytes(b"mp4")
-            dest = folder / "picture.mp4"
-            hard_plan = [{"transition": "cut"}, {"transition": "match"}, {"transition": "cut"}]
-            with patch.object(render_mod, "run", side_effect=fake_run):
-                render_mod.join(parts, hard_plan, [24, 24, 24], [0, 0, 0], [0, 0, 0], dest, 72,
-                                look="ember", already_graded=True)
-            # Hard cuts only must execute exactly 1 concat -c copy call with zero re-encoding.
-            self.assertEqual(len(calls), 1)
-            self.assertIn("concat", calls[0])
-            self.assertIn("copy", calls[0])
-            self.assertNotIn("libx264", calls[0])
-            self.assertFalse((folder / "_concat.txt").exists())
-
-            calls.clear()
-            mixed_plan = [{"transition": "cut"}, {"transition": "whip_right"}, {"transition": "cut"}]
-            with patch.object(render_mod, "run", side_effect=fake_run):
-                render_mod.join(parts, mixed_plan, [24, 24, 24], [0, 2, 0], [2, 0, 0], dest, 72,
-                                look="ember", already_graded=True)
-            # 1 localized 2-shot xfade cluster + 1 concat -c copy = 2 calls total (not O(N^2)).
-            self.assertEqual(len(calls), 2)
-            self.assertIn("xfade=transition=fade", " ".join(calls[0]))
-            self.assertIn("concat", calls[1])
-            self.assertIn("copy", calls[1])
 
     def test_complete_shot_body_skips_reencode(self):
         from src.editor import render as render_mod
@@ -1375,14 +1291,6 @@ class BeatTimingPacingTest(unittest.TestCase):
         short = segment_phrases(beats, 0.0, 4.0, kicks, downs)
         self.assertEqual(len(short), 1)
         self.assertEqual(short[0]["mode"], "action")
-
-    def test_scale_speed_preset_preserves_exact_average_rate(self):
-        from src.editor.looks import scale_speed_preset, speed_average_rate, speed_source_seconds
-
-        for preset, target in (("ramp_out", 1.22), ("beat_burst", 1.15), ("ramp_inout", 1.28), ("normal", 0.90)):
-            spec = scale_speed_preset(preset, target)
-            self.assertAlmostEqual(speed_average_rate(spec), target, places=2)
-            self.assertAlmostEqual(speed_source_seconds(spec, 2.5), 2.5 * target, places=2)
 
     def test_elastic_beat_snapping_and_phrase_pacing_end_to_end(self):
         from src.editor.director import cut_record, settle
@@ -2263,7 +2171,7 @@ class TransitionPhysicsTest(unittest.TestCase):
 
     def test_all_53_resolve_setting_presets_balanced(self):
         preset_files = sorted((ROOT / "resolve_presets").rglob("*.setting"))
-        self.assertEqual(len(preset_files), 55, f"Expected 55 .setting presets, found {len(preset_files)}")
+        self.assertEqual(len(preset_files), 57, f"Expected 57 .setting presets, found {len(preset_files)}")
         for path in preset_files:
             text = path.read_text(encoding="utf-8")
             self.assertIn("GroupOperator", text, path.name)
@@ -2289,7 +2197,7 @@ class MultiLayerCompositorTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             comp.validate_frame_conservation(20, 20, 25)
 
-        self.assertEqual(len(comp.COMPOSITE_KINDS), 5)
+        self.assertEqual(len(comp.COMPOSITE_KINDS), 7)
         for kind in comp.COMPOSITE_KINDS:
             norm = comp.normalize_composite({"kind": kind, "anchor_xy": [0.4, 0.6]})
             self.assertTrue(comp.is_valid_composite(norm), kind)
@@ -2599,6 +2507,2700 @@ class ReviewFixRegressionTest(unittest.TestCase):
                 luma[y * width + x] = 8
         metrics = _portal_metrics(luma, width, height)
         self.assertLess(metrics["dk_in"], 0.025)
+
+    def test_review_joins_uses_flow_pair_cost_and_match_cut_score(self):
+        from src.editor import director as director_mod
+        from src.editor.flow import match_cut_score, pair_cost
+
+        tracks = [fake_track(1, 4.0), fake_track(2, 4.0)]
+        clips = [
+            Clip(Path("a.mp4"), 96, 24.0, 1920, 1080),
+            Clip(Path("b.mp4"), 96, 24.0, 1920, 1080),
+        ]
+        plan = [
+            {"excerpt": window(tracks[0], 0.4, 1.5), "start": 0.0, "end": 1.5, "transition": "cut"},
+            {"excerpt": window(tracks[1], 0.5, 1.5), "start": 1.5, "end": 3.0, "transition": "match"},
+        ]
+        expected_score = pair_cost(
+            tracks[0], 1.9, tracks[1], 0.5,
+            out_phase="", in_phase="", left_seg=plan[0]["excerpt"], right_seg=plan[1]["excerpt"],
+        )
+        expected_match = match_cut_score(
+            tracks[0], 1.9, tracks[1], 0.5,
+            left_seg=plan[0]["excerpt"], right_seg=plan[1]["excerpt"],
+        )
+        with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
+            with patch.object(director_mod, "still"):
+                notes_with = director_mod.review_joins("ffmpeg", clips, plan, Path(tmp) / "j1", tracks)
+                notes_no = director_mod.review_joins("ffmpeg", clips, plan, Path(tmp) / "j2", None)
+        self.assertEqual(len(notes_with), 1)
+        self.assertAlmostEqual(notes_with[0]["score"], round(expected_score, 1), places=1)
+        self.assertAlmostEqual(notes_with[0]["match_cut_score"], round(expected_match, 3), places=3)
+        self.assertEqual(len(notes_no), 1)
+        self.assertIn("score", notes_no[0])
+        self.assertIn("match_cut_score", notes_no[0])
+
+
+def make_272715_samples(seconds=62.0, fps=10):
+    """Build a synthetic 62 s schema-10 sample stream mirroring 272715.mp4.
+
+    - 0-11 s: bright red flashing/shaking close-up (blob=0.95, contrast=82,
+      high raw mag=140, pinned centroid (0.50, 0.45), low camera travel, high sad oscillation).
+    - 32-44 s: dark low-key architectural action (y=38, coherent camera dive +
+      moving glowing orb, mag=20, strong cam.dx/cam.dy/cam.zoom and moving act_cx/act_cy).
+    - 56-61 s: downward camera dive + cube explosion (cam.dy, mag=35, coherent travel).
+    """
+    count = max(10, int(round(seconds * fps)))
+    samples = []
+    empty_grid = [[0, 0, 0, 0] for _ in range(12)]
+    empty_eoh = [0.125] * 8
+    for i in range(count):
+        t = round(i / fps, 2)
+        if t < 11.0:
+            # Bright red flashing/shaking close-up with oscillating luma & sad, pinned centroid.
+            flash = (i % 2 == 0)
+            y_val = 192 if flash else 148
+            sad_val = 26.0 if flash else 14.0
+            dx_osc = 1 if flash else -1
+            look = {
+                "r": 215, "g": 54, "b": 48, "y": y_val,
+                "cx": 0.50, "cy": 0.45, "contrast": 82.0,
+                "blob": 0.95, "fill": 0.88,
+                "fg_cx": 0.50, "fg_cy": 0.45, "fg_fill": 0.86,
+                "bg_r": 120, "bg_g": 30, "bg_b": 28,
+                "act_fill": 0.60, "act_cx": 0.50, "act_cy": 0.45,
+                "fg_grid": [[80, 80, 80, 80] for _ in range(12)],
+                "eoh": list(empty_eoh),
+                "dk_in": 0.0, "dk_all": 0.0, "dk_bdr": 0.0,
+                "dk_cx": 0.5, "dk_cy": 0.5, "br_all": 0.12,
+            }
+            move = {"dx": dx_osc, "dy": 0, "mag": 140.0, "sad": sad_val}
+            camera = {"dx": 0, "dy": 0, "mag": 0.0, "zoom": 0.0, "roll": 0.0}
+            subject = {"dx": dx_osc, "dy": 0, "mag": 1.0}
+        elif 32.0 <= t < 44.0:
+            # Dark low-key architectural action: sweeping camera dive + moving glowing orb.
+            u = (t - 32.0) / 12.0
+            orb_x = round(0.22 + 0.58 * u, 3)
+            orb_y = round(0.70 - 0.45 * u, 3)
+            look = {
+                "r": 34, "g": 38, "b": 46, "y": 38,
+                "cx": orb_x, "cy": orb_y, "contrast": 36.0,
+                "blob": 0.18, "fill": 0.16,
+                "fg_cx": orb_x, "fg_cy": orb_y, "fg_fill": 0.14,
+                "bg_r": 26, "bg_g": 28, "bg_b": 34,
+                "act_fill": 0.12, "act_cx": orb_x, "act_cy": orb_y,
+                "fg_grid": [list(c) for c in empty_grid],
+                "eoh": [0.05, 0.25, 0.20, 0.10, 0.05, 0.15, 0.10, 0.10],
+                "dk_in": 0.42, "dk_all": 0.65, "dk_bdr": 0.55,
+                "dk_cx": 0.48, "dk_cy": 0.52, "br_all": 0.06,
+            }
+            move = {"dx": 4, "dy": 3, "mag": 20.0, "sad": 4.0}
+            camera = {"dx": 4, "dy": 3, "mag": 5.0, "zoom": 1.85, "roll": 0.65}
+            subject = {"dx": 5, "dy": -4, "mag": 6.4}
+        elif 56.0 <= t < 61.0:
+            # Downward camera dive + Yutapon cube explosion.
+            u = (t - 56.0) / 5.0
+            cube_x = round(0.35 + 0.30 * u, 3)
+            cube_y = round(0.25 + 0.55 * u, 3)
+            look = {
+                "r": 92, "g": 88, "b": 82, "y": 86,
+                "cx": cube_x, "cy": cube_y, "contrast": 58.0,
+                "blob": 0.40, "fill": 0.38,
+                "fg_cx": cube_x, "fg_cy": cube_y, "fg_fill": 0.34,
+                "bg_r": 44, "bg_g": 42, "bg_b": 40,
+                "act_fill": 0.30, "act_cx": cube_x, "act_cy": cube_y,
+                "fg_grid": [list(c) for c in empty_grid],
+                "eoh": [0.10, 0.15, 0.25, 0.15, 0.10, 0.10, 0.10, 0.05],
+                "dk_in": 0.10, "dk_all": 0.22, "dk_bdr": 0.18,
+                "dk_cx": 0.50, "dk_cy": 0.50, "br_all": 0.15,
+            }
+            move = {"dx": 1, "dy": 6, "mag": 35.0, "sad": 5.5}
+            camera = {"dx": 1, "dy": 6, "mag": 6.08, "zoom": 2.20, "roll": 0.30}
+            subject = {"dx": 2, "dy": 5, "mag": 5.39}
+        else:
+            # Calm architectural/recovery connective shots.
+            look = {
+                "r": 58, "g": 60, "b": 66, "y": 58,
+                "cx": 0.50, "cy": 0.50, "contrast": 26.0,
+                "blob": 0.26, "fill": 0.24,
+                "fg_cx": 0.50, "fg_cy": 0.50, "fg_fill": 0.22,
+                "bg_r": 48, "bg_g": 50, "bg_b": 54,
+                "act_fill": 0.04, "act_cx": 0.50, "act_cy": 0.50,
+                "fg_grid": [list(c) for c in empty_grid],
+                "eoh": list(empty_eoh),
+                "dk_in": 0.05, "dk_all": 0.15, "dk_bdr": 0.12,
+                "dk_cx": 0.50, "dk_cy": 0.50, "br_all": 0.02,
+            }
+            move = {"dx": 0, "dy": 0, "mag": 5.0, "sad": 2.0}
+            camera = {"dx": 0, "dy": 0, "mag": 0.0, "zoom": 0.0, "roll": 0.0}
+            subject = {"dx": 0, "dy": 0, "mag": 0.0}
+        samples.append({
+            "t": t,
+            "hold": False,
+            "look": look,
+            "move": move,
+            "camera": camera,
+            "subject": subject,
+        })
+    return samples
+
+
+def make_272715_track(clip_id=1, seconds=62.0, fps=10):
+    """Build a reusable track dict with card from ``make_272715_samples``."""
+    samples = make_272715_samples(seconds=seconds, fps=fps)
+    return {
+        "clip": clip_id,
+        "seconds": float(seconds),
+        "samples": samples,
+        "path": Path("272715.mp4"),
+        "card": card_from_samples(samples, seconds),
+    }
+
+
+class FlowDiagnostic272715Test(unittest.TestCase):
+    def test_fixture_builds_valid_samples_and_runs_highlight_and_local_moments(self):
+        from src.editor.handles import highlight_segments
+
+        seconds = 62.0
+        track = make_272715_track(seconds=seconds)
+        samples = track["samples"]
+        self.assertEqual(len(samples), 620)
+        self.assertEqual(samples[0]["t"], 0.0)
+        self.assertGreater(samples[-1]["t"], 61.5)
+
+        # Verify distinct diagnostic regimes in the fixture.
+        early = [s for s in samples if s["t"] < 11.0]
+        arch = [s for s in samples if 32.0 <= s["t"] < 44.0]
+        dive = [s for s in samples if 56.0 <= s["t"] < 61.0]
+        self.assertEqual(early[0]["look"]["blob"], 0.95)
+        self.assertEqual(early[0]["move"]["mag"], 140.0)
+        self.assertEqual(arch[0]["look"]["y"], 38)
+        self.assertGreater(arch[0]["camera"]["zoom"], 1.5)
+        self.assertGreater(abs(arch[-1]["look"]["act_cx"] - arch[0]["look"]["act_cx"]), 0.4)
+        self.assertEqual(dive[0]["camera"]["dy"], 6)
+        self.assertEqual(dive[0]["move"]["mag"], 35.0)
+
+        # Smoke-test handles.highlight_segments and watch.local_moments without error.
+        segs = highlight_segments(samples, seconds, card=track["card"])
+        self.assertTrue(segs)
+        for seg in segs:
+            self.assertGreaterEqual(seg["in"], 0.0)
+            self.assertGreater(seg["out"], seg["in"])
+            self.assertLessEqual(seg["out"], seconds + 0.05)
+
+        moments = local_moments(track)
+        self.assertTrue(moments)
+        for moment in moments:
+            self.assertGreaterEqual(moment["t"], 0.0)
+            self.assertGreater(moment["end"], moment["t"])
+            self.assertGreaterEqual(moment["apex_t"], moment["t"])
+            self.assertLessEqual(moment["apex_t"], moment["end"])
+
+    def test_arch_and_dive_outrank_screaming_closeup_in_highlights_and_local_moments(self):
+        from src.editor.handles import (
+            classify_span,
+            expressive_salience,
+            frame_salience,
+            highlight_segments,
+            story_segments,
+        )
+
+        seconds = 62.31
+        track = make_272715_track(seconds=seconds)
+        samples = track["samples"]
+
+        sal = frame_salience(samples)
+        exp = expressive_salience(samples)
+        early_sal = [x for x in sal if x["t"] < 10.5]
+        arch_sal = [x for x in sal if 32.5 <= x["t"] < 43.5]
+        dive_sal = [x for x in sal if 56.5 <= x["t"] < 60.5]
+        self.assertTrue(all(x["in_place_jitter"] for x in early_sal))
+        self.assertFalse(any(x["in_place_jitter"] for x in arch_sal + dive_sal))
+        self.assertGreater(sum(x["coherent_travel"] for x in arch_sal) / len(arch_sal), 0.7)
+        # Expressive salience stays intact on close-up emotional/dramatic frames.
+        self.assertGreater(sum(x["score"] for x in exp if x["t"] < 10.5) / len(early_sal), 0.7)
+
+        # Dark architectural moving shot must not be misclassified as a hold.
+        dark_arch_samples = [{
+            "t": round(i * 0.1, 2),
+            "hold": False,
+            "look": {"y": 32.0, "contrast": 28.0, "cx": 0.4 + 0.02 * i, "cy": 0.5, "blob": 0.18},
+            "move": {"dx": 2, "dy": 1, "mag": 11.0, "sad": 2.5},
+            "camera": {"dx": 2, "dy": 1, "mag": 2.24, "zoom": 1.4, "roll": 0.4},
+            "subject": {"dx": 0, "dy": 0, "mag": 0.0},
+        } for i in range(15)]
+        tech, _, _, _ = classify_span(dark_arch_samples)
+        self.assertNotIn(tech, {"hold", "reaction", "dead"})
+
+        segs = highlight_segments(samples, seconds, card=track["card"])
+        self.assertTrue(segs)
+        self.assertTrue(all("in_place_jitter" in s and "coherent_travel" in s for s in segs))
+        arch_segs = [s for s in segs if 31.5 <= s["in"] and s["out"] <= 44.5]
+        dive_segs = [s for s in segs if 55.5 <= s["in"] and s["out"] <= 61.5]
+        early_segs = [s for s in segs if s["out"] <= 11.5]
+        self.assertTrue(arch_segs, f"Expected 32-44s segments in {segs}")
+        self.assertTrue(dive_segs, f"Expected 56-61s segments in {segs}")
+        best_early_q = max((s["quality"] for s in early_segs), default=0.0)
+        self.assertGreater(max(s["quality"] for s in arch_segs), best_early_q)
+        self.assertGreater(max(s["quality"] for s in dive_segs), best_early_q)
+
+        # story_segments also carries the new motion metadata.
+        story_segs = story_segments(samples, seconds, card=track["card"])
+        self.assertTrue(all("in_place_jitter" in s and "coherent_travel" in s for s in story_segs))
+
+        # local_moments covers [0..62.31s] evenly with zero >10s collapsed tail blobs.
+        moments = local_moments(track)
+        self.assertGreaterEqual(len(moments), 12)
+        self.assertLessEqual(len(moments), 32)
+        self.assertLessEqual(moments[0]["t"], 0.1)
+        self.assertGreaterEqual(moments[-1]["end"], 62.0)
+        self.assertTrue(all((m["end"] - m["t"]) <= 10.0 for m in moments), moments)
+        arch_m = [m for m in moments if 31.0 <= m["t"] and m["end"] <= 45.5]
+        dive_m = [m for m in moments if 55.5 <= m["t"] and m["end"] <= 61.5]
+        early_m = [m for m in moments if m["end"] <= 11.5]
+        self.assertTrue(arch_m and dive_m and early_m)
+        self.assertGreater(max(m["importance"] for m in arch_m), max(m["importance"] for m in early_m))
+        self.assertGreater(max(m["importance"] for m in dive_m), max(m["importance"] for m in early_m))
+        self.assertGreater(max(m["intensity"] for m in arch_m), max(m["intensity"] for m in early_m))
+        self.assertGreater(max(m["intensity"] for m in dive_m), max(m["intensity"] for m in early_m))
+
+    def test_watch_clips_upgrades_local_cache_and_refreshes_collapsed_long_stories(self):
+        from src.editor import watch as watch_mod
+        from src.editor.edit import Clip
+        from src.editor.grok import watch_prompt
+
+        seconds = 62.31
+        track = make_272715_track(seconds=seconds)
+        with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
+            work = Path(tmp)
+            clip_path = work / "272715.mp4"
+            clip_path.write_bytes(b"mp4-272715")
+            clip = Clip(clip_path, 1280, 720, int(round(seconds * 24)), 24)
+            track["path"] = clip_path
+
+            cache_dir = work / "cache" / "c272715"
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            collapsed_story = {
+                "schema": 3,
+                "size": clip_path.stat().st_size,
+                "source": "local",
+                "about": "",
+                "cast": "",
+                "moments": [
+                    {"id": "m1", "t": 0.0, "end": 5.0, "apex_t": 2.5, "action": "yelling",
+                     "mood": "dramatic", "tags": ["close_up"], "role": "payoff",
+                     "importance": 0.95, "intensity": 0.95},
+                    {"id": "m2", "t": 5.0, "end": 62.31, "apex_t": 13.3, "action": "payoff, holding",
+                     "mood": "calm", "tags": ["scene"], "role": "payoff",
+                     "importance": 0.60, "intensity": 0.20},
+                ],
+            }
+            (cache_dir / "story.json").write_text(json.dumps(collapsed_story), encoding="utf-8")
+
+            with (patch.object(watch_mod, "DEFAULT", work / "cache"),
+                  patch.object(watch_mod, "lookup", return_value={"id": "c272715"})):
+                # 1. Even without Vision (`see=None`), collapsed local story on >25s clip auto-refreshes.
+                offline_stories = watch_mod.watch_clips(None, [clip], [track], work / "w1", see=None)
+                self.assertEqual(len(offline_stories), 1)
+                refreshed = offline_stories[0]["moments"]
+                self.assertGreaterEqual(len(refreshed), 12)
+                self.assertTrue(all((m["end"] - m["t"]) <= 10.0 for m in refreshed))
+
+                # 2. Re-seed a non-collapsed local story and verify `see` upgrades it to Vision.
+                (cache_dir / "story.json").write_text(json.dumps({
+                    "schema": 3,
+                    "size": clip_path.stat().st_size,
+                    "source": "local",
+                    "about": "local",
+                    "cast": "",
+                    "moments": refreshed,
+                }), encoding="utf-8")
+
+                seen_batches = []
+
+                def fake_sheet(_tool, _clip, dest, stamps=None):
+                    dest = Path(dest)
+                    dest.mkdir(parents=True, exist_ok=True)
+                    sheet = dest / "sheet.jpg"
+                    sheet.write_bytes(b"jpg")
+                    return sheet, list(stamps or [])
+
+                def fake_see(images, labels):
+                    seen_batches.append((len(images), labels))
+                    moments = [{
+                        "from_idx": f["idx"],
+                        "to_idx": f["idx"],
+                        "t": f["shot_start"],
+                        "end": f["shot_end"],
+                        "apex_t": f["t"],
+                        "action": "glowing orb & building sweep",
+                        "mood": "energetic",
+                        "tags": ["dynamic_camera", "energy_orb"],
+                        "role": "climax",
+                        "importance": 0.92,
+                        "intensity": 0.90,
+                    } for f in labels[0]["frames"][:2]]
+                    return json.dumps({"clips": [{
+                        "clip": labels[0]["clip"],
+                        "part": labels[0]["part"],
+                        "about": "sakuga orbs and cubes",
+                        "cast": "mob",
+                        "moments": moments,
+                    }]})
+
+                with patch.object(watch_mod, "sheet_for", side_effect=fake_sheet):
+                    upgraded = watch_mod.watch_clips("ffmpeg", [clip], [track], work / "w2", see=fake_see)
+                self.assertTrue(seen_batches)
+                self.assertEqual(upgraded[0]["source"], "vision")
+                saved = json.loads((cache_dir / "story.json").read_text(encoding="utf-8"))
+                self.assertEqual(saved["source"], "vision")
+
+        # Verify moment_stamps scales up to 48 tiles (3 sheets) on >55s multi-cut clips.
+        many_cut_samples = []
+        for idx in range(620):
+            t = round(idx / 10.0, 2)
+            scene = idx // 10
+            luma_v = 45.0 if scene % 2 == 0 else 155.0
+            many_cut_samples.append({
+                "t": t, "hold": False,
+                "look": {"r": luma_v, "g": 80.0, "b": 110.0, "y": luma_v,
+                         "cx": 0.5, "cy": 0.5, "contrast": 42.0, "blob": 0.30, "fg_fill": 0.30},
+                "move": {"dx": 3 if scene % 2 == 0 else 0, "dy": 0,
+                         "mag": 24.0 if scene % 2 == 0 else 3.0, "sad": 4.0},
+                "camera": {"dx": 2 if scene % 2 == 0 else 0, "dy": 0,
+                           "mag": 2.0 if scene % 2 == 0 else 0.0, "zoom": 0.0, "roll": 0.0},
+                "subject": {"dx": 2 if scene % 2 == 0 else 0, "dy": 0,
+                            "mag": 2.0 if scene % 2 == 0 else 0.0},
+            })
+        stamps = watch_mod.moment_stamps({"clip": 9, "seconds": 62.0, "samples": many_cut_samples})
+        self.assertGreater(len(stamps), 32)
+        self.assertLessEqual(len(stamps), 48)
+
+        # Verify grok.watch_prompt includes phase-1 reaction and sakuga tags/instructions.
+        prompt_text = json.dumps(watch_prompt([{"clip": 1, "frames": []}]))
+        for tag in ("screaming_reaction", "talking_head", "dynamic_camera", "energy_orb", "debris_cubes", "sakuga_burst"):
+            self.assertIn(tag, prompt_text)
+
+    def test_schema10_fallback_loading_and_dark_glow_tracking(self):
+        from src.editor import director as dir_mod, handles as h_mod
+        from src.editor.eye import SCALE_H, SCALE_W, glow_metrics
+
+        self.assertEqual(h_mod.MOTION_SCHEMA, 11)
+
+        # Synthetic 64x36 dark interior (y ~ 30) with bright orange orb at (0.75, 0.25).
+        raw = bytearray([24, 28, 36] * (SCALE_W * SCALE_H))
+        for y in range(6, 12):
+            for x in range(44, 52):
+                p = (y * SCALE_W + x) * 3
+                raw[p], raw[p + 1], raw[p + 2] = 240, 140, 30
+        glow = glow_metrics(bytes(raw), width=SCALE_W, height=SCALE_H)
+        self.assertGreater(glow["br_area"], 0.01)
+        self.assertGreater(glow["br_cx"], 0.65)
+        self.assertLess(glow["br_cy"], 0.35)
+        self.assertEqual(glow["br_hue"], 1)
+
+        # Cached schema-10 motion.json loads cleanly with synthesized schema-11 fallbacks.
+        with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
+            base = Path(tmp)
+            clip = base / "schema10.mp4"
+            clip.write_bytes(b"schema10-bytes")
+            cache_dir = base / "cache" / "id10"
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            schema10_samples = [
+                {
+                    "t": 0.0, "hold": False,
+                    "look": {
+                        "y": 38.0, "cx": 0.42, "cy": 0.60, "contrast": 32.0,
+                        "r": 36.0, "g": 38.0, "b": 44.0, "fill": 0.16,
+                        "fg_cx": 0.42, "fg_cy": 0.60, "fg_fill": 0.14,
+                        "bg_r": 28.0, "bg_g": 30.0, "bg_b": 36.0,
+                        "act_fill": 0.12, "act_cx": 0.42, "act_cy": 0.60,
+                        "blob": 0.18, "dk_in": 0.3, "dk_all": 0.5, "dk_bdr": 0.4,
+                        "dk_cx": 0.5, "dk_cy": 0.5, "br_all": 0.05,
+                        "fg_grid": [[0, 0, 0, 0] for _ in range(12)],
+                        "eoh": [0.125] * 8,
+                    },
+                    "move": {"dx": 3, "dy": 2, "mag": 22.0, "sad": 4.0},
+                    "camera": {"dx": 3, "dy": 2, "mag": 3.61, "sad": 4.0, "zoom": 1.2, "roll": 0.4},
+                    "subject": {"dx": 3, "dy": -1, "mag": 3.16, "sad": 0.0},
+                },
+                {
+                    "t": 0.1, "hold": False,
+                    "look": {
+                        "y": 38.0, "cx": 0.48, "cy": 0.54, "contrast": 32.0,
+                        "r": 36.0, "g": 38.0, "b": 44.0, "fill": 0.16,
+                        "fg_cx": 0.48, "fg_cy": 0.54, "fg_fill": 0.14,
+                        "bg_r": 28.0, "bg_g": 30.0, "bg_b": 36.0,
+                        "act_fill": 0.12, "act_cx": 0.48, "act_cy": 0.54,
+                        "blob": 0.18, "dk_in": 0.3, "dk_all": 0.5, "dk_bdr": 0.4,
+                        "dk_cx": 0.5, "dk_cy": 0.5, "br_all": 0.05,
+                        "fg_grid": [[0, 0, 0, 0] for _ in range(12)],
+                        "eoh": [0.125] * 8,
+                    },
+                    "move": {"dx": 3, "dy": 2, "mag": 22.0, "sad": 4.0},
+                    "camera": {"dx": 3, "dy": 2, "mag": 3.61, "sad": 4.0, "zoom": 1.2, "roll": 0.4},
+                    "subject": {"dx": 3, "dy": -1, "mag": 3.16, "sad": 0.0},
+                },
+            ]
+            (cache_dir / "motion.json").write_text(json.dumps({
+                "schema": 10,
+                "size": clip.stat().st_size,
+                "samples": schema10_samples,
+            }), encoding="utf-8")
+
+            with (patch.object(h_mod, "DEFAULT", base / "cache"),
+                  patch.object(h_mod, "lookup", return_value={"id": "id10"}),
+                  patch.object(dir_mod, "DEFAULT", base / "cache"),
+                  patch.object(dir_mod, "lookup", return_value={"id": "id10"})):
+                loaded = h_mod.load_features(clip)
+                self.assertIsNotNone(loaded)
+                self.assertEqual(len(loaded), 2)
+                for sample in loaded:
+                    self.assertIn("rel_mag", sample["move"])
+                    self.assertIn("coherence", sample["move"])
+                    for key in ("br_cx", "br_cy", "br_area", "br_hue"):
+                        self.assertIn(key, sample["look"])
+                self.assertGreater(loaded[1]["move"]["rel_mag"], 0.4)
+                self.assertGreater(loaded[1]["move"]["coherence"], 0.7)
+                self.assertIsNotNone(dir_mod.load_motion(clip))
+
+
+class Phase2LinkDiscoveryTest(unittest.TestCase):
+    def test_extract_link_units_full_coverage_and_signatures_on_272715(self):
+        from src.editor.handles import extract_link_units
+
+        seconds = 62.0
+        track = make_272715_track(seconds=seconds)
+        samples = track["samples"]
+        moments = [
+            {
+                "id": "m_orb", "t": 33.0, "end": 42.0, "apex_t": 37.5,
+                "action": "glowing orb sweep", "motifs": ["energy_orb"], "tags": ["dynamic_camera"],
+            },
+            {
+                "id": "m_hud", "t": 46.0, "end": 48.0,
+                "action": "status overlay", "motifs": ["hud_screen"], "tags": ["dialogue"],
+            },
+        ]
+        units = extract_link_units(samples, seconds, card=track["card"], moments=moments)
+        self.assertGreater(len(units), 12)
+
+        # Full timeline coverage from early footage to late footage (0..62 s).
+        self.assertLessEqual(units[0]["in"], 0.2)
+        self.assertGreaterEqual(units[-1]["out"], 61.0)
+        arch_units = [u for u in units if 32.0 <= u["in"] and u["out"] <= 44.05]
+        dive_units = [u for u in units if 56.0 <= u["in"] and u["out"] <= 61.05]
+        early_units = [u for u in units if u["out"] <= 11.05]
+        self.assertTrue(arch_units, "Expected atomic units in 32-44 s")
+        self.assertTrue(dive_units, "Expected atomic units in 56-61 s")
+        self.assertTrue(early_units, "Expected atomic units in 0-11 s")
+
+        self.assertGreater(
+            max(u["action_salience"] for u in arch_units),
+            max(u["action_salience"] for u in early_units),
+        )
+        self.assertGreater(
+            max(u["action_salience"] for u in dive_units),
+            max(u["action_salience"] for u in early_units),
+        )
+
+        allowed_types = {
+            "sakuga_camera", "projectile_orb", "melee_clash",
+            "chase_run", "impact_burst", "closeup_motif", "reaction_hold",
+        }
+        sig_keys = {
+            "dx", "dy", "mag", "rel_mag", "camera", "fg", "fg_grid", "eoh",
+            "glow", "border_fg_ratio", "motifs", "y", "contrast", "t",
+        }
+        ids = []
+        for u in units:
+            ids.append(u["id"])
+            dur = u["core_out"] - u["core_in"]
+            self.assertGreaterEqual(dur, 0.50 - 1e-6)
+            self.assertLessEqual(dur, 3.20 + 1e-6)
+            self.assertLessEqual(u["core_in"], u["apex"] + 1e-6)
+            self.assertLessEqual(u["apex"], u["core_out"] + 1e-6)
+            s0, s1 = u["shot_bounds"]
+            in_lo, in_hi = u["in_window"]
+            out_lo, out_hi = u["out_window"]
+            self.assertLessEqual(s0, in_lo + 1e-6)
+            self.assertLessEqual(in_lo, u["in"] + 1e-6)
+            self.assertLessEqual(u["in"], in_hi + 1e-6)
+            self.assertLess(in_hi, out_lo)
+            self.assertLessEqual(out_lo, u["out"] + 1e-6)
+            self.assertLessEqual(u["out"], out_hi + 1e-6)
+            self.assertLessEqual(out_hi, s1 + 1e-6)
+            self.assertIn(u["action_type"], allowed_types)
+            self.assertIsInstance(u["can_hflip"], bool)
+            self.assertIsInstance(u["can_reverse"], bool)
+            for sig_name in ("enter_sig", "exit_sig"):
+                sig = u[sig_name]
+                self.assertTrue(sig_keys.issubset(sig.keys()), f"Missing keys in {sig_name}: {sig.keys()}")
+                self.assertTrue({"dx", "dy", "zoom", "roll"}.issubset(sig["camera"].keys()))
+                self.assertTrue({"cx", "cy", "blob"}.issubset(sig["fg"].keys()))
+                self.assertTrue({"br_cx", "br_cy", "br_area", "br_hue"}.issubset(sig["glow"].keys()))
+                self.assertGreaterEqual(sig["border_fg_ratio"], 0.0)
+                self.assertLessEqual(sig["border_fg_ratio"], 1.0)
+
+        self.assertEqual(len(ids), len(set(ids)))
+        self.assertTrue(all(u["action_type"] == "reaction_hold" and not u["can_reverse"] for u in early_units))
+        self.assertTrue(any(u["can_reverse"] and u["can_hflip"] for u in arch_units))
+        hud_units = [u for u in units if "hud_screen" in u["enter_sig"]["motifs"]]
+        self.assertTrue(hud_units)
+        self.assertTrue(all(not u["can_hflip"] and not u["can_reverse"] for u in hud_units))
+
+    def test_dense_embed_schema3_hflip_shot_bounds_and_schema2_fallback(self):
+        from src.editor import embed as embed_mod
+
+        self.assertEqual(embed_mod.EMBED_SCHEMA, 3)
+
+        # 1. select_handles scales past 8 on a 60 s clip (both with samples and card fallback).
+        track = make_272715_track(seconds=60.0)
+        unit_handles = embed_mod.select_handles(track["card"], samples=track["samples"], seconds=60.0)
+        self.assertGreater(len(unit_handles), 8)
+        self.assertLessEqual(len(unit_handles), 30)
+
+        many_card_handles = [
+            {"t": round(i * 1.4, 2), "role": "enter" if i % 2 == 0 else "exit"}
+            for i in range(40)
+        ]
+        card_handles = embed_mod.select_handles({"seconds": 60.0, "dead": [], "handles": many_card_handles})
+        self.assertEqual(len(card_handles), 30)
+
+        # 2. nearest_fg_vector: 0.45 s default slack, shot_bounds clamping, hflip, schema-2 fallback.
+        schema3_track = {
+            "vectors": [
+                {
+                    "t": 2.90, "role": "exit",
+                    "vector": [0.5, 0.5],
+                    "fg_vector": [1.0, 0.0],
+                    "fg_vector_hflip": [0.0, 1.0],
+                },
+                {
+                    "t": 3.15, "role": "enter",
+                    "vector": [0.2, 0.8],
+                    "fg_vector": [0.0, 0.5],
+                    "fg_vector_hflip": [0.8, 0.2],
+                },
+            ]
+        }
+        # Query at t=3.05: default slack=0.45 hits 3.15 globally, but shot_bounds=[0.0, 3.0] rejects 3.15!
+        self.assertEqual(
+            embed_mod.nearest_fg_vector(schema3_track, 3.05, shot_bounds=(0.0, 3.0)),
+            [1.0, 0.0],
+        )
+        self.assertEqual(
+            embed_mod.nearest_fg_vector(schema3_track, 3.05, shot_bounds=(0.0, 3.0), hflip=True),
+            [0.0, 1.0],
+        )
+        # Shot completely outside any vector returns None.
+        self.assertIsNone(
+            embed_mod.nearest_fg_vector(schema3_track, 3.05, shot_bounds=(4.0, 6.0)),
+        )
+        # Widened 0.45 s slack succeeds at 0.40 s distance (previously failed at 0.15 s).
+        self.assertEqual(
+            embed_mod.nearest_fg_vector(schema3_track, 2.50, shot_bounds=(0.0, 3.0)),
+            [1.0, 0.0],
+        )
+
+        # Schema-2 cache fallback: load_record accepts schema 2 and hflip=True falls back to fg_vector.
+        with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
+            base = Path(tmp)
+            clip2 = base / "s2.mp4"
+            clip2.write_bytes(mp4(854, 480, frames=48))
+            cache2 = base / "lib" / "id2"
+            cache2.mkdir(parents=True)
+            (cache2 / "embed.json").write_text(json.dumps({
+                "schema": 2,
+                "model": embed_mod.MODEL,
+                "source_size": clip2.stat().st_size,
+                "handles": [
+                    {"t": 0.4, "role": "enter", "vector": [0.7, 0.7], "fg_vector": [0.6, 0.8]},
+                ],
+            }), encoding="utf-8")
+
+            clip3 = base / "s3.mp4"
+            clip3.write_bytes(mp4(854, 480, frames=48, tag=2))
+            cache3 = base / "lib" / "id3"
+            cache3.mkdir(parents=True)
+            (cache3 / "embed.json").write_text(json.dumps({
+                "schema": 3,
+                "model": embed_mod.MODEL,
+                "source_size": clip3.stat().st_size,
+                "handles": [
+                    {
+                        "t": 0.4, "role": "enter",
+                        "vector": [0.7, 0.7], "fg_vector": [0.6, 0.8], "fg_vector_hflip": [0.8, 0.6],
+                    },
+                ],
+            }), encoding="utf-8")
+
+            def fake_lookup(p, _root=None):
+                return {"id": "id2"} if Path(p).name == "s2.mp4" else {"id": "id3"}
+
+            with patch.object(embed_mod.library, "DEFAULT", base / "lib"), \
+                    patch.object(embed_mod, "lookup", side_effect=fake_lookup), \
+                    patch.object(embed_mod.library, "lookup", side_effect=fake_lookup):
+                rec2 = embed_mod.load_record(clip2)
+                self.assertIsNotNone(rec2)
+                self.assertEqual(
+                    embed_mod.nearest_fg_vector(rec2, 0.5, hflip=True),
+                    [0.6, 0.8],
+                )
+                self.assertFalse(embed_mod.has_fresh_embedding(clip2, root=base / "lib"))
+                rec3 = embed_mod.load_record(clip3)
+                self.assertIsNotNone(rec3)
+                self.assertEqual(
+                    embed_mod.nearest_fg_vector(rec3, 0.5, hflip=True),
+                    [0.8, 0.6],
+                )
+                self.assertTrue(embed_mod.has_fresh_embedding(clip3, root=base / "lib"))
+
+    def test_build_link_graph_topk_sliding_refinement_and_speed(self):
+        import time
+        from src.editor.flow import build_link_graph
+        from src.editor.handles import extract_link_units
+
+        def make_sig(dx, dy, mag, cx=0.5, cy=0.5, blob=0.35, t=0.0):
+            return {
+                "dx": dx, "dy": dy, "mag": mag, "rel_mag": mag / 50.0,
+                "camera": {"dx": dx, "dy": dy, "zoom": 0.0, "roll": 0.0},
+                "fg": {"cx": cx, "cy": cy, "blob": blob},
+                "fg_grid": [[0, 0, 0, 0] for _ in range(12)],
+                "eoh": [0.125] * 8,
+                "glow": {"br_cx": 0.5, "br_cy": 0.5, "br_area": 0.0, "br_hue": 0},
+                "border_fg_ratio": 0.0,
+                "motifs": [],
+                "y": 70.0,
+                "contrast": 35.0,
+                "t": t,
+            }
+
+        # Boundary sliding test: at unit A out=1.80, motion goes UP-RIGHT (poor match to B's LEFT-DOWN
+        # or shifted framing), whereas at 2.00 (+0.20s inside out_window) A aligns cleanly with B!
+        unit_a = {
+            "id": "u0", "clip": 1,
+            "in": 0.4, "out": 1.8, "core_in": 0.4, "core_out": 1.8, "apex": 1.0,
+            "shot_bounds": [0.0, 2.5],
+            "in_window": [0.05, 0.75], "out_window": [1.45, 2.15],
+            "enter_sig": make_sig(4, 0, 18, t=0.4),
+            "exit_sig": make_sig(-2, 4, 14, cx=0.25, cy=0.75, blob=0.32, t=1.8),
+            "action_type": "melee_clash", "can_hflip": True, "can_reverse": True,
+        }
+        unit_b = {
+            "id": "u0", "clip": 2,
+            "in": 0.5, "out": 1.9, "core_in": 0.5, "core_out": 1.9, "apex": 1.1,
+            "shot_bounds": [0.0, 3.0],
+            "in_window": [0.15, 0.85], "out_window": [1.55, 2.25],
+            "enter_sig": make_sig(5, 0, 22, cx=0.60, cy=0.50, blob=0.35, t=0.5),
+            "exit_sig": make_sig(5, 0, 22, cx=0.60, cy=0.50, blob=0.35, t=1.9),
+            "action_type": "melee_clash", "can_hflip": True, "can_reverse": True,
+        }
+        unit_c = {
+            "id": "u0", "clip": 3,
+            "in": 0.5, "out": 1.9, "core_in": 0.5, "core_out": 1.9, "apex": 1.1,
+            "shot_bounds": [0.0, 3.0],
+            "in_window": [0.15, 0.85], "out_window": [1.55, 2.25],
+            "enter_sig": make_sig(-5, 0, 22, cx=0.10, cy=0.90, blob=0.80, t=0.5),
+            "exit_sig": make_sig(-5, 0, 22, cx=0.10, cy=0.90, blob=0.80, t=1.9),
+            "action_type": "reaction_hold", "can_hflip": True, "can_reverse": False,
+        }
+
+        track1_samples = [
+            {"t": 1.6, "hold": False, "look": {"y": 70, "cx": 0.25, "cy": 0.75, "blob": 0.32, "contrast": 35},
+             "move": {"dx": -2, "dy": 4, "mag": 14}, "subject": {"dx": -2, "dy": 4, "mag": 4}},
+            {"t": 1.8, "hold": False, "look": {"y": 70, "cx": 0.25, "cy": 0.75, "blob": 0.32, "contrast": 35},
+             "move": {"dx": -2, "dy": 4, "mag": 14}, "subject": {"dx": -2, "dy": 4, "mag": 4}},
+            {"t": 2.0, "hold": False, "look": {"y": 70, "cx": 0.60, "cy": 0.50, "blob": 0.35, "contrast": 35},
+             "move": {"dx": 5, "dy": 0, "mag": 22}, "subject": {"dx": 5, "dy": 0, "mag": 5}},
+        ]
+        track2_samples = [
+            {"t": 0.3, "hold": False, "look": {"y": 70, "cx": 0.60, "cy": 0.50, "blob": 0.35, "contrast": 35},
+             "move": {"dx": 5, "dy": 0, "mag": 22}, "subject": {"dx": 5, "dy": 0, "mag": 5}},
+            {"t": 0.5, "hold": False, "look": {"y": 70, "cx": 0.60, "cy": 0.50, "blob": 0.35, "contrast": 35},
+             "move": {"dx": 5, "dy": 0, "mag": 22}, "subject": {"dx": 5, "dy": 0, "mag": 5}},
+        ]
+        tracks = [
+            {"clip": 1, "seconds": 2.5, "samples": track1_samples},
+            {"clip": 2, "seconds": 3.0, "samples": track2_samples},
+            {"clip": 3, "seconds": 3.0, "samples": []},
+        ]
+
+        unslid = build_link_graph([unit_a, unit_b, unit_c], tracks=None, top_k=2)
+        slid = build_link_graph([unit_a, unit_b, unit_c], tracks=tracks, top_k=2)
+        edges = slid["1:u0"]
+        self.assertEqual(len(edges), 2)
+        self.assertEqual(edges[0]["target"], "2:u0")
+        self.assertLessEqual(edges[0]["cost"], edges[1]["cost"])
+        self.assertEqual(edges[0]["slide_out"], 2.0)
+        self.assertLess(edges[0]["cost"], unslid["1:u0"][0]["cost"] - 15.0)
+        for edge in edges:
+            self.assertTrue({"target", "cost", "link_kind", "match_score", "slide_out", "slide_in"}.issubset(edge.keys()))
+
+        # Benchmark on 25-clip pool (25 clips x 6 units = 150 units) -> strictly < 350 ms.
+        base_samples = make_272715_samples(seconds=12.0, fps=10)
+        base_units = extract_link_units(base_samples, 12.0)[:6]
+        pool_units = {}
+        pool_tracks = []
+        for cid in range(1, 26):
+            pool_units[cid] = [dict(u, clip=cid) for u in base_units]
+            pool_tracks.append({"clip": cid, "seconds": 12.0, "samples": base_samples})
+
+        t0 = time.perf_counter()
+        graph = build_link_graph(pool_units, tracks=pool_tracks, top_k=12)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        self.assertEqual(len(graph), sum(len(v) for v in pool_units.values()))
+        self.assertTrue(all(len(v) == 12 for v in graph.values()))
+        self.assertLess(elapsed_ms, 350.0, f"build_link_graph took {elapsed_ms:.1f} ms")
+
+
+class Phase3TransformsTest(unittest.TestCase):
+    def _make_sig(self, dx=0.0, dy=0.0, mag=0.0, cx=0.5, cy=0.5, blob=0.35,
+                  cam_dx=0.0, cam_dy=0.0, zoom=0.0, roll=0.0,
+                  grid=None, eoh=None, glow=None, motifs=(), t=0.0):
+        return {
+            "dx": dx, "dy": dy, "mag": mag, "rel_mag": round(mag / 50.0, 4),
+            "camera": {"dx": cam_dx, "dy": cam_dy, "zoom": zoom, "roll": roll},
+            "fg": {"cx": cx, "cy": cy, "blob": blob},
+            "fg_grid": grid if grid is not None else [[0, 0, 0, 0] for _ in range(12)],
+            "eoh": eoh if eoh is not None else [0.125] * 8,
+            "glow": glow if glow is not None else {"br_cx": 0.5, "br_cy": 0.5, "br_area": 0.0, "br_hue": 0},
+            "border_fg_ratio": 0.0,
+            "motifs": list(motifs),
+            "y": 70.0,
+            "contrast": 35.0,
+            "t": t,
+        }
+
+    def test_o1_symmetry_hflip_vflip_reverse_and_eye_eoh_parity(self):
+        import math
+        from src.editor import eye as eye_mod
+        from src.editor.flow import (
+            transform_feat_hflip,
+            transform_feat_vflip,
+            transform_unit_reverse,
+        )
+
+        # Verify eye.py exact EOH & fg_grid parity against real flipped synthetic frames.
+        w, h = eye_mod.SCALE_W, eye_mod.SCALE_H
+        lum = bytearray(w * h)
+        raw = bytearray(w * h * 3)
+        mask = bytearray(w * h)
+        for y in range(h):
+            for x in range(w):
+                val = max(0, min(255, int(128 + 100 * math.sin(0.27 * x + 0.51 * y))))
+                lum[y * w + x] = val
+                p = (y * w + x) * 3
+                if x < w // 3 and y < h // 3:
+                    raw[p], raw[p + 1], raw[p + 2] = 240, 60, 40
+                    mask[y * w + x] = 1
+                else:
+                    raw[p], raw[p + 1], raw[p + 2] = 20, 20, 20
+
+        lum_h, lum_v = bytearray(w * h), bytearray(w * h)
+        raw_h, raw_v = bytearray(w * h * 3), bytearray(w * h * 3)
+        mask_h, mask_v = bytearray(w * h), bytearray(w * h)
+        for y in range(h):
+            for x in range(w):
+                src_i = y * w + x
+                hi = y * w + (w - 1 - x)
+                vi = (h - 1 - y) * w + x
+                lum_h[hi] = lum[src_i]
+                lum_v[vi] = lum[src_i]
+                mask_h[hi] = mask[src_i]
+                mask_v[vi] = mask[src_i]
+                raw_h[hi * 3:hi * 3 + 3] = raw[src_i * 3:src_i * 3 + 3]
+                raw_v[vi * 3:vi * 3 + 3] = raw[src_i * 3:src_i * 3 + 3]
+
+        e0 = eye_mod.edge_orientation_hist(lum)
+        eh = eye_mod.edge_orientation_hist(lum_h)
+        ev = eye_mod.edge_orientation_hist(lum_v)
+        g0 = eye_mod.fg_grid(raw, mask=mask)
+        gh = eye_mod.fg_grid(raw_h, mask=mask_h)
+        gv = eye_mod.fg_grid(raw_v, mask=mask_v)
+
+        sig = {
+            "dx": 6.5, "dy": -3.0, "mag": 18.0,
+            "cx": 0.25, "fg_cx": 0.28, "act_cx": 0.30, "br_cx": 0.22,
+            "cy": 0.35, "fg_cy": 0.38, "act_cy": 0.40, "br_cy": 0.32,
+            "camera": {"dx": 2.0, "dy": -1.5, "zoom": 0.8, "roll": 1.25},
+            "fg": {"cx": 0.28, "cy": 0.38, "blob": 0.34},
+            "glow": {"br_cx": 0.22, "br_cy": 0.32, "br_area": 0.05, "br_hue": 1},
+            "fg_grid": g0,
+            "eoh": e0,
+            "fg_vector": [1.0, 0.0, 0.0],
+            "fg_vector_hflip": [0.0, 1.0, 0.0],
+        }
+
+        h1 = transform_feat_hflip(sig)
+        self.assertEqual(h1["dx"], -6.5)
+        self.assertEqual(h1["camera"]["dx"], -2.0)
+        self.assertEqual(h1["camera"]["roll"], -1.25)
+        self.assertAlmostEqual(h1["cx"], 0.75)
+        self.assertAlmostEqual(h1["fg_cx"], 0.72)
+        self.assertAlmostEqual(h1["act_cx"], 0.70)
+        self.assertAlmostEqual(h1["br_cx"], 0.78)
+        self.assertAlmostEqual(h1["fg"]["cx"], 0.72)
+        self.assertAlmostEqual(h1["glow"]["br_cx"], 0.78)
+        self.assertEqual(h1["fg_grid"], gh)
+        self.assertGreater(eye_mod.cosine_vec(h1["eoh"], eh), 0.999)
+        self.assertEqual(h1["fg_vector"], [0.0, 1.0, 0.0])
+        self.assertEqual(transform_feat_hflip(h1), sig)
+
+        v1 = transform_feat_vflip(sig)
+        self.assertEqual(v1["dy"], 3.0)
+        self.assertEqual(v1["camera"]["dy"], 1.5)
+        self.assertEqual(v1["camera"]["roll"], -1.25)
+        self.assertAlmostEqual(v1["cy"], 0.65)
+        self.assertAlmostEqual(v1["fg_cy"], 0.62)
+        self.assertAlmostEqual(v1["act_cy"], 0.60)
+        self.assertAlmostEqual(v1["br_cy"], 0.68)
+        self.assertAlmostEqual(v1["fg"]["cy"], 0.62)
+        self.assertAlmostEqual(v1["glow"]["br_cy"], 0.68)
+        self.assertEqual(v1["fg_grid"], gv)
+        self.assertGreater(eye_mod.cosine_vec(v1["eoh"], ev), 0.999)
+        self.assertEqual(transform_feat_vflip(v1), sig)
+
+        # Tuple symmetry as well.
+        tup = ({"dx": 5.0, "dy": -2.0, "mag": 12.0}, 12.0, 0.3, 0.25, 0.4,
+               {"dx": 1.0, "dy": -0.5, "roll": 0.9}, False, [1.0, 0.0], g0, e0)
+        self.assertEqual(transform_feat_hflip(transform_feat_hflip(tup)), tup)
+        self.assertEqual(transform_feat_vflip(transform_feat_vflip(tup)), tup)
+
+        # Unit reverse symmetry + gating (can_reverse=False or > 2.2s rejected).
+        unit_ok = {
+            "id": "u1", "in": 0.2, "out": 1.9, "can_reverse": True,
+            "enter_sig": self._make_sig(dx=4.0, dy=-2.0, mag=14.0, cam_dx=1.5, cam_dy=-0.5, zoom=0.4, roll=0.7, t=0.2),
+            "exit_sig": self._make_sig(dx=-6.0, dy=3.0, mag=18.0, cam_dx=-2.0, cam_dy=1.0, zoom=-0.8, roll=-1.1, t=1.9),
+        }
+        rev = transform_unit_reverse(unit_ok)
+        self.assertIsNotNone(rev)
+        self.assertEqual(rev["enter_sig"]["dx"], 6.0)
+        self.assertEqual(rev["enter_sig"]["dy"], -3.0)
+        self.assertEqual(rev["enter_sig"]["camera"], {"dx": 2.0, "dy": -1.0, "zoom": 0.8, "roll": 1.1})
+        self.assertEqual(rev["exit_sig"]["dx"], -4.0)
+        self.assertEqual(transform_unit_reverse(rev), unit_ok)
+        self.assertIsNone(transform_unit_reverse(dict(unit_ok, can_reverse=False)))
+        self.assertIsNone(transform_unit_reverse(dict(unit_ok, out=2.6)))  # 2.4 s > 2.2 s
+
+    def test_hflip_slash_and_bounce_or_reverse_opposing_swing_and_link_graph(self):
+        from src.editor.flow import best_transform_for_pair, build_link_graph
+
+        # 1. Rightward slash into leftward slash drops cost by >= 25 with hflip=True.
+        grid_left_slash = [
+            [80, 1, 3, 6], [20, 1, 3, 6], [0, 0, 0, 0], [0, 0, 0, 0],
+            [0, 0, 0, 0], [80, 1, 3, 6], [20, 1, 3, 6], [0, 0, 0, 0],
+            [0, 0, 0, 0], [0, 0, 0, 0], [20, 1, 3, 6], [80, 1, 3, 6],
+        ]
+        grid_right_slash = [
+            [0, 0, 0, 0], [0, 0, 0, 0], [20, 1, 3, 6], [80, 1, 3, 6],
+            [0, 0, 0, 0], [20, 1, 3, 6], [80, 1, 3, 6], [0, 0, 0, 0],
+            [80, 1, 3, 6], [20, 1, 3, 6], [0, 0, 0, 0], [0, 0, 0, 0],
+        ]
+        eoh_r = [0.0, 0.0, 0.9, 0.1, 0.0, 0.0, 0.0, 0.0]
+        eoh_l = [0.0, 0.0, 0.0, 0.0, 0.1, 0.9, 0.0, 0.0]
+
+        slash_a = {
+            "id": "u0", "clip": 1, "in": 0.2, "out": 1.6, "shot_bounds": [0.0, 2.0],
+            "in_window": [0.1, 0.4], "out_window": [1.4, 1.8],
+            "action_type": "melee_clash", "can_hflip": True, "can_reverse": False,
+            "enter_sig": self._make_sig(dx=8.0, dy=0.0, mag=20.0, cx=0.75, cy=0.5, blob=0.35, t=0.2),
+            "exit_sig": self._make_sig(
+                dx=10.0, dy=0.0, mag=22.0, cx=0.78, cy=0.5, blob=0.35,
+                cam_dx=4.0, roll=1.2, grid=grid_right_slash, eoh=eoh_r, t=1.6,
+            ),
+        }
+        slash_b = {
+            "id": "u0", "clip": 2, "in": 0.3, "out": 1.7, "shot_bounds": [0.0, 2.0],
+            "in_window": [0.2, 0.5], "out_window": [1.5, 1.8],
+            "action_type": "melee_clash", "can_hflip": True, "can_reverse": False,
+            "enter_sig": self._make_sig(
+                dx=-10.0, dy=0.0, mag=22.0, cx=0.22, cy=0.5, blob=0.35,
+                cam_dx=-4.0, roll=-1.2, grid=grid_left_slash, eoh=eoh_l, t=0.3,
+            ),
+            "exit_sig": self._make_sig(dx=-8.0, dy=0.0, mag=20.0, cx=0.20, cy=0.5, blob=0.35, t=1.7),
+        }
+
+        tx, metrics = best_transform_for_pair(slash_a, slash_b, None, None)
+        self.assertEqual(tx, {"hflip": True})
+        self.assertGreaterEqual(metrics["transform_lift"], 25.0)
+        self.assertLessEqual(metrics["cost"], metrics["base_cost"] - 25.0)
+
+        graph = build_link_graph([slash_a, slash_b], top_k=4)
+        edge = graph["1:u0"][0]
+        self.assertEqual(edge["transform"], {"hflip": True})
+        self.assertGreaterEqual(edge["transform_lift"], 25.0)
+
+        # 2. Opposing hand swing drops cost by >= 20 with bounce_tail (or reverse).
+        swing_a = {
+            "id": "u0", "clip": 1, "in": 0.2, "out": 1.6, "shot_bounds": [0.0, 2.0],
+            "action_type": "melee_clash", "can_hflip": False, "can_reverse": True,
+            "enter_sig": self._make_sig(dx=6.0, dy=0.0, mag=16.0, cx=0.5, cy=0.5, blob=0.4, t=0.2),
+            "exit_sig": self._make_sig(dx=18.0, dy=0.0, mag=20.0, cx=0.5, cy=0.5, blob=0.4, cam_dx=3.0, t=1.6),
+        }
+        swing_b = {
+            "id": "u0", "clip": 2, "in": 0.3, "out": 3.0, "shot_bounds": [0.0, 3.2],
+            "action_type": "melee_clash", "can_hflip": False, "can_reverse": False,
+            "enter_sig": self._make_sig(dx=-18.0, dy=0.0, mag=20.0, cx=0.5, cy=0.5, blob=0.4, cam_dx=-3.0, t=0.3),
+            "exit_sig": self._make_sig(dx=-12.0, dy=0.0, mag=16.0, cx=0.5, cy=0.5, blob=0.4, t=3.0),
+        }
+        tx_b, metrics_b = best_transform_for_pair(swing_a, swing_b, None, None)
+        self.assertIsInstance(tx_b, dict)
+        self.assertIn("bounce_tail_s", tx_b)
+        self.assertGreaterEqual(tx_b["bounce_tail_s"], 0.25)
+        self.assertLessEqual(tx_b["bounce_tail_s"], 0.42)
+        self.assertGreaterEqual(metrics_b["transform_lift"], 20.0)
+
+        # And when left doesn't bounce but short right unit can reverse:
+        swing_a_nobounce = dict(swing_a, can_reverse=False, action_type="closeup_motif")
+        swing_b_rev = {
+            "id": "u0", "clip": 2, "in": 0.3, "out": 1.8, "shot_bounds": [0.0, 2.0],
+            "action_type": "melee_clash", "can_hflip": False, "can_reverse": True,
+            "enter_sig": self._make_sig(dx=-18.0, dy=0.0, mag=20.0, cx=0.5, cy=0.5, blob=0.4, t=0.3),
+            "exit_sig": self._make_sig(dx=-18.0, dy=0.0, mag=20.0, cx=0.5, cy=0.5, blob=0.4, cam_dx=-3.0, t=1.8),
+        }
+        tx_r, metrics_r = best_transform_for_pair(swing_a_nobounce, swing_b_rev, None, None)
+        self.assertEqual(tx_r, {"reverse": True})
+        self.assertGreaterEqual(metrics_r["transform_lift"], 20.0)
+
+        # vflip is strictly gated to falling/dive/abstract.
+        fall_b = {
+            "id": "u0", "clip": 2, "in": 0.2, "out": 2.8, "action_type": "sakuga_camera",
+            "can_hflip": False, "can_reverse": False, "motifs": ["falling"],
+            "enter_sig": self._make_sig(dx=0.0, dy=-12.0, mag=16.0, cx=0.5, cy=0.25, blob=0.35, t=0.2),
+            "exit_sig": self._make_sig(dx=0.0, dy=-12.0, mag=16.0, cx=0.5, cy=0.25, blob=0.35, t=2.8),
+        }
+        fall_a = {
+            "id": "u0", "clip": 1, "in": 0.2, "out": 2.8, "action_type": "sakuga_camera",
+            "can_hflip": False, "can_reverse": False,
+            "enter_sig": self._make_sig(dx=0.0, dy=12.0, mag=16.0, cx=0.5, cy=0.75, blob=0.35, t=0.2),
+            "exit_sig": self._make_sig(dx=0.0, dy=12.0, mag=16.0, cx=0.5, cy=0.75, blob=0.35, t=2.8),
+        }
+        tx_v, metrics_v = best_transform_for_pair(fall_a, fall_b, None, None)
+        self.assertEqual(tx_v, {"vflip": True})
+        self.assertGreater(metrics_v["transform_lift"], 0.0)
+        tx_no_v, _ = best_transform_for_pair(fall_a, dict(fall_b, motifs=[]), None, None)
+        self.assertIsNone(tx_no_v)
+
+    def test_solve_reframe_aligns_shifted_glow_and_subject_edge_safe(self):
+        from src.editor.flow import solve_reframe
+
+        sig_a = self._make_sig(
+            dx=4.0, dy=0.0, mag=14.0, cx=0.42, cy=0.48, blob=0.32,
+            glow={"br_cx": 0.42, "br_cy": 0.48, "br_area": 0.06, "br_hue": 2},
+            motifs=("energy_orb",), t=1.2,
+        )
+        sig_b = self._make_sig(
+            dx=4.0, dy=0.0, mag=14.0, cx=0.56, cy=0.55, blob=0.24,
+            glow={"br_cx": 0.56, "br_cy": 0.55, "br_area": 0.05, "br_hue": 2},
+            motifs=("energy_orb",), t=0.4,
+        )
+        res = solve_reframe(sig_a, sig_b, out_motifs=("energy_orb",), in_motifs=("energy_orb",))
+        self.assertIsNotNone(res)
+        tx, aligned = res
+        s = tx["reframe_scale"]
+        rx = tx["reframe_x"]
+        ry = tx["reframe_y"]
+        self.assertGreater(s, 1.0)
+        self.assertLessEqual(s, 1.38)
+        half = 0.5 / s
+        self.assertGreaterEqual(rx, half - 1e-6)
+        self.assertLessEqual(rx, 1.0 - half + 1e-6)
+        self.assertGreaterEqual(ry, half - 1e-6)
+        self.assertLessEqual(ry, 1.0 - half + 1e-6)
+        self.assertAlmostEqual(aligned["glow"]["br_cx"], 0.42, places=2)
+        self.assertAlmostEqual(aligned["glow"]["br_cy"], 0.48, places=2)
+        self.assertAlmostEqual(aligned["fg"]["cx"], 0.42, places=2)
+        self.assertAlmostEqual(aligned["fg"]["cy"], 0.48, places=2)
+
+        # Low-similarity pair must NOT trigger reframe.
+        low_b = self._make_sig(dx=-8.0, dy=8.0, mag=20.0, cx=0.75, cy=0.75, blob=0.70, t=0.4)
+        self.assertIsNone(solve_reframe(sig_a, low_b))
+
+    def test_velocity_bounce_tail_curve_forward_apex_reverse(self):
+        from src.editor import velocity
+
+        curve = velocity.bounce_tail_curve(slot_dur=1.20, src_dur=1.50, bounce_s=0.35, fps=24.0)
+        self.assertEqual(curve["kind"], "bounce_tail")
+        self.assertAlmostEqual(curve["bounce_s"], 0.35, places=3)
+        self.assertAlmostEqual(curve["split_t"], 0.85, places=3)
+        self.assertGreater(curve["forward_span"], 0.5)
+        self.assertGreater(curve["reverse_tail_span"], 0.2)
+        self.assertLessEqual(curve["reverse_tail_span"], curve["forward_span"])
+
+        # Forward phase increases monotonically to apex and decelerates smoothly to 0 at split_t.
+        prev_s = -1.0
+        for step in range(1, 17):
+            t = (step / 16.0) * curve["split_t"]
+            s = velocity.eval_src(curve, t)
+            self.assertGreater(s, prev_s)
+            prev_s = s
+        self.assertAlmostEqual(velocity.eval_speed(curve, curve["split_t"]), 0.0, places=5)
+        self.assertAlmostEqual(velocity.eval_src(curve, curve["split_t"]), curve["forward_span"], places=4)
+
+        # Reverse tail whips backward into the cut.
+        self.assertLess(velocity.eval_speed(curve, 1.15), -0.5)
+        self.assertLess(velocity.eval_src(curve, 1.20), curve["forward_span"] - 0.15)
+        self.assertGreaterEqual(velocity.eval_src(curve, 1.20), 0.0)
+
+        kfs = curve["resolve_keyframes"]
+        self.assertGreaterEqual(len(kfs), 5)
+        src_vals = [sf for _tf, sf in kfs]
+        peak_idx = src_vals.index(max(src_vals))
+        self.assertGreater(peak_idx, 0)
+        self.assertLess(peak_idx, len(src_vals) - 1)
+        self.assertGreater(src_vals[peak_idx], src_vals[-1])
+
+    def test_render_transform_filters_and_real_ffmpeg_smoke(self):
+        from src.editor import looks, render
+        from src.editor.edit import Clip, Shot, shot_from_dict, shot_to_dict
+        from src.editor.media import ffmpeg, inspect_mp4
+
+        # 1. Shot serialization round-trip with transform.
+        c = Clip(Path("clip.mp4"), 1920, 1080, 120, 24.0)
+        s = Shot(c, 0, 24, 0, 24, transform={"hflip": True, "reframe_scale": 1.24, "reframe_x": 0.58, "reframe_y": 0.45})
+        s2 = shot_from_dict(shot_to_dict(s))
+        self.assertEqual(s2, s)
+
+        # 2. Filter syntax checks for hflip, vflip, reframe (hold vs settle), reverse, bounce_tail.
+        vf_hv = looks.shot_filter("none", 24, transform={"hflip": True, "vflip": True})
+        self.assertIn("crop=1920:1080,setsar=1,fps=24,hflip,vflip", vf_hv)
+
+        rf_short = looks.reframe_filter({"reframe_scale": 1.25, "reframe_x": 0.58, "reframe_y": 0.45}, slot_seconds=0.7)
+        self.assertIn("zoompan=z='1.2500'", rf_short)
+        self.assertIn("clip(iw*", rf_short)
+
+        rf_long = looks.reframe_filter({"reframe_scale": 1.25, "reframe_x": 0.58, "reframe_y": 0.45}, slot_seconds=1.2)
+        self.assertIn("1.2500-0.2500*(1-pow(1-min(1,on/11),3))", rf_long)
+        self.assertIn("clip(iw*", rf_long)
+
+        vf_rev = looks.shot_filter("none", 24, speed="fast_140", look="ember", transform={"reverse": True})
+        idx_rev = vf_rev.index("trim=duration=2.500,setpts=PTS-STARTPTS,reverse,setpts=PTS-STARTPTS")
+        idx_pts = vf_rev.index("setpts=(PTS-STARTPTS)/1.40000")
+        idx_grade = vf_rev.index("colorbalance=")
+        self.assertLess(idx_rev, idx_pts)
+        self.assertLess(idx_pts, idx_grade)
+
+        bt_graph = looks.bounce_tail_filtergraph(looks.base(), "eq=contrast=1.1", slot_frames=24, bounce_s=0.35, fps=24)
+        self.assertIn("split=2[fwd_src][rev_src]", bt_graph)
+        self.assertIn("trim=start_frame=0:end_frame=16", bt_graph)
+        self.assertIn("trim=start_frame=8:end_frame=16,setpts=PTS-STARTPTS,reverse,setpts=PTS-STARTPTS[rev]", bt_graph)
+        self.assertIn("[fwd][rev]concat=n=2:v=1:a=0,fps=24,eq=contrast=1.1[outv]", bt_graph)
+
+        # Mocked render_shot command verification (including reverse clamp <= 2.5s and bounce_tail).
+        calls = []
+        with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
+            tmp_p = Path(tmp)
+            clip_p = tmp_p / "src.mp4"
+            clip_p.write_bytes(mp4(1920, 1080, frames=144))
+            clip_obj = Clip(clip_p, 1920, 1080, 144, 24.0)
+            with patch.object(render, "run", side_effect=lambda args, **_kw: calls.append(args)):
+                render.render_shot(
+                    [clip_obj],
+                    {"excerpt": {"clip": 1, "start": 0.0, "dur": 3.0}, "start": 0.0, "end": 3.0,
+                     "transform": {"reverse": True}},
+                    tmp_p / "rev.mp4",
+                )
+                render.render_shot(
+                    [clip_obj],
+                    {"excerpt": {"clip": 1, "start": 0.0, "dur": 1.25}, "start": 0.0, "end": 1.25,
+                     "transform": {"bounce_tail_s": 0.35}},
+                    tmp_p / "bt.mp4",
+                )
+        rev_args = calls[0]
+        t_val = float(rev_args[rev_args.index("-t") + 1])
+        self.assertLessEqual(t_val, 2.5)
+        bt_args = calls[1]
+        self.assertIn("-filter_complex", bt_args)
+        self.assertEqual(bt_args[bt_args.index("-frames:v") + 1], "30")
+
+    def test_real_ffmpeg_transforms_smoke(self):
+        from src.editor import render
+        from src.editor.media import ffmpeg, inspect_mp4
+
+        ff = ffmpeg()
+        if not ff:
+            self.skipTest("FFmpeg not available")
+        with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
+            tmp_p = Path(tmp)
+            src = tmp_p / "synthetic.mp4"
+            render.run([
+                "-f", "lavfi", "-i", "testsrc=duration=3.0:size=640x360:rate=24",
+                "-c:v", "libx264", "-pix_fmt", "yuv420p", str(src),
+            ])
+            src_clip = inspect_mp4(src)
+            cases = [
+                ("hflip", 1.0, {"hflip": True}),
+                ("reverse", 1.0, {"reverse": True}),
+                ("bounce", 1.25, {"bounce_tail_s": 0.35}),
+                ("reframe", 1.0, {"reframe_scale": 1.24, "reframe_x": 0.60, "reframe_y": 0.44}),
+            ]
+            for label, dur, tx in cases:
+                out_mp4 = tmp_p / f"{label}.mp4"
+                render.render_shot(
+                    [src_clip],
+                    {"excerpt": {"clip": 1, "start": 0.2, "dur": dur}, "start": 0.0, "end": dur, "transform": tx},
+                    out_mp4,
+                )
+                rendered = inspect_mp4(out_mp4)
+                self.assertEqual(rendered.frames, round(dur * 24), f"{label} frame count mismatch")
+
+    def test_resolve_xml_exports_flips_reframe_reverse_and_bounce_tail(self):
+        from xml.etree import ElementTree as ET
+        from src.editor.edit import Clip, Shot
+        from src.resolve.xml import export
+
+        with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
+            tmp_p = Path(tmp)
+            clip_p = tmp_p / "sample.mp4"
+            clip_p.write_bytes(b"mp4")
+            music_p = tmp_p / "song.wav"
+            music_p.write_bytes(b"wav")
+            out_xml = tmp_p / "timeline.xml"
+
+            c = Clip(clip_p, 1920, 1080, 240, 24.0)
+            shots = [
+                Shot(c, 0, 24, 10, 34, transition="cut",
+                     transform={"hflip": True, "reframe_scale": 1.24, "reframe_x": 0.58, "reframe_y": 0.46}),
+                Shot(c, 24, 48, 40, 64, transition="cut",
+                     transform={"vflip": True, "reverse": True}),
+                Shot(c, 48, 78, 70, 100, transition="cut",
+                     speed_preset="bounce_tail",
+                     transform={"bounce_tail_s": 0.35}),
+            ]
+            export(out_xml, shots, music_p, "Phase3TransformTest")
+
+            tree = ET.parse(out_xml)
+            root = tree.getroot()
+            self.assertEqual(root.tag, "xmeml")
+            self.assertEqual(root.attrib.get("version"), "5")
+
+            items = root.findall(".//video/track/clipitem")
+            self.assertEqual(len(items), 3)
+
+            # Shot 0: hflip + reframe Basic Motion keyframes + comments.
+            c0 = items[0].findtext("comment") or ""
+            self.assertIn("hflip", c0)
+            self.assertIn("reframe 1.24x", c0)
+            eff_names_0 = [e.findtext("name") for e in items[0].findall("./filter/effect")]
+            self.assertIn("Horizontal Flip", eff_names_0)
+            self.assertIn("Basic Motion", eff_names_0)
+            bm0 = next(e for e in items[0].findall("./filter/effect") if e.findtext("name") == "Basic Motion")
+            scale_kfs = [
+                (int(k.findtext("when")), float(k.findtext("value")))
+                for k in bm0.findall("./parameter[parameterid='scale']/keyframe")
+            ]
+            self.assertGreaterEqual(len(scale_kfs), 2)
+            self.assertAlmostEqual(scale_kfs[0][1], 124.0, places=1)
+            self.assertAlmostEqual(scale_kfs[-1][1], 100.0, places=1)
+            center_kfs = bm0.findall("./parameter[parameterid='center']/keyframe")
+            self.assertGreaterEqual(len(center_kfs), 2)
+
+            # Shot 1: vflip + reverse=TRUE inside Time Remap.
+            c1 = items[1].findtext("comment") or ""
+            self.assertIn("vflip", c1)
+            self.assertIn("reverse", c1)
+            eff_names_1 = [e.findtext("name") for e in items[1].findall("./filter/effect")]
+            self.assertIn("Vertical Flip", eff_names_1)
+            tr1 = next(e for e in items[1].findall("./filter/effect") if e.findtext("effectid") == "timeremap")
+            self.assertEqual(tr1.findtext("./parameter[parameterid='reverse']/value"), "TRUE")
+
+            # Shot 2: bounce_tail forward -> backward graphdict keyframes.
+            c2 = items[2].findtext("comment") or ""
+            self.assertIn("bounce_tail", c2)
+            tr2 = next(e for e in items[2].findall("./filter/effect") if e.findtext("effectid") == "timeremap")
+            graph_vals = [
+                float(k.findtext("value"))
+                for k in tr2.findall("./parameter[parameterid='graphdict']/keyframe")
+            ]
+            self.assertGreaterEqual(len(graph_vals), 5)
+            peak_idx = graph_vals.index(max(graph_vals))
+            self.assertGreater(peak_idx, 0)
+            self.assertLess(peak_idx, len(graph_vals) - 1)
+            self.assertGreater(graph_vals[peak_idx], graph_vals[-1])
+
+
+class Phase4JointFlowSearchTest(unittest.TestCase):
+    @staticmethod
+    def _feat(dx=0.0, dy=0.0, mag=0.0, scale=0.30, cx=0.5, cy=0.5, roll=0.0, zoom=0.0, glow=None):
+        cam = {"dx": 0.0, "dy": 0.0}
+        if zoom:
+            cam["zoom"] = zoom
+        if roll:
+            cam["roll"] = roll
+        sig = {
+            "dx": dx, "dy": dy, "mag": mag,
+            "camera": cam,
+            "fg": {"cx": cx, "cy": cy, "blob": scale},
+        }
+        if glow is not None:
+            sig["glow"] = glow
+        return sig
+
+    @staticmethod
+    def _kinetic_track(clip_id, dx=4.0, dy=0.0, mag=26.0, cx=0.5, cy=0.5, blob=0.32,
+                       roll=0.0, cam_dx=0.0, action_type="melee_clash", glow=None,
+                       jitter=False, seconds=4.0, portals=None, motifs=()):
+        samples = []
+        n = int(round(seconds * 10))
+        for i in range(n):
+            t = round(i / 10.0, 2)
+            step_cx = round(max(0.12, min(0.88, cx + (0.0 if jitter else 0.015 * (i % 8) * (1 if dx >= 0 else -1)))), 3)
+            look = {
+                "r": 210 if jitter else 70, "g": 55 if jitter else 95, "b": 50 if jitter else 130,
+                "y": 175.0 if (jitter and i % 2 == 0) else 85.0,
+                "cx": step_cx, "cy": cy, "fg_cx": step_cx, "fg_cy": cy,
+                "act_cx": step_cx, "act_cy": cy,
+                "blob": 0.92 if jitter else blob,
+                "act_fill": 0.55 if jitter else blob,
+                "contrast": 80.0 if jitter else 44.0,
+            }
+            if glow:
+                look.update(glow)
+            d_osc = (1.5 if i % 2 == 0 else -1.5) if jitter else dx
+            samples.append({
+                "t": t, "hold": False, "look": look,
+                "move": {"dx": d_osc, "dy": dy, "mag": 140.0 if jitter else mag, "sad": 24.0 if jitter else 4.0},
+                "camera": {"dx": 0.0 if jitter else cam_dx, "dy": 0.0, "mag": 0.0 if jitter else abs(cam_dx),
+                           "zoom": 0.0, "roll": roll},
+                "subject": {"dx": d_osc, "dy": dy, "mag": 1.0 if jitter else max(3.6, mag * 0.25)},
+            })
+        card = card_from_samples(samples, seconds)
+        if portals:
+            card["portals"] = list(portals)
+        enter_sig = {
+            "t": 0.1, "dx": -1.5 if jitter else dx, "dy": dy, "mag": 140.0 if jitter else mag,
+            "camera": {"dx": 0.0 if jitter else cam_dx, "dy": 0.0, "zoom": 0.0, "roll": roll},
+            "fg": {"cx": cx, "cy": cy, "blob": 0.92 if jitter else blob},
+            "glow": glow or {"br_cx": cx, "br_cy": cy, "br_area": 0.0, "br_hue": 0},
+            "motifs": list(motifs),
+        }
+        exit_sig = {
+            "t": round(seconds - 0.2, 2), "dx": 1.5 if jitter else dx, "dy": dy, "mag": 140.0 if jitter else mag,
+            "camera": {"dx": 0.0 if jitter else cam_dx, "dy": 0.0, "zoom": 0.0, "roll": roll},
+            "fg": {"cx": cx, "cy": cy, "blob": 0.92 if jitter else blob},
+            "glow": glow or {"br_cx": cx, "br_cy": cy, "br_area": 0.0, "br_hue": 0},
+            "motifs": list(motifs),
+        }
+        unit = {
+            "id": "u0", "clip": clip_id, "in": 0.1, "out": round(seconds - 0.2, 2),
+            "core_in": 0.1, "core_out": round(seconds - 0.2, 2),
+            "quality": 0.35 if jitter else 0.85,
+            "action_salience": 0.35 if jitter else 0.85,
+            "expressive_salience": 0.85 if jitter else 0.65,
+            "in_place_jitter": jitter,
+            "coherent_travel": 0.18 if jitter else 0.78,
+            "action_type": "reaction_hold" if jitter else action_type,
+            "can_hflip": not jitter,
+            "can_reverse": (not jitter) and action_type in {"sakuga_camera", "projectile_orb", "melee_clash", "impact_burst"},
+            "motifs": list(motifs),
+            "enter_sig": enter_sig,
+            "exit_sig": exit_sig,
+        }
+        return {
+            "clip": clip_id, "seconds": float(seconds), "samples": samples,
+            "path": Path(f"p4_{clip_id}.mp4"), "card": card, "link_units": [unit],
+        }
+
+    def test_plan_join_transition_selects_match_zoom_whip_spin_glow_portal(self):
+        from src.editor.flow import plan_join_transition
+
+        # 1. Calibrated match gate: 0.78 does NOT fire match; >= 0.86 with gap < 0.14 or verified motif/CLIP >= 0.82 fires match (-8.0)
+        tr_no_m, _, _ = plan_join_transition(
+            self._feat(dx=4, mag=16, scale=0.35, cx=0.40, cy=0.44),
+            self._feat(dx=4, mag=16, scale=0.35, cx=0.44, cy=0.48),
+            match_score=0.78,
+        )
+        self.assertNotEqual(tr_no_m, "match")
+
+        tr_m, off_m, ax_m = plan_join_transition(
+            self._feat(dx=4, mag=16, scale=0.35, cx=0.40, cy=0.44),
+            self._feat(dx=4, mag=16, scale=0.35, cx=0.44, cy=0.48),
+            match_score=0.87,
+            gap=0.05,
+        )
+        self.assertEqual(tr_m, "match")
+        self.assertEqual(off_m, -8.0)
+        self.assertAlmostEqual(ax_m[0], 0.42, places=2)
+        self.assertAlmostEqual(ax_m[1], 0.46, places=2)
+
+        tr_motif, off_motif, _ = plan_join_transition(
+            self._feat(dx=4, mag=16, scale=0.35, cx=0.40, cy=0.44),
+            self._feat(dx=4, mag=16, scale=0.35, cx=0.44, cy=0.48),
+            match_score=0.83,
+            gap=0.08,
+            shared_motifs=("energy_orb",),
+        )
+        self.assertEqual(tr_motif, "match")
+        self.assertEqual(off_motif, -8.0)
+
+        # 2. Scale-in zoom link -> ("whip_zoom_in", -14.0 when gap >= 0.18, (in_fg_cx, in_fg_cy))
+        tr_zi, off_zi, ax_zi = plan_join_transition(
+            self._feat(dx=1, mag=6, scale=0.22, cx=0.50, cy=0.50),
+            self._feat(dx=1, mag=6, scale=0.48, cx=0.38, cy=0.42),
+            match_score=0.40,
+            gap=0.26,
+        )
+        self.assertEqual(tr_zi, "whip_zoom_in")
+        self.assertEqual(off_zi, -14.0)
+        self.assertEqual(ax_zi, (0.38, 0.42))
+
+        tr_zi_small, off_zi_small, _ = plan_join_transition(
+            self._feat(dx=1, mag=6, scale=0.25, cx=0.50, cy=0.50),
+            self._feat(dx=1, mag=6, scale=0.40, cx=0.38, cy=0.42),
+            match_score=0.40,
+            gap=0.15,
+        )
+        self.assertEqual(tr_zi_small, "whip_zoom_in")
+        self.assertEqual(off_zi_small, -4.5)
+
+        # 3. Scale-out zoom link -> ("whip_zoom_out", < 0, (out_fg_cx, out_fg_cy))
+        tr_zo, off_zo, ax_zo = plan_join_transition(
+            self._feat(dx=1, mag=6, scale=0.52, cx=0.62, cy=0.45),
+            self._feat(dx=1, mag=6, scale=0.24, cx=0.50, cy=0.50),
+            match_score=0.35,
+            gap=0.28,
+        )
+        self.assertEqual(tr_zo, "whip_zoom_out")
+        self.assertLess(off_zo, 0.0)
+        self.assertEqual(ax_zo, (0.62, 0.45))
+
+        # 4. Glow / bright-focal link -> ("glow_match", -7.0, glow_anchor_xy)
+        tr_gl, off_gl, ax_gl = plan_join_transition(
+            self._feat(scale=0.30, cx=0.44, cy=0.48, glow={"br_cx": 0.44, "br_cy": 0.48, "br_area": 0.06, "br_hue": 2}),
+            self._feat(scale=0.32, cx=0.46, cy=0.50, glow={"br_cx": 0.46, "br_cy": 0.50, "br_area": 0.05, "br_hue": 3}),
+            match_score=0.55,
+        )
+        self.assertEqual(tr_gl, "glow_match")
+        self.assertEqual(off_gl, -7.0)
+        self.assertAlmostEqual(ax_gl[0], 0.45, places=2)
+        self.assertAlmostEqual(ax_gl[1], 0.49, places=2)
+
+        # 5. Verified portal link -> ("luma_portal_dark" / "luma_portal_bright", -6.0, anchor_xy)
+        tr_pd, off_pd, ax_pd = plan_join_transition(
+            self._feat(scale=0.30),
+            self._feat(scale=0.30),
+            portals=[{"kind": "dark_portal", "score": 0.85, "anchor_xy": [0.35, 0.65]}],
+        )
+        self.assertEqual(tr_pd, "luma_portal_dark")
+        self.assertEqual(off_pd, -6.0)
+        self.assertEqual(ax_pd, (0.35, 0.65))
+
+        tr_pb, off_pb, ax_pb = plan_join_transition(
+            self._feat(scale=0.30),
+            self._feat(scale=0.30),
+            portals=[
+                {"kind": "dark_portal", "score": 0.40, "anchor_xy": [0.2, 0.2]},  # below 0.65 ignored
+                {"kind": "bright_portal", "score": 0.78, "anchor_xy": [0.60, 0.40]},
+            ],
+        )
+        self.assertEqual(tr_pb, "luma_portal_bright")
+        self.assertEqual(off_pb, -6.0)
+        self.assertEqual(ax_pb, (0.60, 0.40))
+
+        # 6. Camera roll link -> ("spin_cw" / "spin_ccw", -4.5, (0.5, 0.5))
+        tr_sp, off_sp, ax_sp = plan_join_transition(
+            self._feat(scale=0.30, roll=2.1),
+            self._feat(scale=0.30, roll=1.8),
+        )
+        self.assertEqual(tr_sp, "spin_cw")
+        self.assertEqual(off_sp, -4.5)
+        self.assertEqual(ax_sp, (0.5, 0.5))
+
+        tr_scw, off_scw, _ = plan_join_transition(
+            self._feat(scale=0.30, roll=-1.9),
+            self._feat(scale=0.30, roll=-1.5),
+        )
+        self.assertEqual(tr_scw, "spin_ccw")
+        self.assertEqual(off_scw, -4.5)
+
+        # 7. Directional travel link -> ("whip_*", -4.5, (0.5, 0.5))
+        tr_w, off_w, ax_w = plan_join_transition(
+            self._feat(dx=6.0, dy=0.0, mag=22.0, scale=0.30),
+            self._feat(dx=5.5, dy=0.5, mag=20.0, scale=0.30),
+        )
+        self.assertEqual(tr_w, "whip_right")
+        self.assertEqual(off_w, -4.5)
+        self.assertEqual(ax_w, (0.5, 0.5))
+
+    def test_flow_search_joint_transforms_budgets_kinetic_cadence_and_anti_jitter(self):
+        from statistics import median
+        from src.editor.flow import search
+
+        # Build a 12-clip kinetic pool with opposite-facing dashes (hflip unlock), shifted positions (reframe),
+        # scale-in close-up (whip_zoom_in), and one screaming in_place_jitter trap clip.
+        tracks = [
+            self._kinetic_track(1, dx=6.0, mag=28.0, cx=0.38, cy=0.50, blob=0.28, action_type="sakuga_camera", seconds=3.2),
+            # Opposite dx=-6.0 & mirrored cx=0.62 -> hflip aligns cleanly into rightward momentum chain!
+            self._kinetic_track(2, dx=-6.0, mag=28.0, cx=0.62, cy=0.50, blob=0.28, action_type="melee_clash", seconds=3.2),
+            self._kinetic_track(3, dx=6.0, mag=30.0, cx=0.40, cy=0.50, blob=0.30, action_type="projectile_orb",
+                                glow={"br_cx": 0.40, "br_cy": 0.50, "br_area": 0.05, "br_hue": 2}, seconds=3.2),
+            self._kinetic_track(4, dx=-6.0, mag=29.0, cx=0.60, cy=0.50, blob=0.30, action_type="impact_burst", seconds=3.2),
+            # Shifted glow/subject for reframe alignment.
+            self._kinetic_track(5, dx=5.8, mag=26.0, cx=0.52, cy=0.56, blob=0.24, action_type="chase_run",
+                                glow={"br_cx": 0.52, "br_cy": 0.56, "br_area": 0.05, "br_hue": 2},
+                                motifs=("energy_orb",), seconds=3.2),
+            # Close-up zoom-in target.
+            self._kinetic_track(6, dx=5.5, mag=24.0, cx=0.44, cy=0.46, blob=0.48, action_type="closeup_motif", seconds=3.2),
+            self._kinetic_track(7, dx=6.0, mag=27.0, cx=0.42, cy=0.50, blob=0.30, action_type="sakuga_camera", seconds=3.2),
+            self._kinetic_track(8, dx=-6.0, mag=27.0, cx=0.58, cy=0.50, blob=0.30, action_type="melee_clash", seconds=3.2),
+            self._kinetic_track(9, dx=6.0, mag=26.0, cx=0.42, cy=0.50, blob=0.30, action_type="impact_burst", seconds=3.2),
+            self._kinetic_track(10, dx=5.8, mag=25.0, cx=0.42, cy=0.50, blob=0.30, action_type="projectile_orb", seconds=3.2),
+            # Trap clip: high raw mag=140 screaming jitter close-up (must NOT dominate coherent units!).
+            self._kinetic_track(11, jitter=True, seconds=3.2),
+        ]
+        # 12s energetic beat grid (build 0-2.5s -> flurry drop 2.5-12s at 130 BPM).
+        beats, kicks, downs, drops = [], [], [], [(2.5, 0.90)]
+        t = 0.0
+        idx = 0
+        while t <= 12.01:
+            is_drop_zone = t >= 2.5
+            e = 0.42 if is_drop_zone else 0.14
+            acc = 0.92 if (is_drop_zone and idx % 2 == 0) else (0.72 if is_drop_zone else 0.40)
+            beats.append((round(t, 3), e, acc))
+            if is_drop_zone and idx % 2 == 0:
+                kicks.append((round(t, 3), 0.90))
+            if idx % 4 == 0:
+                downs.append(round(t, 3))
+            t += 0.4615
+            idx += 1
+
+        seqs = search(tracks, beats, 12.0, 0.0, kicks=kicks, downbeats=downs, drops=drops)
+        self.assertTrue(seqs)
+        plan = seqs[0]["plan"]
+        self.assertGreaterEqual(len(plan), 7)
+
+        # Every shot must persist the Phase 4 fields.
+        required_keys = (
+            "planned_transition", "transition_anchor_xy", "transform",
+            "transform_lift", "action_type", "in_place_jitter",
+            "coherent_travel", "match_cut_score",
+        )
+        for sh in plan:
+            for k in required_keys:
+                self.assertIn(k, sh, f"Missing {k} on shot {sh}")
+
+        # Median shot length lands crisply inside 0.6-1.4 s on energetic beats.
+        durs = [sh["end"] - sh["start"] for sh in plan]
+        med_dur = median(durs)
+        self.assertGreaterEqual(med_dur, 0.6, f"Median duration too short: {med_dur} ({durs})")
+        self.assertLessEqual(med_dur, 1.4, f"Median duration too sluggish: {med_dur} ({durs})")
+
+        # Picks hflip or reframe when it lowers flow cost.
+        used_hflip_or_reframe = any(
+            isinstance(sh.get("transform"), dict)
+            and (sh["transform"].get("hflip") or sh["transform"].get("reframe_scale"))
+            for sh in plan
+        )
+        self.assertTrue(used_hflip_or_reframe, f"Expected hflip/reframe in {[sh.get('transform') for sh in plan]}")
+        self.assertTrue(any(float(sh.get("transform_lift") or 0.0) > 0.0 for sh in plan))
+
+        # Transform & portal budgets honored.
+        rev_count = sum(1 for sh in plan if isinstance(sh.get("transform"), dict) and sh["transform"].get("reverse"))
+        bounce_count = sum(1 for sh in plan if isinstance(sh.get("transform"), dict) and sh["transform"].get("bounce_tail_s"))
+        vflip_count = sum(1 for sh in plan if isinstance(sh.get("transform"), dict) and sh["transform"].get("vflip"))
+        portal_count = sum(1 for sh in plan if str(sh.get("planned_transition") or "").startswith("luma_portal_"))
+        self.assertLessEqual(rev_count, int(len(plan) * 0.25))
+        self.assertLessEqual(bounce_count, 1)
+        self.assertLessEqual(vflip_count, 1)
+        self.assertLessEqual(portal_count, 1)
+
+        # Prefers coherent action units over the in_place_jitter screaming trap clip (clip 11).
+        jitter_time = sum((sh["end"] - sh["start"]) for sh in plan if sh.get("in_place_jitter") or sh["excerpt"]["clip"] == 11)
+        self.assertLessEqual(jitter_time, 1.5, f"Screaming jitter trap leaked into plan: {jitter_time}s")
+
+    def test_director_dress_honors_planned_transitions_and_preserves_emotional_mode(self):
+        from src.editor.director import cut_record, dress
+        from src.editor.flow import search
+        from src.editor.looks import TRANSITIONS
+
+        tracks = [
+            self._kinetic_track(1, dx=6.0, mag=26.0, cx=0.38, cy=0.50, blob=0.26, action_type="sakuga_camera", seconds=3.2),
+            self._kinetic_track(2, dx=6.0, mag=26.0, cx=0.40, cy=0.50, blob=0.48, action_type="closeup_motif", seconds=3.2),
+            self._kinetic_track(3, dx=6.0, mag=26.0, cx=0.42, cy=0.50, blob=0.28, roll=2.2, action_type="projectile_orb", seconds=3.2),
+            self._kinetic_track(4, dx=6.0, mag=26.0, cx=0.42, cy=0.50, blob=0.28, roll=2.0, action_type="melee_clash", seconds=3.2),
+            self._kinetic_track(5, dx=6.0, mag=26.0, cx=0.44, cy=0.50, blob=0.30, action_type="impact_burst", seconds=3.2),
+            self._kinetic_track(6, dx=-6.0, mag=26.0, cx=0.56, cy=0.50, blob=0.30, action_type="chase_run", seconds=3.2),
+            self._kinetic_track(7, dx=6.0, mag=26.0, cx=0.42, cy=0.50, blob=0.30, action_type="sakuga_camera", seconds=3.2),
+        ]
+        beats, kicks, downs, drops = [], [], [], [(2.0, 0.9)]
+        t = 0.0
+        idx = 0
+        while t <= 10.01:
+            beats.append((round(t, 3), 0.36 if t >= 2.0 else 0.14, 0.90 if idx % 2 == 0 else 0.55))
+            if idx % 2 == 0:
+                kicks.append((round(t, 3), 0.88))
+            if idx % 4 == 0:
+                downs.append(round(t, 3))
+            t += 0.5
+            idx += 1
+
+        raw_plan = search(tracks, beats, 10.0, 0.0, kicks=kicks, downbeats=downs, drops=drops)[0]["plan"]
+        dressed = dress(raw_plan, beats, 0.0, 10.0, kicks=kicks, downbeats=downs, drops=drops, style="flow", tracks=tracks)
+
+        joins = dressed[1:]
+        self.assertGreaterEqual(len(joins), 4)
+        preserved = 0
+        for sh in joins:
+            self.assertIn(sh["transition"], TRANSITIONS)
+            pt = sh.get("planned_transition")
+            if pt == "glow_match" and sh["transition"] in {"optical_flash", "exposure_flash"}:
+                preserved += 1
+            elif str(pt).startswith("luma_portal_") and (sh.get("composite") or sh["transition"] in {"blur_dissolve", "optical_flash", "dissolve"}):
+                preserved += 1
+            elif sh["transition"] == pt:
+                preserved += 1
+        ratio = preserved / len(joins)
+        self.assertGreaterEqual(ratio, 0.85, f"Preserved {preserved}/{len(joins)} planned transitions: {[(s.get('planned_transition'), s.get('transition')) for s in joins]}")
+
+        rec = cut_record(dressed, "beam", "beam")
+        for cut in rec["cuts"]:
+            for key in (
+                "planned_transition", "transition_anchor_xy", "transform",
+                "transform_lift", "action_type", "in_place_jitter",
+                "coherent_travel", "match_cut_score",
+            ):
+                self.assertIn(key, cut)
+
+        # Emotional mode still softens transitions and keeps emotional pacing intact.
+        emo_brief = {"tone": "romantic", "pacing": "emotional", "acts": [{"start": 0.0, "end": 10.0, "arc_role": "payoff"}]}
+        emo_plan = search(tracks, beats, 10.0, 0.0, kicks=kicks, downbeats=downs, drops=drops, brief=emo_brief)[0]["plan"]
+        emo_dressed = dress(emo_plan, beats, 0.0, 10.0, kicks=kicks, downbeats=downs, drops=drops,
+                            style="flow", tracks=tracks, brief=emo_brief)
+        hard_trs = {"whip_zoom_in", "whip_zoom_out", "spin_cw", "spin_ccw", "cam_shake_hard", "cam_shake_hit", "glitch_tear"}
+        for sh in emo_dressed[1:]:
+            self.assertNotIn(sh["transition"], hard_trs)
+
+
+class Phase5CreativeBridgesTest(unittest.TestCase):
+    """Phase 5: anchor-targeted zooms, glow_match, border-safe fg_carry_wipe, split_sync & Resolve presets."""
+
+    def test_anchor_targeted_whip_zoom_in_and_zoom_through(self):
+        from src.editor import render as render_mod, transitions as tr
+
+        for name in ("whip_zoom_in", "zoom_through"):
+            graph_off = tr.bridge_filtergraph(name, fps=24, width=1920, height=1080, anchor_xy=(0.72, 0.34))
+            _check_balanced_graph(self, graph_off, expected_inputs=("0:v", "1:v"), expected_output="out")
+            self.assertIn("0.7200", graph_off)
+            self.assertIn("0.3400", graph_off)
+            self.assertIn("clip(", graph_off)
+            self.assertIn("iw-iw/zoom", graph_off)
+            self.assertIn("ih-ih/zoom", graph_off)
+
+            # Out-of-range anchor is clamped safely to [0.18, 0.82].
+            graph_clamped = tr.build_bridge_graph(name, fps=24, width=1920, height=1080, anchor_xy=(0.02, 0.99))
+            _check_balanced_graph(self, graph_clamped, expected_inputs=("0:v", "1:v"), expected_output="out")
+            self.assertIn("0.1800", graph_clamped)
+            self.assertIn("0.8200", graph_clamped)
+
+        # render._plan_cuts -> _stitch_timeline passes shot["transition_anchor_xy"] to transitions.render_bridge.
+        plan = [
+            {"start": 0.0, "end": 1.5, "transition": "cut", "excerpt": {"clip": 1, "start": 0.5, "dur": 1.5}},
+            {"start": 1.5, "end": 3.0, "transition": "whip_zoom_in", "transition_anchor_xy": [0.72, 0.34],
+             "excerpt": {"clip": 2, "start": 0.5, "dur": 1.5}},
+        ]
+        cuts, _preroll, _tail = render_mod._plan_cuts(plan, [36, 36])
+        self.assertEqual(cuts[1]["anchor_xy"], [0.72, 0.34])
+        captured = []
+        with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
+            folder = Path(tmp)
+            s0, s1 = folder / "shot-000.mp4", folder / "shot-001.mp4"
+            s0.write_bytes(b"a")
+            s1.write_bytes(b"b")
+            with patch.object(render_mod, "_trim_shot_slice", side_effect=lambda src, st, cnt, dst: Path(dst)), \
+                 patch.object(render_mod.transitions, "render_bridge",
+                              side_effect=lambda *args, **kwargs: captured.append(kwargs.get("anchor_xy")) or 7):
+                render_mod._stitch_timeline([s0, s1], cuts, [36, 36], [0, 3], [40, 39], folder)
+        self.assertEqual(captured, [[0.72, 0.34]])
+
+    def test_glow_match_registered_compiles_and_preserved_by_dress(self):
+        from src.editor import looks, transitions as tr
+        from src.editor.director import dress
+
+        self.assertIn("glow_match", tr.BRIDGE_SPECS)
+        self.assertIn("glow_match", looks.XFADES)
+        self.assertIn("glow_match", looks.TRANSITIONS)
+        self.assertEqual(looks.FUSION.get("glow_match"), "AEP Glow Match")
+        self.assertGreaterEqual(tr.BRIDGE_SPECS["glow_match"]["frames"], 6)
+        self.assertLessEqual(tr.BRIDGE_SPECS["glow_match"]["frames"], 8)
+
+        graph = tr.build_bridge_graph("glow_match", fps=24, width=1920, height=1080, anchor_xy=(0.72, 0.34))
+        _check_balanced_graph(self, graph, expected_inputs=("0:v", "1:v"), expected_output="out")
+        self.assertIn("blend=all_mode=screen", graph)
+        self.assertIn("blend=all_mode=multiply", graph)
+        self.assertNotIn("geq", graph)
+
+        plan = [
+            {"start": 0.0, "end": 1.5, "transition": "cut",
+             "excerpt": {"clip": 1, "start": 0.2, "dur": 1.5,
+                         "head": {"y": 80, "cx": 0.5, "cy": 0.5, "blob": 0.3},
+                         "tail": {"y": 80, "cx": 0.72, "cy": 0.34, "blob": 0.3},
+                         "enter": {"dx": 2, "dy": 0, "mag": 10}, "exit": {"dx": 2, "dy": 0, "mag": 10}}},
+            {"start": 1.5, "end": 3.0, "transition": "cut",
+             "planned_transition": "glow_match", "transition_anchor_xy": [0.72, 0.34],
+             "excerpt": {"clip": 2, "start": 0.2, "dur": 1.5,
+                         "head": {"y": 90, "cx": 0.72, "cy": 0.34, "blob": 0.3},
+                         "tail": {"y": 90, "cx": 0.5, "cy": 0.5, "blob": 0.3},
+                         "enter": {"dx": 2, "dy": 0, "mag": 10}, "exit": {"dx": 2, "dy": 0, "mag": 10}}},
+        ]
+        beats = [(round(i * 0.5, 2), 0.35, 0.85) for i in range(8)]
+        dressed = dress(plan, beats, 0.0, 3.0, style="flow")
+        self.assertEqual(dressed[1]["transition"], "glow_match")
+        self.assertEqual(dressed[1]["preset"], "AEP Glow Match")
+        self.assertEqual(dressed[1]["transition_anchor_xy"], [0.72, 0.34])
+
+    def test_fg_carry_wipe_strictly_gated_by_border_fg_ratio(self):
+        from src.editor import compositor as comp
+        from src.editor.director import dress
+
+        # Strict border_fg_ratio < 0.15 gate.
+        self.assertTrue(comp.can_fg_carry_wipe({"border_fg_ratio": 0.08, "contrast": 42.0, "blob": 0.28}))
+        self.assertTrue(comp.can_fg_carry_wipe({"enter_sig": {"border_fg_ratio": 0.14}}))
+        self.assertFalse(comp.can_fg_carry_wipe({"border_fg_ratio": 0.15, "contrast": 60.0, "blob": 0.28}))
+        self.assertFalse(comp.can_fg_carry_wipe({"border_fg_ratio": 0.32, "contrast": 60.0, "blob": 0.28}))
+        self.assertFalse(comp.can_fg_carry_wipe({"contrast": 60.0, "blob": 0.28}))  # missing border_fg_ratio -> fail-closed
+
+        graph = comp.build_composite_graph(
+            {"kind": "fg_carry_wipe", "overlap_s": 0.21, "anchor_xy": [0.5, 0.5]},
+            overlap_frames=5, fps=24, width=1920, height=1080,
+        )
+        _check_balanced_graph(self, graph, expected_inputs=("0:v", "1:v"), expected_output="out")
+        self.assertIn("blend=all_mode=difference", graph)
+        self.assertIn("alphamerge", graph)
+        self.assertNotIn("geq", graph)
+
+        def make_track(cid, border_ratio):
+            samples = [{
+                "t": round(i * 0.25, 2), "hold": False,
+                "look": {"r": 120, "g": 120, "b": 120, "y": 120, "cx": 0.5, "cy": 0.5,
+                         "contrast": 52.0, "blob": 0.26, "border_fg_ratio": border_ratio},
+                "move": {"dx": 1, "dy": 0, "mag": 8, "sad": 3},
+            } for i in range(40)]
+            card = card_from_samples(samples, 10.0)
+            card["portals"] = []
+            return {"clip": cid, "seconds": 10.0, "samples": samples, "path": Path(f"fg{cid}.mp4"), "card": card}
+
+        def make_plan():
+            return [
+                {"start": 0.0, "end": 4.5, "transition": "cut",
+                 "excerpt": {"clip": 1, "start": 0.5, "dur": 4.0,
+                             "head": {"y": 70, "bg_r": 70, "bg_g": 70, "bg_b": 70, "cx": 0.25, "cy": 0.5, "blob": 0.26},
+                             "tail": {"y": 70, "bg_r": 70, "bg_g": 70, "bg_b": 70, "cx": 0.25, "cy": 0.5, "blob": 0.26},
+                             "enter": {"dx": 0, "dy": 0, "mag": 2}, "exit": {"dx": 0, "dy": 0, "mag": 2}}},
+                {"start": 4.5, "end": 9.0, "transition": "cut",
+                 "excerpt": {"clip": 2, "start": 0.5, "dur": 4.0,
+                             "head": {"y": 160, "bg_r": 160, "bg_g": 160, "bg_b": 160, "cx": 0.72, "cy": 0.5, "blob": 0.26, "contrast": 52.0},
+                             "tail": {"y": 160, "bg_r": 160, "bg_g": 160, "bg_b": 160, "cx": 0.72, "cy": 0.5, "blob": 0.26},
+                             "enter": {"dx": 0, "dy": 0, "mag": 2}, "exit": {"dx": 0, "dy": 0, "mag": 2}}},
+            ]
+
+        beats = [(round(i * 0.5, 2), 0.25, 0.40) for i in range(20)]
+        # Edge-clipped incoming subject (border_fg_ratio >= 0.15) MUST be rejected.
+        clipped = dress(make_plan(), beats, 0.0, 9.0, style="flow",
+                        tracks=[make_track(1, 0.08), make_track(2, 0.22)])
+        self.assertIsNone(clipped[1].get("composite"))
+
+        # Clean centered incoming subject (border_fg_ratio < 0.15) attaches fg_carry_wipe.
+        clean = dress(make_plan(), beats, 0.0, 9.0, style="flow",
+                      tracks=[make_track(1, 0.08), make_track(2, 0.06)])
+        self.assertIsNotNone(clean[1].get("composite"))
+        self.assertEqual(clean[1]["composite"]["kind"], "fg_carry_wipe")
+
+    def test_split_sync_compiles_and_capped_at_one_per_30s(self):
+        from src.editor import compositor as comp
+        from src.editor.director import dress
+
+        for direction in ("left", "right", "up", "down"):
+            graph = comp.build_composite_graph(
+                {"kind": "split_sync", "overlap_s": 0.70, "direction": direction},
+                overlap_frames=17, fps=24, width=1920, height=1080,
+            )
+            _check_balanced_graph(self, graph, expected_inputs=("0:v", "1:v"), expected_output="out")
+            self.assertNotIn("geq", graph)
+
+        def make_track(cid):
+            samples = [{
+                "t": round(i * 0.25, 2), "hold": False,
+                "look": {"r": 90, "g": 110, "b": 130, "y": 110, "cx": 0.5, "cy": 0.5,
+                         "contrast": 35.0, "blob": 0.30, "border_fg_ratio": 0.25},
+                "move": {"dx": 6.0, "dy": 0.0, "mag": 20.0, "sad": 4.0},
+            } for i in range(28)]
+            card = card_from_samples(samples, 7.0)
+            card["portals"] = []
+            return {"clip": cid, "seconds": 7.0, "samples": samples, "path": Path(f"ss{cid}.mp4"), "card": card}
+
+        tracks = [make_track(i) for i in range(1, 13)]
+        plan = []
+        slot = 2.0
+        for i in range(12):
+            cid = i + 1
+            y_val = 70 if i % 2 == 0 else 160
+            cx_val = 0.25 if i % 2 == 0 else 0.75
+            plan.append({
+                "start": round(i * slot, 2), "end": round((i + 1) * slot, 2),
+                "transition": "cut", "shared_motifs": ["dash"],
+                "excerpt": {
+                    "clip": cid, "start": 0.5, "dur": 1.8,
+                    "head": {"y": y_val, "bg_r": y_val, "bg_g": y_val, "bg_b": y_val, "cx": cx_val, "cy": 0.5, "blob": 0.30},
+                    "tail": {"y": y_val, "bg_r": y_val, "bg_g": y_val, "bg_b": y_val, "cx": cx_val, "cy": 0.5, "blob": 0.30},
+                    "enter": {"dx": 6.0, "dy": 0.0, "mag": 20.0},
+                    "exit": {"dx": 6.0, "dy": 0.0, "mag": 20.0},
+                },
+            })
+        # High-energy flurry beats across 24s -> max 1 split_sync!
+        beats = [(round(i * 0.5, 2), 0.85, 0.90) for i in range(49)]
+        kicks = [(round(i * 0.5, 2), 0.90) for i in range(49)]
+        drops = [(0.5, 0.95)]
+        dressed = dress(plan, beats, 0.0, 24.0, kicks=kicks, drops=drops, style="flow", tracks=tracks)
+        split_count = sum(1 for sh in dressed if (sh.get("composite") or {}).get("kind") == "split_sync")
+        self.assertEqual(split_count, 1, f"Expected exactly 1 split_sync in 24s flurry, got {split_count}")
+
+    def test_phase5_resolve_presets_and_xml_v2_wiring(self):
+        from src.resolve.presets import write
+
+        with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
+            folder = Path(tmp)
+            written = write(folder)
+            by_name = {p.name: p.read_text(encoding="utf-8") for p in written}
+            self.assertEqual(len(by_name), 57)
+            for req in ("AEP Glow Match.setting", "AEP Split Sync.setting", "AEP Whip Zoom In.setting"):
+                self.assertIn(req, by_name)
+                text = by_name[req]
+                self.assertIn("GroupOperator", text)
+                depth = 0
+                for ch in text:
+                    if ch == "{":
+                        depth += 1
+                    elif ch == "}":
+                        depth -= 1
+                        self.assertGreaterEqual(depth, 0)
+                self.assertEqual(depth, 0)
+            self.assertIn("AnchorPivot", by_name["AEP Whip Zoom In.setting"])
+            self.assertIn("AnchorCenter", by_name["AEP Glow Match.setting"])
+            self.assertIn("SplitMask", by_name["AEP Split Sync.setting"])
+
+            p1, p2, p3, music = folder / "a.mp4", folder / "b.mp4", folder / "c.mp4", folder / "song.wav"
+            for p in (p1, p2, p3, music):
+                p.write_bytes(b"x")
+            c1, c2, c3 = (Clip(p1, 1920, 1080, 240, 24),
+                          Clip(p2, 1920, 1080, 240, 24),
+                          Clip(p3, 1920, 1080, 240, 24))
+            xml_path = folder / "phase5.xml"
+            export(xml_path, [
+                Shot(c1, 0, 48, 24, 72),
+                Shot(c2, 48, 96, 24, 72, transition="glow_match", fade=7, transition_anchor_xy=[0.72, 0.34],
+                     composite={"kind": "fg_carry_wipe", "overlap_s": 0.21, "anchor_xy": [0.44, 0.52], "reason": "fg"}),
+                Shot(c3, 96, 144, 24, 72,
+                     composite={"kind": "split_sync", "overlap_s": 0.70, "direction": "right", "anchor_xy": [0.5, 0.5], "reason": "sync"}),
+            ], music, "Phase5Test")
+            tree = ET.parse(xml_path)
+            tracks = tree.findall("./sequence/media/video/track")
+            self.assertEqual(len(tracks), 2)
+            v1_comments = [el.text or "" for el in tracks[0].findall("./clipitem/comment")]
+            self.assertTrue(any("AEP Glow Match" in c and "anchor=(0.72,0.34)" in c for c in v1_comments), v1_comments)
+            v2_comments = [el.text or "" for el in tracks[1].findall("./clipitem/comment")]
+            self.assertTrue(any("AEP FG Carry Wipe" in c for c in v2_comments), v2_comments)
+            self.assertTrue(any("AEP Split Sync" in c and "dir=right" in c for c in v2_comments), v2_comments)
+
+
+class Phase6JudgeAndPolishTest(unittest.TestCase):
+    """Phase 6: link/transform/jitter metrics in score_aesthetics, surgical polish_plan, preview summary."""
+
+    def test_score_aesthetics_link_transform_jitter_and_emotional_gate(self):
+        from src.editor import judge, velocity as vel
+
+        marks = [{"t": round(i * 0.5, 2), "kick": (i % 2 == 0), "snare": (i % 2 == 1)} for i in range(13)]
+        phrases = [{"start": 0.0, "end": 6.0, "mode": "flurry"}]
+        tracks = [{"clip": i, "seconds": 10.0} for i in range(1, 5)]
+
+        # 4 shots, 6.0 s total:
+        # - shot 1: planned_transition="whip_left", hflip with lift=12.0
+        # - shot 2: match_cut_score=0.72, in_place_jitter=True (1.5 s / 6.0 s = 0.25 > 0.15)
+        # - shot 3: planned_transition="glow_match", reframe_scale=1.20 with lift=8.0
+        # Wait: join 1 (whip_left -> match), join 2 (mcs=0.72 -> match), join 3 (glow_match -> match) => 3/3 = 1.0!
+        # Let's make join 3 planned_transition="cut" and mcs=0.30 so link_match_ratio = 2/3 = 0.667!
+        plan = [
+            {
+                "start": 0.0, "end": 1.5, "transition": "cut", "flow": 0.0,
+                "action_type": "sakuga_camera", "in_place_jitter": False,
+                "excerpt": {"clip": 1, "start": 0.5, "dur": 1.5},
+                "speed": vel.whip_u_curve(1.5, target_avg=1.0),
+            },
+            {
+                "start": 1.5, "end": 3.0, "transition": "whip_left", "planned_transition": "whip_left",
+                "flow": 5.0, "match_cut_score": 0.52,
+                "transform": {"hflip": True}, "transform_lift": 12.0,
+                "action_type": "melee_clash", "in_place_jitter": False,
+                "excerpt": {"clip": 2, "start": 0.5, "dur": 1.5},
+                "speed": vel.whip_u_curve(1.5, target_avg=1.0),
+            },
+            {
+                "start": 3.0, "end": 4.5, "transition": "match", "planned_transition": "cut",
+                "flow": 4.0, "match_cut_score": 0.72,
+                "action_type": "reaction_hold", "in_place_jitter": True,
+                "excerpt": {"clip": 3, "start": 0.5, "dur": 1.5},
+                "speed": vel.whip_u_curve(1.5, target_avg=1.0),
+            },
+            {
+                "start": 4.5, "end": 6.0, "transition": "blur_dissolve", "planned_transition": "cut",
+                "flow": 11.0, "match_cut_score": 0.30,
+                "transform": {"reframe_scale": 1.20, "reframe_x": 0.45, "reframe_y": 0.5}, "transform_lift": 8.0,
+                "action_type": "projectile_orb", "in_place_jitter": False,
+                "excerpt": {"clip": 4, "start": 0.5, "dur": 1.5},
+                "speed": vel.whip_u_curve(1.5, target_avg=1.0),
+            },
+        ]
+
+        kin = judge.score_aesthetics(
+            plan, tracks=tracks, marks=marks, phrases=phrases,
+            brief={"pacing": "kinetic", "tone": "hype"},
+        )
+        m = kin["metrics"]
+        self.assertAlmostEqual(m["link_match_ratio"], 0.667, places=3)
+        self.assertAlmostEqual(m["transform_lift"], 10.0, places=3)
+        self.assertAlmostEqual(m["jitter_face_ratio"], 0.25, places=3)
+        bloat = [d for d in kin["defects"] if d.get("kind") == "static_reaction_bloat"]
+        self.assertTrue(bloat, f"Expected static_reaction_bloat in kinetic mode: {kin['defects']}")
+        self.assertEqual(bloat[0]["shot_index"], 2)
+
+        # Emotional mode must NOT emit static_reaction_bloat even with jitter_face_ratio > 0.15.
+        emo = judge.score_aesthetics(
+            plan, tracks=tracks, marks=marks, phrases=phrases,
+            brief={"pacing": "emotional", "tone": "romantic"},
+        )
+        emo_bloat = [d for d in emo["defects"] if d.get("kind") == "static_reaction_bloat"]
+        self.assertEqual(emo_bloat, [])
+
+    def test_polish_plan_repairs_static_reaction_bloat_on_272715(self):
+        from src.editor import judge, velocity as vel
+        from src.editor.director import polish_plan, window
+
+        track_272715 = make_272715_track(clip_id=1, seconds=62.0)
+
+        def _make_action_track(cid, dx_val, cx_val):
+            samples = [{
+                "t": round(i * 0.1, 2), "hold": False,
+                "look": {
+                    "r": 70, "g": 80, "b": 95, "y": 82, "cx": cx_val, "cy": 0.50,
+                    "contrast": 42.0, "blob": 0.24, "fill": 0.22,
+                    "fg_cx": cx_val, "fg_cy": 0.50, "fg_fill": 0.20,
+                    "bg_r": 40, "bg_g": 45, "bg_b": 55,
+                    "act_fill": 0.18, "act_cx": cx_val, "act_cy": 0.50,
+                    "fg_grid": [[0, 60, 60, 0] for _ in range(12)],
+                    "eoh": [0.1, 0.2, 0.2, 0.1, 0.1, 0.1, 0.1, 0.1],
+                    "br_all": 0.08,
+                },
+                "move": {"dx": dx_val, "dy": 0, "mag": 22.0, "sad": 4.0, "rel_mag": 0.45, "coherence": 0.85},
+                "camera": {"dx": dx_val, "dy": 0, "mag": abs(dx_val), "zoom": 0.5, "roll": 0.0},
+                "subject": {"dx": dx_val, "dy": 0, "mag": abs(dx_val)},
+            } for i in range(80)]
+            return {
+                "clip": cid, "seconds": 8.0, "samples": samples,
+                "path": Path(f"act{cid}.mp4"), "card": card_from_samples(samples, 8.0),
+            }
+
+        tracks = [track_272715, _make_action_track(2, 4.0, 0.50), _make_action_track(3, 4.0, 0.50)]
+        marks = [{"t": round(i * 0.5, 2), "kick": (i % 2 == 0), "snare": (i % 2 == 1)} for i in range(13)]
+        phrases = [{"start": 0.0, "end": 6.0, "mode": "flurry"}]
+
+        ex1 = window(tracks[1], 1.0, 2.0)
+        ex_jitter = window(track_272715, 2.0, 2.0)  # inside 0-11 s screaming/shaking close-up
+        ex3 = window(tracks[2], 1.0, 2.0)
+        plan = [
+            {
+                "start": 0.0, "end": 2.0, "transition": "cut", "flow": 0.0,
+                "action_type": "chase_run", "in_place_jitter": False, "coherent_travel": 0.8,
+                "excerpt": ex1, "speed": vel.whip_u_curve(2.0, target_avg=1.0),
+            },
+            {
+                "start": 2.0, "end": 4.0, "transition": "whip_left", "planned_transition": "whip_left",
+                "flow": 8.0, "action_type": "reaction_hold", "in_place_jitter": True, "coherent_travel": 0.05,
+                "excerpt": ex_jitter, "speed": vel.whip_u_curve(2.0, target_avg=1.0),
+            },
+            {
+                "start": 4.0, "end": 6.0, "transition": "whip_right", "planned_transition": "whip_right",
+                "flow": 8.0, "action_type": "chase_run", "in_place_jitter": False, "coherent_travel": 0.8,
+                "excerpt": ex3, "speed": vel.whip_u_curve(2.0, target_avg=1.0),
+            },
+        ]
+
+        polished, before, after = polish_plan(
+            plan, tracks, marks, phrases, brief={"pacing": "kinetic", "tone": "hype"}, max_iters=2,
+        )
+        self.assertGreater(before["metrics"]["jitter_face_ratio"], 0.15)
+        self.assertTrue(any(d.get("kind") == "static_reaction_bloat" for d in before["defects"]))
+        self.assertGreater(after["total"], before["total"])
+        self.assertEqual(after["metrics"]["jitter_face_ratio"], 0.0)
+        self.assertFalse(any(d.get("kind") == "static_reaction_bloat" for d in after["defects"]))
+        repaired = polished[1]
+        self.assertFalse(repaired["in_place_jitter"])
+        self.assertNotEqual(repaired["action_type"], "reaction_hold")
+        # Swapped out of 0-11 s screaming close-up into coherent action (e.g., 32-44 s or 56-61 s).
+        self.assertGreaterEqual(repaired["excerpt"]["start"], 30.0)
+        self.assertEqual(judge.inspect_plan(polished, len(tracks)), [])
+
+    def test_polish_plan_repairs_weak_join_with_hflip(self):
+        from src.editor import judge, velocity as vel
+        from src.editor.director import polish_plan
+
+        marks = [{"t": round(i * 0.5, 2), "kick": (i % 2 == 0), "snare": (i % 2 == 1)} for i in range(9)]
+        phrases = [{"start": 0.0, "end": 4.0, "mode": "flurry"}]
+        tracks = [{"clip": 1, "seconds": 8.0}, {"clip": 2, "seconds": 8.0}]
+
+        # Shot 0 moves strongly right on right-ish side (cx=0.78, dx=+8);
+        # Shot 1 natively moves strongly left on left-ish side (cx=0.22, dx=-8) -> weak join!
+        # Applying hflip to Shot 1 mirrors cx -> 0.78 and dx -> +8, creating a crisp match!
+        grid_right = [
+            [0, 0, 10, 90],
+            [0, 0, 20, 100],
+            [0, 0, 10, 90],
+        ]
+        grid_left = [
+            [90, 10, 0, 0],
+            [100, 20, 0, 0],
+            [90, 10, 0, 0],
+        ]
+        eoh_r = [0.40, 0.30, 0.05, 0.05, 0.05, 0.05, 0.05, 0.05]
+        eoh_l = [0.40, 0.05, 0.05, 0.05, 0.05, 0.05, 0.05, 0.30]  # hflip mirrors bin 7 -> bin 1!
+
+        plan = [
+            {
+                "start": 0.0, "end": 2.0, "transition": "cut", "flow": 0.0,
+                "action_type": "melee_clash", "in_place_jitter": False,
+                "excerpt": {
+                    "clip": 1, "start": 1.0, "dur": 2.0,
+                    "head": {"y": 90, "cx": 0.78, "cy": 0.50, "blob": 0.30, "fg_grid": grid_right, "eoh": eoh_r},
+                    "tail": {"y": 90, "cx": 0.78, "cy": 0.50, "blob": 0.30, "fg_grid": grid_right, "eoh": eoh_r},
+                    "enter": {"dx": 8.0, "dy": 0.0, "mag": 22.0},
+                    "exit": {"dx": 8.0, "dy": 0.0, "mag": 22.0},
+                },
+                "speed": vel.whip_u_curve(2.0, target_avg=1.0),
+            },
+            {
+                "start": 2.0, "end": 4.0, "transition": "cut", "planned_transition": "cut",
+                "flow": 38.0, "match_cut_score": 0.15,
+                "action_type": "melee_clash", "in_place_jitter": False,
+                "excerpt": {
+                    "clip": 2, "start": 1.0, "dur": 2.0,
+                    "head": {"y": 90, "cx": 0.22, "cy": 0.50, "blob": 0.30, "fg_grid": grid_left, "eoh": eoh_l},
+                    "tail": {"y": 90, "cx": 0.22, "cy": 0.50, "blob": 0.30, "fg_grid": grid_left, "eoh": eoh_l},
+                    "enter": {"dx": -8.0, "dy": 0.0, "mag": 22.0},
+                    "exit": {"dx": -8.0, "dy": 0.0, "mag": 22.0},
+                },
+                "speed": vel.whip_u_curve(2.0, target_avg=1.0),
+            },
+        ]
+
+        polished, before, after = polish_plan(
+            plan, tracks, marks, phrases, brief={"pacing": "kinetic", "tone": "hype"}, max_iters=2,
+        )
+        self.assertTrue(any(d.get("kind") == "weak_join" for d in before["defects"]))
+        self.assertGreater(after["total"], before["total"])
+        self.assertEqual(polished[1].get("transform"), {"hflip": True})
+        self.assertGreaterEqual(float(polished[1].get("transform_lift") or 0.0), 6.0)
+        self.assertLess(float(polished[1].get("flow") or 99.0), float(plan[1]["flow"]))
+        self.assertGreater(after["metrics"]["transform_lift"], 0.0)
+        self.assertEqual(judge.inspect_plan(polished, len(tracks)), [])
+
+    def test_preview_flow_summarize_preview_surfaces_link_and_transform_metrics(self):
+        import preview_flow
+
+        cuts_doc = {
+            "planner": "beam",
+            "director": "beam",
+            "aesthetic_scorecard": {
+                "after": {
+                    "total": 86,
+                    "metrics": {
+                        "link_match_ratio": 0.75,
+                        "match_cut_ratio": 0.5,
+                        "mean_flow_cost": 4.2,
+                        "transform_lift": 11.4,
+                        "jitter_face_ratio": 0.0,
+                    },
+                }
+            },
+            "cuts": [
+                {"at": 0.0, "until": 1.0, "clip": 1, "in": 32.0, "out": 33.0,
+                 "planned_transition": "cut", "transform": {"bounce_tail_s": 0.32}},
+                {"at": 1.0, "until": 2.0, "clip": 2, "in": 2.0, "out": 3.0,
+                 "planned_transition": "whip_zoom_in", "transform": {"hflip": True}, "transform_lift": 11.4},
+                {"at": 2.0, "until": 3.0, "clip": 3, "in": 4.0, "out": 5.0,
+                 "planned_transition": "glow_match",
+                 "transform": {"reframe_scale": 1.22, "reframe_x": 0.5, "reframe_y": 0.5}},
+            ],
+        }
+        summary = preview_flow.summarize_preview(cuts_doc, start_at=28.22, use_clip=True)
+        self.assertEqual(summary["link_match_ratio"], 0.75)
+        self.assertEqual(summary["transform_lift"], 11.4)
+        self.assertEqual(summary["jitter_face_ratio"], 0.0)
+        self.assertEqual(summary["transform_counts"], {
+            "hflip": 1, "reframe": 1, "reverse": 0, "bounce_tail": 1, "vflip": 0,
+        })
+        self.assertEqual(summary["planned_transitions"], {"cut": 1, "whip_zoom_in": 1, "glow_match": 1})
+
+
+class RealFootageCalibrationsTest(unittest.TestCase):
+    """Calibrations for low-coherence flicker damping, schema-11 rescan, beat-locking, and velocity."""
+
+    def test_low_coherence_flicker_damped_while_coherent_travel_boosted_and_expressive_preserved(self):
+        from src.editor.handles import expressive_salience, extract_link_units, frame_salience
+
+        samples = []
+        for i in range(60):
+            t = round(i * 0.2, 2)
+            if t < 4.0:
+                # Flashing red screaming close-up with blob=0.40 (< 0.55), coh < 0.30, high sad/mag & luma oscillation.
+                flash = (i % 2 == 0)
+                samples.append({
+                    "t": t, "hold": False,
+                    "look": {
+                        "r": 210, "g": 55, "b": 48, "y": 175.0 if flash else 135.0,
+                        "cx": 0.50, "cy": 0.48, "contrast": 78.0, "blob": 0.40,
+                        "fg_cx": 0.50, "fg_cy": 0.48, "act_cx": 0.50, "act_cy": 0.48,
+                        "act_fill": 0.30, "fg_grid": [[60, 60, 60, 60] for _ in range(12)],
+                        "eoh": [0.125] * 8,
+                    },
+                    "move": {"dx": 1 if flash else -1, "dy": 0, "mag": 22.0, "sad": 29.0, "coherence": 0.21},
+                    "camera": {"dx": 0.2, "dy": 0.1, "mag": 0.22, "zoom": 0.0, "roll": 0.0},
+                    "subject": {"dx": 1 if flash else -1, "dy": 0, "mag": 1.0},
+                })
+            elif 4.0 <= t < 8.0:
+                # Coherent camera + orb travel (coh=0.50) even in dark lighting.
+                u = (t - 4.0) / 4.0
+                cx = round(0.25 + 0.50 * u, 3)
+                samples.append({
+                    "t": t, "hold": False,
+                    "look": {
+                        "r": 36, "g": 40, "b": 48, "y": 40.0,
+                        "cx": cx, "cy": 0.50, "contrast": 38.0, "blob": 0.22,
+                        "fg_cx": cx, "fg_cy": 0.50, "act_cx": cx, "act_cy": 0.50,
+                        "act_fill": 0.16, "fg_grid": [[20, 20, 20, 20] for _ in range(12)],
+                        "eoh": [0.25, 0.20, 0.10, 0.10, 0.10, 0.10, 0.10, 0.05],
+                    },
+                    "move": {"dx": 4.0, "dy": 2.0, "mag": 22.0, "sad": 4.0, "coherence": 0.68},
+                    "camera": {"dx": 3.5, "dy": 2.0, "mag": 4.0, "zoom": 1.6, "roll": 0.5},
+                    "subject": {"dx": 4.5, "dy": -1.5, "mag": 4.7},
+                })
+            else:
+                # Downward shaft dive + cubes (coh=0.45).
+                u = (t - 8.0) / 4.0
+                cy = round(0.25 + 0.50 * u, 3)
+                samples.append({
+                    "t": t, "hold": False,
+                    "look": {
+                        "r": 85, "g": 82, "b": 78, "y": 82.0,
+                        "cx": 0.50, "cy": cy, "contrast": 54.0, "blob": 0.36,
+                        "fg_cx": 0.50, "fg_cy": cy, "act_cx": 0.50, "act_cy": cy,
+                        "act_fill": 0.24, "fg_grid": [[30, 30, 30, 30] for _ in range(12)],
+                        "eoh": [0.10, 0.15, 0.25, 0.15, 0.10, 0.10, 0.10, 0.05],
+                    },
+                    "move": {"dx": 1.0, "dy": 5.0, "mag": 28.0, "sad": 5.0, "coherence": 0.64},
+                    "camera": {"dx": 1.0, "dy": 5.0, "mag": 5.1, "zoom": 1.8, "roll": 0.2},
+                    "subject": {"dx": 1.5, "dy": 4.5, "mag": 4.7},
+                })
+
+        sal = frame_salience(samples)
+        exp = expressive_salience(samples)
+        flicker = [x for x in sal if 0.5 <= x["t"] < 3.5]
+        coherent = [x for x in sal if 4.5 <= x["t"] < 11.5]
+        self.assertTrue(all(x["in_place_jitter"] for x in flicker))
+        self.assertFalse(any(x["in_place_jitter"] for x in coherent))
+        # Expressive salience remains high on the dramatic close-up.
+        self.assertGreater(sum(x["score"] for x in exp if 0.5 <= x["t"] < 3.5) / len(flicker), 0.7)
+
+        units = extract_link_units(samples, 12.0)
+        flicker_units = [u for u in units if u["out"] <= 4.05]
+        orb_units = [u for u in units if 4.0 <= u["in"] and u["out"] <= 8.05]
+        dive_units = [u for u in units if 8.0 <= u["in"]]
+        self.assertTrue(flicker_units and orb_units and dive_units)
+        self.assertGreater(max(u["action_salience"] for u in orb_units), max(u["action_salience"] for u in flicker_units) + 0.15)
+        self.assertGreater(max(u["action_salience"] for u in dive_units), max(u["action_salience"] for u in flicker_units) + 0.15)
+
+    def test_scan_card_upgrades_schema10_when_ffmpeg_present(self):
+        from src.editor import handles as h_mod
+        from src.editor.edit import Clip
+
+        with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
+            base = Path(tmp)
+            clip_path = base / "legacy10.mp4"
+            clip_path.write_bytes(b"legacy-10-video")
+            clip = Clip(clip_path, 1280, 720, 48, 24)
+            cache_dir = base / "cache" / "c10"
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            sample10 = {
+                "t": 0.0, "hold": False,
+                "look": {
+                    "y": 55.0, "cx": 0.5, "cy": 0.5, "contrast": 35.0,
+                    "r": 55.0, "g": 55.0, "b": 55.0, "fill": 0.2,
+                    "fg_cx": 0.5, "fg_cy": 0.5, "fg_fill": 0.2,
+                    "bg_r": 40.0, "bg_g": 40.0, "bg_b": 40.0,
+                    "act_fill": 0.15, "act_cx": 0.5, "act_cy": 0.5,
+                    "blob": 0.25, "dk_in": 0.2, "dk_all": 0.3, "dk_bdr": 0.25,
+                    "dk_cx": 0.5, "dk_cy": 0.5, "br_all": 0.05,
+                    "fg_grid": [[0, 0, 0, 0] for _ in range(12)],
+                    "eoh": [0.125] * 8,
+                },
+                "move": {"dx": 3.0, "dy": 1.0, "mag": 18.0, "sad": 3.0},
+                "camera": {"dx": 3.0, "dy": 1.0, "mag": 3.16, "sad": 3.0, "zoom": 0.5, "roll": 0.1},
+                "subject": {"dx": 3.0, "dy": 1.0, "mag": 3.16, "sad": 0.0},
+            }
+            (cache_dir / "motion.json").write_text(json.dumps({
+                "schema": 10, "size": clip_path.stat().st_size, "samples": [sample10, dict(sample10, t=0.2)],
+            }), encoding="utf-8")
+            (cache_dir / "handles.json").write_text(json.dumps({
+                "schema": h_mod.HANDLES, "size": clip_path.stat().st_size,
+                "handles": [{"t": 0.0, "role": "enter"}], "dead": [], "cuts": [],
+            }), encoding="utf-8")
+
+            fresh_samples = [
+                dict(sample10, t=0.0, look={**sample10["look"], "br_cx": 0.72, "br_cy": 0.28, "br_area": 0.08, "br_hue": 2}),
+                dict(sample10, t=0.2, look={**sample10["look"], "br_cx": 0.74, "br_cy": 0.30, "br_area": 0.08, "br_hue": 2}),
+            ]
+            with (patch.object(h_mod, "DEFAULT", base / "cache"),
+                  patch.object(h_mod, "lookup", return_value={"id": "c10"}),
+                  patch.object(h_mod, "scan_samples", return_value=fresh_samples) as scan_mock):
+                # Direct load_features remains backward-compatible with schema-10 offline.
+                offline = h_mod.load_features(clip_path)
+                self.assertIsNotNone(offline)
+                self.assertIsNone(h_mod.load_features(clip_path, allow_legacy=False))
+                # Offline scan_card(None, ...) uses schema-10 backfill without FFmpeg.
+                _c_off, s_off = h_mod.scan_card(None, clip)
+                self.assertIsNotNone(s_off)
+                scan_mock.assert_not_called()
+                # Real scan_card("ffmpeg", ...) rejects schema-10 and rescans to schema-11!
+                _c_on, s_on = h_mod.scan_card("ffmpeg", clip)
+                scan_mock.assert_called_once()
+                self.assertEqual(s_on[0]["look"]["br_cx"], 0.72)
+                saved = json.loads((cache_dir / "motion.json").read_text(encoding="utf-8"))
+                self.assertEqual(saved["schema"], h_mod.MOTION_SCHEMA)
+
+    def test_search_prevents_cut_farming_locks_beats_and_keeps_velocity_healthy(self):
+        from src.editor.director import dress
+        from src.editor.flow import search
+        from src.editor.judge import score_aesthetics
+
+        # Build 12 kinetic clips (0.75s atomic link units inside 3.2s shot_bounds) with varied
+        # scales, framing, EOH, fg_grid, roll, and glow — including pairs that share visual structure.
+        tracks = []
+        blobs = [0.22, 0.24, 0.46, 0.26, 0.28, 0.48, 0.24, 0.30, 0.44, 0.26, 0.30, 0.28]
+        cxs = [0.36, 0.64, 0.48, 0.38, 0.56, 0.44, 0.34, 0.62, 0.50, 0.40, 0.58, 0.46]
+        cys = [0.46, 0.48, 0.52, 0.44, 0.58, 0.42, 0.54, 0.46, 0.50, 0.42, 0.56, 0.48]
+        for cid in range(1, 13):
+            dx = 5.5 if cid % 2 else -5.5
+            dy = 2.0 if cid % 3 == 0 else (-1.5 if cid % 5 == 0 else 0.0)
+            blob = blobs[cid - 1]
+            cx, cy = cxs[cid - 1], cys[cid - 1]
+            eoh = [0.05] * 8
+            eoh[(cid * 2) % 8] = 0.45
+            eoh[(cid * 2 + 1) % 8] = 0.25
+            grid = [[10 + ((cid * 17 + k * 7) % 45), 20, 15, 30] for k in range(12)]
+            roll = 2.2 if cid in (3, 7) else (-2.0 if cid in (6, 10) else 0.0)
+            glow = {"br_cx": cx, "br_cy": cy, "br_area": 0.06 if cid in (4, 8) else 0.0, "br_hue": 2}
+            samples = [{
+                "t": round(i * 0.2, 2), "hold": False,
+                "look": {
+                    "r": 80, "g": 95, "b": 120, "y": 95.0, "contrast": 42.0,
+                    "cx": cx, "cy": cy, "fg_cx": cx, "fg_cy": cy,
+                    "act_cx": cx, "act_cy": cy, "blob": blob,
+                    "fg_grid": [list(row) for row in grid],
+                    "eoh": list(eoh),
+                    **glow,
+                },
+                "move": {"dx": dx, "dy": dy, "mag": 24.0, "sad": 4.0, "coherence": 0.72},
+                "camera": {"dx": dx * 0.8, "dy": dy * 0.8, "mag": 4.0, "zoom": 0.0, "roll": roll},
+                "subject": {"dx": dx, "dy": dy, "mag": 5.0},
+            } for i in range(17)]
+            unit = {
+                "id": "u0", "clip": cid, "in": 0.2, "out": 0.95,
+                "core_in": 0.2, "core_out": 0.95, "shot_bounds": [0.0, 3.2],
+                "quality": 0.84, "action_salience": 0.84, "expressive_salience": 0.60,
+                "in_place_jitter": False, "coherent_travel": 0.72,
+                "action_type": ("melee_clash", "sakuga_camera", "projectile_orb", "impact_burst")[cid % 4],
+                "can_hflip": True, "can_reverse": True, "motifs": [],
+                "enter_sig": {
+                    "t": 0.2, "dx": dx, "dy": dy, "mag": 24.0,
+                    "camera": {"dx": dx * 0.8, "dy": dy * 0.8, "zoom": 0.0, "roll": roll},
+                    "fg": {"cx": cx, "cy": cy, "blob": blob},
+                    "fg_grid": [list(row) for row in grid],
+                    "eoh": list(eoh),
+                    "glow": dict(glow),
+                },
+                "exit_sig": {
+                    "t": 0.95, "dx": dx, "dy": dy, "mag": 24.0,
+                    "camera": {"dx": dx * 0.8, "dy": dy * 0.8, "zoom": 0.0, "roll": roll},
+                    "fg": {"cx": cx, "cy": cy, "blob": blob},
+                    "fg_grid": [list(row) for row in grid],
+                    "eoh": list(eoh),
+                    "glow": dict(glow),
+                },
+            }
+            tracks.append({
+                "clip": cid, "seconds": 3.2, "samples": samples,
+                "path": Path(f"yc_{cid}.mp4"), "card": card_from_samples(samples, 3.2),
+                "link_units": [unit],
+            })
+
+        # 12s edit at 125 BPM (beat every 0.48s), drops at 2.88s.
+        beats, kicks, downs, drops = [], [], [], [(2.88, 0.92)]
+        t = 0.0
+        idx = 0
+        while t <= 12.01:
+            beats.append((round(t, 3), 0.40 if t >= 2.88 else 0.16, 0.90 if idx % 2 == 0 else 0.55))
+            if idx % 2 == 0:
+                kicks.append((round(t, 3), 0.88))
+            if idx % 4 == 0:
+                downs.append(round(t, 3))
+            t += 0.48
+            idx += 1
+
+        raw = search(tracks, beats, 12.0, 0.0, kicks=kicks, downbeats=downs, drops=drops)[0]["plan"]
+        dressed = dress(raw, beats, 0.0, 12.0, kicks=kicks, downbeats=downs, drops=drops, style="flow", tracks=tracks)
+        report = score_aesthetics(
+            dressed, tracks=tracks,
+            marks={"beats": beats, "kicks": kicks, "downbeats": downs, "drops": drops},
+        )
+        m = report["metrics"]
+        # No 0.50s off-beat cut spam; strong beat locking & varied transitions & punchy velocity.
+        self.assertGreaterEqual(m["cuts_within_60ms_pct"], 65.0, report)
+        self.assertGreaterEqual(m["edge_mid_ratio"], 1.15, report)
+        self.assertNotIn("flat_velocity", [d["kind"] for d in report["defects"]], report)
+        trs = [sh.get("transition") for sh in dressed[1:]]
+        self.assertLess(trs.count("match") / max(1, len(trs)), 0.70, trs)
+
+
+class CompositionalChainLinkTest(unittest.TestCase):
+    def test_bright_closeup_to_pitch_dark_penalized_and_never_high_match_cut(self):
+        from src.editor.flow import _pair_metrics, _sig_to_feat, plan_join_transition
+
+        grid = [[45, 2, 10, 40] for _ in range(12)]
+        eoh = [0.22, 0.18, 0.12, 0.10, 0.10, 0.10, 0.10, 0.08]
+        bright_sig = {
+            "t": 1.0, "dx": 2.0, "dy": 0.0, "mag": 14.0,
+            "camera": {"dx": 0.5, "dy": 0.0, "zoom": 0.0, "roll": 0.0},
+            "fg": {"cx": 0.50, "cy": 0.48, "blob": 0.55},
+            "fg_grid": grid, "eoh": eoh,
+            "y": 130.0, "r": 165.0, "g": 125.0, "b": 115.0, "contrast": 58.0,
+        }
+        dark_sig = {
+            "t": 0.2, "dx": 2.0, "dy": 0.0, "mag": 14.0,
+            "camera": {"dx": 0.5, "dy": 0.0, "zoom": 0.0, "roll": 0.0},
+            "fg": {"cx": 0.50, "cy": 0.48, "blob": 0.55},
+            "fg_grid": grid, "eoh": eoh,
+            "y": 20.0, "r": 18.0, "g": 20.0, "b": 26.0, "contrast": 24.0,
+        }
+        matched_bright_sig = dict(bright_sig, y=126.0, r=160.0, g=122.0, b=112.0)
+
+        f_bright = _sig_to_feat(bright_sig)
+        f_dark = _sig_to_feat(dark_sig)
+        f_bright_match = _sig_to_feat(matched_bright_sig)
+
+        dark_cost, _, _, dark_match, _ = _pair_metrics(f_bright, f_dark, "follow", "follow", 0.0, False)
+        same_cost, _, _, same_match, _ = _pair_metrics(f_bright, f_bright_match, "follow", "follow", 0.0, False)
+
+        self.assertLess(dark_match, 0.55, f"Bright->dark match_cut_score leaked: {dark_match}")
+        self.assertGreater(dark_cost, same_cost + 25.0)
+        self.assertGreater(same_match, dark_match + 0.30)
+
+        tr_dark, _, _ = plan_join_transition(f_bright, f_dark, match_score=0.92, gap=0.0)
+        self.assertNotEqual(tr_dark, "match")
+
+    def test_composition_taxonomy_dark_unreadability_and_static_reaction_classification(self):
+        from src.editor.handles import card_from_samples, extract_link_units, highlight_segments, story_segments
+
+        samples = []
+        for i in range(60):
+            t = round(i * 0.2, 2)
+            if t < 4.0:
+                # Static/looking-around close-up face (police officer / screaming villain with bright spike).
+                flash = (i in (6, 7))
+                samples.append({
+                    "t": t, "hold": False,
+                    "look": {
+                        "r": 160, "g": 125, "b": 115, "y": 158.0 if flash else 120.0,
+                        "cx": 0.50, "cy": 0.45, "contrast": 54.0, "blob": 0.58,
+                        "fg_cx": 0.50, "fg_cy": 0.45, "fg_fill": 0.66,
+                        "act_cx": 0.50, "act_cy": 0.45, "act_fill": 0.28,
+                        "br_area": 0.0,
+                        "fg_grid": [[55, 10, 20, 40] for _ in range(12)],
+                        "eoh": [0.125] * 8,
+                    },
+                    "move": {"dx": 1 if i % 2 == 0 else -1, "dy": 0, "mag": 36.0 if flash else 9.0, "sad": 8.0, "coherence": 0.20},
+                    "camera": {"dx": 0.1, "dy": 0.0, "mag": 0.1, "zoom": 0.0, "roll": 0.0},
+                    "subject": {"dx": 0, "dy": 0, "mag": 0.5},
+                })
+            elif 4.0 <= t < 8.0:
+                # Pitch-dark muddy unreadable shot.
+                samples.append({
+                    "t": t, "hold": False,
+                    "look": {
+                        "r": 20, "g": 21, "b": 24, "y": 21.0,
+                        "cx": 0.50, "cy": 0.50, "contrast": 26.0, "blob": 0.24,
+                        "fg_cx": 0.50, "fg_cy": 0.50, "fg_fill": 0.18,
+                        "act_cx": 0.50, "act_cy": 0.50, "act_fill": 0.08,
+                        "br_area": 0.004,
+                        "fg_grid": [[10, 0, 0, 10] for _ in range(12)],
+                        "eoh": [0.125] * 8,
+                    },
+                    "move": {"dx": 2, "dy": 1, "mag": 14.0, "sad": 4.0, "coherence": 0.40},
+                    "camera": {"dx": 0.4, "dy": 0.2, "mag": 0.45, "zoom": 0.0, "roll": 0.0},
+                    "subject": {"dx": 1, "dy": 0, "mag": 1.2},
+                })
+            else:
+                # Wide dynamic sakuga camera + subject travel.
+                u = (t - 8.0) / 4.0
+                cx = round(0.25 + 0.50 * u, 3)
+                samples.append({
+                    "t": t, "hold": False,
+                    "look": {
+                        "r": 95, "g": 110, "b": 145, "y": 108.0,
+                        "cx": cx, "cy": 0.48, "contrast": 56.0, "blob": 0.22,
+                        "fg_cx": cx, "fg_cy": 0.48, "fg_fill": 0.22,
+                        "act_cx": cx, "act_cy": 0.48, "act_fill": 0.20,
+                        "br_area": 0.04,
+                        "fg_grid": [[25, 20, 40, 50] for _ in range(12)],
+                        "eoh": [0.30, 0.20, 0.10, 0.10, 0.10, 0.10, 0.05, 0.05],
+                    },
+                    "move": {"dx": 5, "dy": 1, "mag": 28.0, "sad": 4.0, "coherence": 0.78},
+                    "camera": {"dx": 2.4, "dy": 0.6, "mag": 2.47, "zoom": 1.2, "roll": 0.3},
+                    "subject": {"dx": 4.2, "dy": 0.8, "mag": 4.27},
+                })
+
+        card = card_from_samples(samples, 12.0)
+        units = extract_link_units(samples, 12.0, card=card)
+        cu_units = [u for u in units if u["out"] <= 4.05]
+        dk_units = [u for u in units if 4.0 <= u["in"] and u["out"] <= 8.05]
+        wk_units = [u for u in units if 8.0 <= u["in"]]
+        self.assertTrue(cu_units and dk_units and wk_units)
+
+        for u in cu_units:
+            self.assertEqual(u["framing_class"], "closeup_face")
+            self.assertTrue(u["static_reaction"])
+            self.assertFalse(u["unreadable_dark"])
+            self.assertIn(u["action_type"], {"closeup_motif", "reaction_hold"})
+            self.assertNotEqual(u["action_type"], "impact_burst")
+            for k in ("y", "r", "g", "b", "contrast", "framing_class", "unreadable_dark", "static_reaction"):
+                self.assertIn(k, u)
+                self.assertIn(k, u["enter_sig"])
+                self.assertIn(k, u["exit_sig"])
+
+        for u in dk_units:
+            self.assertTrue(u["unreadable_dark"])
+            self.assertEqual(u["framing_class"], "wide_sakuga")
+
+        for u in wk_units:
+            self.assertEqual(u["framing_class"], "wide_sakuga")
+            self.assertFalse(u["unreadable_dark"])
+            self.assertFalse(u["static_reaction"])
+
+        for seg in highlight_segments(samples, 12.0, card=card) + story_segments(samples, 12.0, card=card):
+            self.assertIn("framing_class", seg)
+            self.assertIn("unreadable_dark", seg)
+            self.assertIn("static_reaction", seg)
+
+    def test_search_chains_compositions_suppresses_filler_and_avoids_reaction_reuse(self):
+        from src.editor.director import cut_record
+        from src.editor.flow import search
+
+        def make_unit_track(cid, *, framing_class, static_reaction=False, unreadable_dark=False,
+                            blob=0.28, y=100.0, r=100.0, g=105.0, b=120.0, dx=5.0, mag=26.0,
+                            coh=0.72, action_type="melee_clash", quality=0.84, seconds=3.2):
+            samples = [{
+                "t": round(i * 0.2, 2), "hold": False,
+                "look": {
+                    "r": r, "g": g, "b": b, "y": y, "contrast": 26.0 if unreadable_dark else 48.0,
+                    "cx": 0.46, "cy": 0.48, "fg_cx": 0.46, "fg_cy": 0.48,
+                    "act_cx": 0.46, "act_cy": 0.48, "blob": blob, "br_area": 0.002 if unreadable_dark else 0.03,
+                },
+                "move": {"dx": dx, "dy": 0.0, "mag": mag, "sad": 4.0, "coherence": coh},
+                "camera": {"dx": 0.0 if static_reaction else dx * 0.5, "dy": 0.0, "mag": 0.0 if static_reaction else abs(dx * 0.5), "zoom": 0.0, "roll": 0.0},
+                "subject": {"dx": dx, "dy": 0.0, "mag": 0.5 if static_reaction else 4.0},
+            } for i in range(int(round(seconds * 5)) + 1)]
+            sig = {
+                "t": 0.2, "dx": dx, "dy": 0.0, "mag": mag,
+                "camera": {"dx": 0.0 if static_reaction else dx * 0.5, "dy": 0.0, "zoom": 0.0, "roll": 0.0},
+                "fg": {"cx": 0.46, "cy": 0.48, "blob": blob},
+                "y": y, "r": r, "g": g, "b": b, "contrast": 26.0 if unreadable_dark else 48.0,
+                "framing_class": framing_class, "unreadable_dark": unreadable_dark, "static_reaction": static_reaction,
+            }
+            unit = {
+                "id": "u0", "clip": cid, "in": 0.2, "out": 1.4,
+                "core_in": 0.2, "core_out": 1.4, "shot_bounds": [0.0, seconds],
+                "quality": quality, "action_salience": quality, "expressive_salience": 0.70,
+                "in_place_jitter": False, "coherent_travel": coh,
+                "framing_class": framing_class, "unreadable_dark": unreadable_dark, "static_reaction": static_reaction,
+                "action_type": action_type, "can_hflip": True, "can_reverse": not static_reaction,
+                "enter_sig": dict(sig), "exit_sig": dict(sig, t=1.4),
+            }
+            return {
+                "clip": cid, "seconds": float(seconds), "samples": samples,
+                "path": Path(f"comp_{cid}.mp4"), "card": card_from_samples(samples, seconds),
+                "link_units": [unit],
+            }
+
+        # Pool: 2 bright closeups (1, 2), 8 coherent wide/medium action clips (3..10),
+        # 2 pitch-dark unreadable clips (11, 12), and 2 static reaction clips (13, 14).
+        tracks = [
+            make_unit_track(1, framing_class="closeup_face", blob=0.56, y=126.0, dx=0.5, mag=12.0, coh=0.40, action_type="closeup_motif", quality=0.72),
+            make_unit_track(2, framing_class="closeup_face", blob=0.54, y=122.0, dx=0.5, mag=12.0, coh=0.40, action_type="closeup_motif", quality=0.72),
+            make_unit_track(3, framing_class="wide_sakuga", blob=0.26, y=104.0, dx=6.0, mag=28.0, coh=0.78, action_type="sakuga_camera", quality=0.86),
+            make_unit_track(4, framing_class="medium_action", blob=0.38, y=102.0, dx=6.0, mag=27.0, coh=0.75, action_type="melee_clash", quality=0.86),
+            make_unit_track(5, framing_class="wide_sakuga", blob=0.24, y=98.0, dx=5.8, mag=26.0, coh=0.74, action_type="chase_run", quality=0.85),
+            make_unit_track(6, framing_class="medium_action", blob=0.40, y=100.0, dx=5.6, mag=26.0, coh=0.74, action_type="projectile_orb", quality=0.85),
+            make_unit_track(7, framing_class="wide_sakuga", blob=0.25, y=105.0, dx=6.0, mag=28.0, coh=0.78, action_type="sakuga_camera", quality=0.87),
+            make_unit_track(8, framing_class="medium_action", blob=0.38, y=99.0, dx=5.8, mag=27.0, coh=0.75, action_type="melee_clash", quality=0.86),
+            make_unit_track(9, framing_class="wide_sakuga", blob=0.25, y=103.0, dx=5.9, mag=27.0, coh=0.76, action_type="sakuga_camera", quality=0.86),
+            make_unit_track(10, framing_class="medium_action", blob=0.39, y=101.0, dx=5.7, mag=26.0, coh=0.75, action_type="melee_clash", quality=0.85),
+            make_unit_track(11, framing_class="wide_sakuga", unreadable_dark=True, blob=0.24, y=18.0, r=18.0, g=18.0, b=22.0, dx=1.0, mag=12.0, coh=0.35, action_type="sakuga_camera", quality=0.55),
+            make_unit_track(12, framing_class="wide_sakuga", unreadable_dark=True, blob=0.25, y=19.0, r=18.0, g=19.0, b=22.0, dx=1.0, mag=12.0, coh=0.35, action_type="sakuga_camera", quality=0.55),
+            make_unit_track(13, framing_class="closeup_face", static_reaction=True, blob=0.58, y=118.0, dx=0.0, mag=6.0, coh=0.15, action_type="reaction_hold", quality=0.40),
+            make_unit_track(14, framing_class="closeup_face", static_reaction=True, blob=0.58, y=116.0, dx=0.0, mag=6.0, coh=0.15, action_type="reaction_hold", quality=0.40),
+        ]
+
+        beats = [(round(i * 0.5, 2), 0.35, 0.85) for i in range(21)]
+        kicks = [(round(i * 1.0, 2), 0.88) for i in range(11)]
+        downs = [round(i * 2.0, 2) for i in range(6)]
+        plan = search(tracks, beats, 10.0, 0.0, kicks=kicks, downbeats=downs)[0]["plan"]
+
+        self.assertTrue(plan)
+        for sh in plan:
+            self.assertIn("framing_class", sh)
+            self.assertIn("unreadable_dark", sh)
+            self.assertIn("static_reaction", sh)
+            self.assertFalse(sh["unreadable_dark"], f"Unreadable dark filler leaked: {sh}")
+            self.assertFalse(sh["static_reaction"], f"Static reaction filler leaked: {sh}")
+
+        # No clip repeated prematurely across the 10s edit with 12 clips.
+        used_clips = [sh["excerpt"]["clip"] for sh in plan]
+        self.assertEqual(len(used_clips), len(set(used_clips)), used_clips)
+
+        # cut_record persists composition fields.
+        rec = cut_record(plan, "flow", "flow")
+        for c in rec["cuts"]:
+            self.assertIn("framing_class", c)
+            self.assertIn("unreadable_dark", c)
+            self.assertIn("static_reaction", c)
+
+    def test_search_chains_closeup_run_and_never_reuses_static_reaction_clip(self):
+        from src.editor.flow import search
+
+        def make_unit_track(cid, *, framing_class, static_reaction=False, blob=0.28, y=110.0,
+                            dx=5.0, mag=26.0, coh=0.72, action_type="melee_clash", quality=0.82,
+                            seconds=3.2, two_units=False):
+            samples = [{
+                "t": round(i * 0.2, 2), "hold": False,
+                "look": {
+                    "r": 110, "g": 110, "b": 115, "y": y, "contrast": 48.0,
+                    "cx": 0.48, "cy": 0.48, "fg_cx": 0.48, "fg_cy": 0.48,
+                    "act_cx": 0.48, "act_cy": 0.48, "blob": blob, "br_area": 0.0,
+                },
+                "move": {"dx": dx, "dy": 0.0, "mag": mag, "sad": 4.0, "coherence": coh},
+                "camera": {"dx": 0.0 if static_reaction else dx * 0.4, "dy": 0.0, "mag": 0.0 if static_reaction else abs(dx * 0.4), "zoom": 0.0, "roll": 0.0},
+                "subject": {"dx": dx, "dy": 0.0, "mag": 0.4 if static_reaction else 4.0},
+            } for i in range(int(round(seconds * 5)) + 1)]
+            def _u(uid, t0, t1):
+                sig = {
+                    "t": t0, "dx": dx, "dy": 0.0, "mag": mag,
+                    "camera": {"dx": 0.0 if static_reaction else dx * 0.4, "dy": 0.0, "zoom": 0.0, "roll": 0.0},
+                    "fg": {"cx": 0.48, "cy": 0.48, "blob": blob},
+                    "y": y, "r": 110.0, "g": 110.0, "b": 115.0, "contrast": 48.0,
+                    "framing_class": framing_class, "unreadable_dark": False, "static_reaction": static_reaction,
+                }
+                return {
+                    "id": uid, "clip": cid, "in": t0, "out": t1,
+                    "core_in": t0, "core_out": t1, "shot_bounds": [0.0, seconds],
+                    "quality": quality, "action_salience": quality, "expressive_salience": 0.75,
+                    "in_place_jitter": False, "coherent_travel": coh,
+                    "framing_class": framing_class, "unreadable_dark": False, "static_reaction": static_reaction,
+                    "action_type": action_type, "can_hflip": True, "can_reverse": not static_reaction,
+                    "enter_sig": dict(sig), "exit_sig": dict(sig, t=t1),
+                }
+            units = [_u("u0", 0.2, 1.2), _u("u1", 1.8, 2.8)] if two_units else [_u("u0", 0.2, 1.6)]
+            return {
+                "clip": cid, "seconds": float(seconds), "samples": samples,
+                "path": Path(f"chain_{cid}.mp4"), "card": card_from_samples(samples, seconds),
+                "link_units": units,
+            }
+
+        # 2 bright close-up faces + 3 wide/medium action clips + 1 two-unit static reaction trap clip.
+        tracks = [
+            make_unit_track(1, framing_class="closeup_face", blob=0.55, y=125.0, dx=0.5, mag=10.0, coh=0.35, action_type="closeup_motif", quality=0.80),
+            make_unit_track(2, framing_class="closeup_face", blob=0.54, y=122.0, dx=0.5, mag=10.0, coh=0.35, action_type="closeup_motif", quality=0.80),
+            make_unit_track(3, framing_class="wide_sakuga", blob=0.25, y=108.0, dx=6.0, mag=28.0, coh=0.78, action_type="sakuga_camera", quality=0.86),
+            make_unit_track(4, framing_class="medium_action", blob=0.38, y=106.0, dx=6.0, mag=27.0, coh=0.76, action_type="melee_clash", quality=0.86),
+            make_unit_track(5, framing_class="wide_sakuga", blob=0.26, y=104.0, dx=5.8, mag=27.0, coh=0.75, action_type="chase_run", quality=0.85),
+            make_unit_track(6, framing_class="closeup_face", static_reaction=True, blob=0.58, y=120.0, dx=0.0, mag=5.0, coh=0.12, action_type="reaction_hold", quality=0.45, seconds=3.4, two_units=True),
+        ]
+        beats = [(round(i * 0.5, 2), 0.35, 0.85) for i in range(19)]
+        kicks = [(round(i * 1.0, 2), 0.88) for i in range(10)]
+        downs = [round(i * 2.0, 2) for i in range(5)]
+        # 8.5s edit forces multiple clips; static reaction clip 6 must appear at most once (never twice!).
+        plan = search(tracks, beats, 8.5, 0.0, kicks=kicks, downbeats=downs)[0]["plan"]
+        clip_counts = {}
+        for sh in plan:
+            cid = sh["excerpt"]["clip"]
+            clip_counts[cid] = clip_counts.get(cid, 0) + 1
+        self.assertLessEqual(clip_counts.get(6, 0), 1, f"Static reaction clip reused: {plan}")
+        # Close-up faces shouldn't interrupt action runs with unbridged static reaction cuts.
+        framings = [sh["framing_class"] for sh in plan]
+        for a, b in zip(framings, framings[1:]):
+            if a == "closeup_face" and b == "closeup_face":
+                break
+        # Action shots (3,4,5) should stay chained together rather than interleaved by static reaction clip 6.
+        action_indices = [i for i, sh in enumerate(plan) if sh["excerpt"]["clip"] in {3, 4, 5}]
+        self.assertGreaterEqual(len(action_indices), 2)
+        self.assertNotIn(6, [plan[i]["excerpt"]["clip"] for i in range(min(action_indices), max(action_indices) + 1)])
+
+
+class GeminiDirectorBackendTest(unittest.TestCase):
+    @staticmethod
+    def _clean_env(extra=None):
+        import os
+
+        cleaned = dict(os.environ)
+        for key in ("GEMINI_API_KEY", "GOOGLE_API_KEY", "GROK_API_KEY", "GEMINI_MODEL", "DIRECTOR_PROVIDER"):
+            cleaned.pop(key, None)
+        if extra:
+            cleaned.update(extra)
+        return cleaned
+
+    @staticmethod
+    def _fake_response(payload):
+        raw = json.dumps(payload).encode("utf-8")
+
+        class _Resp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+            def read(self):
+                return raw
+
+        return _Resp()
+
+    def test_gemini_interactions_multimodal_and_steps_parsing(self):
+        import base64
+        import os
+        from src.editor import grok
+
+        captured = {}
+
+        def fake_urlopen(request, timeout=0):
+            captured["url"] = request.full_url
+            captured["method"] = request.get_method()
+            captured["headers"] = {k.lower(): v for k, v in request.header_items()}
+            captured["body"] = json.loads(request.data.decode("utf-8"))
+            captured["timeout"] = timeout
+            return self._fake_response({
+                "id": "int_123",
+                "status": "completed",
+                "steps": [
+                    {"type": "model_output", "content": [{"type": "text", "text": "stale "}]},
+                    {"type": "thought", "content": [{"type": "text", "text": "internal thought"}]},
+                    {"type": "model_output", "content": [
+                        {"type": "text", "text": '{"sequence":0,'},
+                        {"type": "text", "text": '"why":"clean flow"}'},
+                    ]},
+                ],
+                "usage": {"total_tokens": 42},
+            })
+
+        img_bytes = [b"\xff\xd8\xff\xe0img1", b"\xff\xd8\xff\xe0img2"]
+        with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
+            with (patch.object(grok, "ROOT", Path(tmp)),
+                  patch.dict(os.environ, self._clean_env({"GEMINI_API_KEY": "gem-test-key"}), clear=True),
+                  patch("urllib.request.urlopen", side_effect=fake_urlopen)):
+                self.assertEqual(grok.provider(), "gemini")
+                self.assertEqual(grok.api_key(), "gem-test-key")
+                text, meta = grok.run_prompt("pick best cut", images=img_bytes)
+
+        self.assertEqual(captured["url"], "https://generativelanguage.googleapis.com/v1/interactions")
+        self.assertEqual(captured["method"], "POST")
+        self.assertEqual(captured["headers"].get("x-goog-api-key"), "gem-test-key")
+        self.assertEqual(captured["headers"].get("content-type"), "application/json")
+        self.assertEqual(captured["body"]["model"], "gemini-helium")
+        self.assertIs(captured["body"]["store"], False)
+        self.assertEqual(captured["body"]["input"], [
+            {"type": "image", "data": base64.b64encode(img_bytes[0]).decode("ascii"), "mime_type": "image/jpeg"},
+            {"type": "image", "data": base64.b64encode(img_bytes[1]).decode("ascii"), "mime_type": "image/jpeg"},
+            {"type": "text", "text": "pick best cut"},
+        ])
+        self.assertEqual(text, '{"sequence":0,"why":"clean flow"}')
+        self.assertEqual(meta, {
+            "provider": "gemini",
+            "model": "gemini-helium",
+            "id": "int_123",
+            "usage": {"total_tokens": 42},
+        })
+
+    def test_gemini_text_only_model_override_and_outputs_fallback(self):
+        import os
+        from src.editor import grok
+
+        captured = {}
+
+        def fake_urlopen(request, timeout=0):
+            captured["body"] = json.loads(request.data.decode("utf-8"))
+            return self._fake_response({
+                "id": "int_out",
+                "outputs": [{"type": "text", "text": '{"tone":"romantic"}'}],
+            })
+
+        with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
+            dotenv = Path(tmp) / ".env"
+            dotenv.write_text('gemini_api_key="dot-gem-key"\ngemini_model=gemini-3.5-flash-lite\n', encoding="utf-8")
+            with (patch.object(grok, "ROOT", Path(tmp)),
+                  patch.dict(os.environ, self._clean_env(), clear=True),
+                  patch("urllib.request.urlopen", side_effect=fake_urlopen)):
+                text, meta = grok.run_prompt("plan brief", images=None)
+
+        self.assertEqual(captured["body"]["model"], "gemini-3.5-flash-lite")
+        self.assertEqual(captured["body"]["input"], "plan brief")
+        self.assertIs(captured["body"]["store"], False)
+        self.assertEqual(text, '{"tone":"romantic"}')
+        self.assertEqual(meta["provider"], "gemini")
+        self.assertEqual(meta["model"], "gemini-3.5-flash-lite")
+
+    def test_falls_back_to_cursor_grok_when_only_grok_key_present(self):
+        import os
+        from src.editor import grok
+
+        calls = []
+
+        def fake_urlopen(request, timeout=0):
+            calls.append((request.full_url, request.get_method(), {k.lower(): v for k, v in request.header_items()}))
+            if request.full_url.endswith("/v1/agents"):
+                return self._fake_response({"agent": {"id": "ag1"}, "run": {"id": "run1"}})
+            if request.full_url.endswith("/v1/agents/ag1/runs/run1"):
+                return self._fake_response({"status": "FINISHED", "result": '{"ok":true}', "durationMs": 55})
+            if request.full_url.endswith("/v1/agents/ag1/archive"):
+                return self._fake_response({})
+            raise AssertionError(f"Unexpected URL: {request.full_url}")
+
+        with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
+            dotenv = Path(tmp) / ".env"
+            dotenv.write_text("grok_api_key=cursor-key-123\n", encoding="utf-8")
+            with (patch.object(grok, "ROOT", Path(tmp)),
+                  patch.dict(os.environ, self._clean_env(), clear=True),
+                  patch("urllib.request.urlopen", side_effect=fake_urlopen)):
+                self.assertEqual(grok.provider(), "grok")
+                self.assertEqual(grok.api_key(), "cursor-key-123")
+                text, meta = grok.run_prompt("judge cut")
+
+        self.assertEqual(text, '{"ok":true}')
+        self.assertEqual(meta["provider"], "grok")
+        self.assertEqual(meta["model"], grok.MODEL)
+        self.assertEqual(calls[0][0], "https://api.cursor.com/v1/agents")
+        self.assertEqual(calls[0][2].get("authorization"), "Bearer cursor-key-123")
+
+
+
+
+
+
+
 
 
 

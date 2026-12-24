@@ -330,11 +330,22 @@ def _kinetic_list(raw_scores, samples):
         if i < len(raw_scores or []):
             entry = raw_scores[i]
             if isinstance(entry, dict):
-                vals.append(float(entry.get("kinetic", entry.get("score", 0.0)) or 0.0))
+                vals.append(float(entry.get("score", entry.get("kinetic", 0.0)) or 0.0))
                 continue
         mag = float((item.get("move") or {}).get("mag") or 0)
         vals.append(_clamp(mag / 40.0, 0.0, 1.0))
     return vals
+
+
+def _salience_flags(raw_scores, n):
+    jitters = [False] * n
+    travels = [0.0] * n
+    for i in range(min(n, len(raw_scores or []))):
+        entry = raw_scores[i]
+        if isinstance(entry, dict):
+            jitters[i] = bool(entry.get("in_place_jitter", False))
+            travels[i] = float(entry.get("coherent_travel") or 0.0)
+    return jitters, travels
 
 
 def times_for(seconds):
@@ -347,24 +358,6 @@ def times_for(seconds):
     else:
         count = 8
     return [round(min(seconds - 0.05, max(0.04, seconds * (i + 0.5) / count)), 2) for i in range(count)]
-
-
-def handle_times(card, seconds):
-    """Prefer cut-handle frames so vision sees the moments we may actually join on."""
-    handles = (card or {}).get("handles") or []
-    times = []
-    for item in handles:
-        if item.get("role") not in {"enter", "peak", "impact", "exit"}:
-            continue
-        when = round(min(seconds - 0.05, max(0.04, float(item.get("t", 0)))), 2)
-        if not times or when > times[-1] + 0.12:
-            times.append(when)
-    if len(times) >= 2:
-        if len(times) > 8:
-            step = (len(times) - 1) / 7
-            times = [times[round(i * step)] for i in range(8)]
-        return times
-    return times_for(seconds)
 
 
 def _format_frame_descriptors(raw_entries):
@@ -385,17 +378,18 @@ def _format_frame_descriptors(raw_entries):
     return out
 
 
-def moment_stamps(track, max_frames=32):
+def moment_stamps(track, max_frames=48):
     """Select shot-representative timestamps across both action and calm/expressive scenes.
 
-    Caps at <= 16 frames (1 4x4 sheet) for clips <= 35s and <= 32 frames (2 sheets) for > 35s.
+    Caps at <= 16 frames (1 sheet) for <= 35s, <= 32 frames (2 sheets) for <= 55s,
+    and <= 48 frames (3 sheets) for > 55s clips.
     Returns descriptors with 1-based idx, per-sheet tile label ('R1C1'..), t, shot_start, shot_end.
     """
     seconds = float((track or {}).get("seconds") or 0.0)
     if seconds <= 0:
         return []
-    cap = min(int(max_frames), 16 if seconds <= 35.0 else 32)
-    cap = max(1, cap)
+    tier_cap = 16 if seconds <= 35.0 else (32 if seconds <= 55.0 else 48)
+    cap = max(1, min(int(max_frames), tier_cap))
     samples = (track or {}).get("samples") or []
     safe_hi = max(0.04, seconds - 0.05)
 
@@ -431,10 +425,14 @@ def moment_stamps(track, max_frames=32):
         contrast = float((item.get("look") or {}).get("contrast") or 0)
         return contrast < 8.0 and float((item.get("move") or {}).get("mag") or 0) < 1.0
 
-    def _best_in(indices, allow_dead=False):
+    def _best_in(indices, allow_dead=False, mode="max"):
         pool = [i for i in indices if allow_dead or not _is_dead(i)]
         if not pool:
             return None
+        if mode == "kin":
+            return max(pool, key=lambda i: (kin_scores[i], expr_scores[i]))
+        if mode == "expr":
+            return max(pool, key=lambda i: (expr_scores[i] - (0.08 if samples[i].get("hold") else 0.0), kin_scores[i]))
         return max(pool, key=lambda i: (
             max(kin_scores[i], expr_scores[i]),
             expr_scores[i] - (0.08 if samples[i].get("hold") else 0.0),
@@ -448,17 +446,35 @@ def moment_stamps(track, max_frames=32):
         if not idxs:
             # Sample right near shot midpoint when no sample falls strictly inside.
             mid = _clamp((shot_start + shot_end) * 0.5, 0.04, safe_hi)
-            candidates.append({"t": mid, "shot_start": shot_start, "shot_end": shot_end, "score": 0.25, "shot": True})
+            candidates.append({
+                "t": mid, "shot_start": shot_start, "shot_end": shot_end,
+                "score": 0.25, "kin": 0.25, "expr": 0.25, "shot": True,
+            })
             continue
         best = _best_in(idxs, allow_dead=False)
         if best is None:
             continue
         best_t = _clamp(float(samples[best].get("t") or shot_start), 0.04, safe_hi)
         best_score = max(kin_scores[best], expr_scores[best])
-        candidates.append({"t": best_t, "shot_start": shot_start, "shot_end": shot_end, "score": best_score, "shot": True})
+        candidates.append({
+            "t": best_t, "shot_start": shot_start, "shot_end": shot_end,
+            "score": best_score, "kin": kin_scores[best], "expr": expr_scores[best], "shot": True,
+        })
+
+        # Surface distinct expressive peak if separated from action peak on medium/long shots.
+        span = shot_end - shot_start
+        if span >= 3.2:
+            alt = _best_in(idxs, allow_dead=False, mode="expr" if kin_scores[best] >= expr_scores[best] else "kin")
+            if alt is not None:
+                alt_t = _clamp(float(samples[alt].get("t") or shot_start), 0.04, safe_hi)
+                if abs(alt_t - best_t) >= 0.9:
+                    candidates.append({
+                        "t": alt_t, "shot_start": shot_start, "shot_end": shot_end,
+                        "score": max(kin_scores[alt], expr_scores[alt]) * 0.96,
+                        "kin": kin_scores[alt], "expr": expr_scores[alt], "shot": False,
+                    })
 
         # For continuous shots > 5.0s, add interior beat frames every ~3.0s so mid-shot shifts show up.
-        span = shot_end - shot_start
         if span > 5.0:
             n_beats = max(2, int(round(span / 3.0)))
             step = span / n_beats
@@ -466,7 +482,7 @@ def moment_stamps(track, max_frames=32):
                 ws = shot_start + b * step
                 we = shot_start + (b + 1) * step
                 sub_idxs = [i for i in idxs if ws <= float(samples[i].get("t") or 0) < we]
-                sub_best = _best_in(sub_idxs, allow_dead=False)
+                sub_best = _best_in(sub_idxs, allow_dead=False, mode="kin" if b % 2 == 0 else "expr")
                 if sub_best is None:
                     continue
                 sub_t = _clamp(float(samples[sub_best].get("t") or ws), 0.04, safe_hi)
@@ -477,13 +493,15 @@ def moment_stamps(track, max_frames=32):
                     "shot_start": shot_start,
                     "shot_end": shot_end,
                     "score": max(kin_scores[sub_best], expr_scores[sub_best]) * 0.95,
+                    "kin": kin_scores[sub_best],
+                    "expr": expr_scores[sub_best],
                     "shot": False,
                 })
 
     if not candidates:
         best = _best_in(list(range(len(samples))), allow_dead=True)
         mid = _clamp(float(samples[best].get("t") or seconds * 0.5), 0.04, safe_hi) if best is not None else seconds * 0.5
-        candidates = [{"t": mid, "shot_start": 0.0, "shot_end": seconds, "score": 0.2, "shot": True}]
+        candidates = [{"t": mid, "shot_start": 0.0, "shot_end": seconds, "score": 0.2, "kin": 0.2, "expr": 0.2, "shot": True}]
 
     # Deduplicate near-identical timestamps while keeping the higher-scoring entry.
     candidates.sort(key=lambda item: item["t"])
@@ -496,34 +514,54 @@ def moment_stamps(track, max_frames=32):
             deduped.append(item)
 
     if len(deduped) > cap:
-        # Preserve timeline coverage: divide into cap buckets and keep the best frame per bucket.
+        # Preserve timeline coverage: time-bucket across [0..seconds], alternating action & expressive peaks.
         chosen = []
-        bucket_size = len(deduped) / cap
-        for i in range(cap):
-            lo = int(round(i * bucket_size))
-            hi = int(round((i + 1) * bucket_size))
-            hi = max(lo + 1, min(len(deduped), hi))
-            bucket = deduped[lo:hi]
-            best = max(bucket, key=lambda x: (x["score"], 1 if x.get("shot") else 0))
+        used_t = set()
+        bucket_w = seconds / cap
+        for b in range(cap):
+            lo_t = b * bucket_w
+            hi_t = (b + 1) * bucket_w
+            bucket = [x for x in deduped if lo_t <= x["t"] < hi_t and x["t"] not in used_t]
+            if not bucket:
+                continue
+            if seconds > 35.0:
+                if b % 2 == 0:
+                    best = max(bucket, key=lambda x: (x.get("kin", x["score"]), x["score"], 1 if x.get("shot") else 0))
+                else:
+                    best = max(bucket, key=lambda x: (x.get("expr", x["score"]), x["score"], 1 if x.get("shot") else 0))
+            else:
+                best = max(bucket, key=lambda x: (x["score"], 1 if x.get("shot") else 0))
             chosen.append(best)
-        deduped = chosen
+            used_t.add(best["t"])
+        if len(chosen) < cap:
+            rest = sorted((x for x in deduped if x["t"] not in used_t), key=lambda x: -x["score"])
+            for x in rest:
+                if len(chosen) >= cap:
+                    break
+                chosen.append(x)
+                used_t.add(x["t"])
+        deduped = sorted(chosen, key=lambda x: x["t"])
 
     return _format_frame_descriptors(deduped)
 
 
-def _infer_local_mood_tags(window, mag, contrast, blob, fg_fill):
+def _infer_local_mood_tags(window, mag, contrast, blob, fg_fill, is_jitter=False, is_dynamic_cam=False):
     tags = []
+    if is_jitter:
+        tags.append("screaming_reaction")
+    if is_dynamic_cam:
+        tags.append("dynamic_camera")
     if blob >= 0.28 or fg_fill >= 0.30:
         tags.append("close_up")
-    if mag >= 18:
+    if mag >= 18 and not is_jitter:
         tags.append("fast_action")
     elif mag < 4:
         tags.append("still")
     if contrast >= 42:
         tags.append("high_contrast")
-    if mag >= 20 and contrast >= 36:
+    if (mag >= 20 or is_dynamic_cam) and contrast >= 36:
         mood = "dramatic"
-    elif mag >= 14:
+    elif mag >= 14 or is_dynamic_cam:
         mood = "energetic"
     elif blob >= 0.28 or fg_fill >= 0.30:
         mood = "intimate"
@@ -532,6 +570,36 @@ def _infer_local_mood_tags(window, mag, contrast, blob, fg_fill):
     if not tags:
         tags.append("portrait" if mood == "intimate" else "scene")
     return mood, tags
+
+
+def _subdivide_long_shots(cuts, samples, kin_scores, expr_scores, max_span=5.5):
+    """Split long uninterrupted shots at salience valleys so no moment exceeds max_span."""
+    times = [float(item.get("t") or 0.0) for item in samples]
+    out_windows = []
+    for start, end in zip(cuts, cuts[1:]):
+        span = end - start
+        if span <= max_span + 0.5:
+            out_windows.append((start, end))
+            continue
+        parts = max(2, int(math.ceil(span / max_span)))
+        splits = [start]
+        for p in range(1, parts):
+            ideal = start + span * (p / parts)
+            lo_t = max(splits[-1] + 1.2, ideal - 0.6)
+            hi_t = min(end - 1.2, ideal + 0.6)
+            if lo_t <= hi_t:
+                cands = [i for i, t in enumerate(times) if lo_t <= t <= hi_t]
+                if cands:
+                    valley_i = min(cands, key=lambda k: max(kin_scores[k], expr_scores[k]))
+                    splits.append(round(times[valley_i], 2))
+                    continue
+            if splits[-1] + 1.2 <= end - 1.2:
+                splits.append(round(ideal, 2))
+        splits.append(end)
+        for a, b in zip(splits, splits[1:]):
+            if b - a >= 0.2:
+                out_windows.append((a, b))
+    return out_windows
 
 
 def local_moments(track):
@@ -566,11 +634,41 @@ def local_moments(track):
     expr_scores = _score_list(expr_raw, len(samples))
     sal_raw = sal_fn(samples) if sal_fn else []
     kin_scores = _kinetic_list(sal_raw, samples)
-    moments = []
-    for idx, (start, end) in enumerate(zip(cuts, cuts[1:]), 1):
+    jitters, travels = _salience_flags(sal_raw, len(samples))
+
+    max_span = 5.5 if seconds > 25.0 else 6.5
+    windows = _subdivide_long_shots(cuts, samples, kin_scores, expr_scores, max_span=max_span)
+
+    scored_windows = []
+    for start, end in windows:
         win_pairs = [(i, item) for i, item in enumerate(samples) if start <= float(item.get("t") or 0) < end]
         if not win_pairs:
             win_pairs = list(enumerate(samples))
+        idxs = [i for i, _ in win_pairs]
+        kin_mean = sum(kin_scores[i] for i in idxs) / len(idxs)
+        kin_peak = max(kin_scores[i] for i in idxs)
+        expr_mean = sum(expr_scores[i] for i in idxs) / len(idxs)
+        expr_peak = max(expr_scores[i] for i in idxs)
+        action_score = 0.55 * kin_mean + 0.45 * kin_peak
+        expr_score = 0.55 * expr_mean + 0.45 * expr_peak
+        sal_score = max(action_score, expr_score, kin_peak, expr_peak)
+        scored_windows.append((start, end, win_pairs, action_score, expr_score, sal_score, kin_peak, expr_peak))
+
+    target_cap = min(32, max(12, int(seconds / 2.2))) if seconds > 0 else 12
+    if len(scored_windows) > target_cap and seconds > 0:
+        bucket_w = seconds / target_cap
+        buckets = {}
+        for item in scored_windows:
+            mid = 0.5 * (item[0] + item[1])
+            b = min(target_cap - 1, max(0, int(mid / bucket_w)))
+            buckets.setdefault(b, []).append(item)
+        selected = [max(buckets[b], key=lambda w: (w[5], w[3])) for b in sorted(buckets)]
+    else:
+        selected = scored_windows
+
+    moments = []
+    for idx, (start, end, win_pairs, action_score, _expr_score, _sal_score, kin_peak, expr_peak) in enumerate(selected, 1):
+        idxs = [i for i, _ in win_pairs]
         window = [item for _, item in win_pairs]
         mag = sum(float((item.get("move") or {}).get("mag") or 0) for item in window) / len(window)
         dx = sum(float((item.get("move") or {}).get("dx") or 0) for item in window)
@@ -579,7 +677,11 @@ def local_moments(track):
         blob = max(float((item.get("look") or {}).get("blob") or 0) for item in window)
         fg_fill = max(float((item.get("look") or {}).get("fg_fill") or 0) for item in window)
         y_max = max(float((item.get("look") or {}).get("y") or 0) for item in window)
-        expr_peak = max((expr_scores[i] for i, _ in win_pairs), default=0.3)
+
+        jitter_frac = sum(1 for i in idxs if jitters[i]) / len(idxs)
+        coh_travel = sum(travels[i] for i in idxs) / len(idxs)
+        is_jitter = jitter_frac >= 0.5
+        is_coherent_action = (not is_jitter) and (coh_travel >= 0.45 or (kin_peak >= 0.55 and action_score >= 0.42))
 
         def _apex_score(pair):
             i, item = pair
@@ -599,13 +701,27 @@ def local_moments(track):
         else:
             way = "moving up" if dy < 0 else "moving down"
 
-        role = "payoff" if mag >= 16 else "build" if mag >= 8 else "setup"
-        mood, tags = _infer_local_mood_tags(window, mag, contrast, blob, fg_fill)
         camera_axis = _infer_camera_axis(window)
+        is_dynamic_cam = (not is_jitter) and (camera_axis != "static" or coh_travel >= 0.45)
+        if is_jitter:
+            role = "build"
+            intensity = round(_clamp(0.15 + 0.20 * action_score, 0.15, 0.35), 2)
+            importance = round(_clamp(max(expr_peak * 0.55, intensity), 0.25, 0.55), 2)
+        else:
+            role = "payoff" if (mag >= 16 or is_coherent_action) else "build" if mag >= 8 else "setup"
+            raw_int = max(action_score, 0.65 * kin_peak + 0.35 * coh_travel if coh_travel >= 0.35 else 0.0)
+            intensity = round(_clamp(raw_int if sal_raw else mag / 24.0, 0.0, 1.0), 2)
+            if is_coherent_action:
+                importance = round(_clamp(max(expr_peak, 0.85 * intensity + 0.15 * coh_travel, 0.72), 0.0, 1.0), 2)
+            else:
+                importance = round(_clamp(max(expr_peak, intensity * 0.85), 0.0, 1.0), 2)
+
+        mood, tags = _infer_local_mood_tags(
+            window, mag, contrast, blob, fg_fill,
+            is_jitter=is_jitter, is_dynamic_cam=is_dynamic_cam,
+        )
         portal_hint = _infer_portal_hint(track, t_out, end_out)
         motifs = _infer_local_motifs(window, tags, mag, contrast, y_max, portal_hint)
-        intensity = round(_clamp(mag / 24.0, 0.0, 1.0), 2)
-        importance = round(_clamp(max(expr_peak, intensity * 0.8), 0.0, 1.0), 2)
         moments.append({
             "id": f"m{idx}",
             "t": t_out,
@@ -621,10 +737,6 @@ def local_moments(track):
             "importance": importance,
             "intensity": intensity,
         })
-        if len(moments) >= 12:
-            moments[-1]["end"] = round(seconds, 2)
-            moments[-1]["apex_t"] = _norm_apex_t(moments[-1]["apex_t"], moments[-1]["t"], moments[-1]["end"], fill_missing=True)
-            break
     return moments
 
 
@@ -891,20 +1003,42 @@ def _dedupe_moments(moments):
     return out
 
 
+def _needs_local_refresh(cached, seconds):
+    """True when a cached non-vision story on a long clip is sparse or has a collapsed tail."""
+    if not cached or cached.get("source") == "vision":
+        return False
+    moments = cached.get("moments") or []
+    if not moments:
+        return True
+    if seconds > 25.0:
+        if len(moments) < seconds / 6.0:
+            return True
+        for m in moments:
+            try:
+                if float(m.get("end", 0.0)) - float(m.get("t", 0.0)) > 12.0:
+                    return True
+            except (TypeError, ValueError):
+                return True
+    return False
+
+
 def watch_clips(tool, clips, tracks, work, see=None):
     """Return a schema-3 story dict per clip. Vision is used when a caller is provided."""
     work = Path(work)
     stories = []
     sheet_jobs = []
     for index, (clip, track) in enumerate(zip(clips, tracks), 1):
+        seconds = float(track.get("seconds") or (clip.frames / clip.fps if clip.fps else 0.0) or 0.0)
         cached = load_story(clip.path, allow_legacy=True)
-        if cached and (cached.get("source") == "vision" or not see or cached.get("moments")):
+        stale_local = _needs_local_refresh(cached, seconds)
+        if cached and (cached.get("source") == "vision" or not see) and not stale_local:
             stories.append({"clip": index, **cached, "_cached": True})
             continue
+        moments = local_moments(track) if (stale_local or not (cached or {}).get("moments")) else cached["moments"]
         local = {
             "about": (cached or {}).get("about", ""),
             "cast": (cached or {}).get("cast", ""),
-            "moments": (cached or {}).get("moments") or local_moments(track),
+            "moments": moments,
             "source": "local",
         }
         story_rec = {"clip": index, **local}
@@ -912,7 +1046,7 @@ def watch_clips(tool, clips, tracks, work, see=None):
 
         if tool and see:
             descriptors = moment_stamps(track)
-            chunks = [descriptors[off:off + 16] for off in range(0, len(descriptors), 16)][:2]
+            chunks = [descriptors[off:off + 16] for off in range(0, len(descriptors), 16)][:3]
             parts = len(chunks)
             for part_idx, chunk in enumerate(chunks, 1):
                 part_dir = work / (f"clip-{index:02d}" if parts == 1 else f"clip-{index:02d}-p{part_idx}")
