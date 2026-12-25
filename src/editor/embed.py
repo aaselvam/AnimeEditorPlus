@@ -480,7 +480,8 @@ def _encode_images(model, preprocess, torch, image_cls, paths, centers=None, inc
                 if include_hflip:
                     fg_hflip_tensors.append(preprocess(fg_crop.transpose(flip_flag)))
             if include_focal:
-                focal_tensors.append(preprocess(_crop_focal(rgb)))
+                center = centers[idx] if (centers is not None and idx < len(centers)) else (0.50, 0.38)
+                focal_tensors.append(preprocess(_crop_focal(rgb, cx=center[0], cy=center[1])))
     all_tensors = list(tensors)
     if with_fg:
         all_tensors.extend(fg_tensors)
@@ -490,7 +491,7 @@ def _encode_images(model, preprocess, torch, image_cls, paths, centers=None, inc
         all_tensors.extend(focal_tensors)
     rows = []
     target_device = str(device or "cpu")
-    batch_size = 64 if target_device.startswith("cuda") else 16
+    batch_size = 16 if target_device.startswith("cuda") else 8
     with torch.no_grad():
         for start_i in range(0, len(all_tensors), batch_size):
             chunk = torch.stack(all_tensors[start_i:start_i + batch_size], dim=0)
@@ -499,6 +500,9 @@ def _encode_images(model, preprocess, torch, image_cls, paths, centers=None, inc
             feats = model.encode_image(chunk)
             feats = feats / feats.norm(dim=-1, keepdim=True).clamp(min=1e-8)
             rows.extend([round(float(value), 5) for value in row] for row in feats.tolist())
+            if target_device.startswith("cuda") and hasattr(torch.cuda, "empty_cache"):
+                del chunk, feats
+                torch.cuda.empty_cache()
     split = len(paths)
     if not with_fg and not include_focal:
         return rows

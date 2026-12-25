@@ -674,7 +674,8 @@ def shot_filter(effect, frames, blur_in=None, blur_out=None, tint_in=False, tint
     ))
     if normalize:
         parts.append(normalize)
-    if motion_blur and spd_spec is not None and _is_spline_spec(spd_spec):
+    if motion_blur and slowmo_blend and spd_spec is not None and _is_spline_spec(spd_spec):
+        # Rate-aware shutter-blur speed-ups (ceil(rate) frames, capped at 6) on non-RIFE spans.
         span = int(slot_frames) if slot_frames else (int(frames) if frames else 0)
         if span > 0:
             lead = max(0, int(preroll_frames or 0))
@@ -683,8 +684,15 @@ def shot_filter(effect, frames, blur_in=None, blur_out=None, tint_in=False, tint
                 cap=4,
             )
             if fast_ranges:
+                import math as _math
+                peak_r = max(
+                    (velocity.eval_speed(spd_spec, (a + b) * 0.5 / 24.0) for a, b in fast_ranges),
+                    default=2.0,
+                )
+                k_shutter = max(3, min(6, int(_math.ceil(peak_r))))
+                weights = " ".join(["1"] * k_shutter)
                 enable_expr = "+".join(f"between(n,{a},{b})" for a, b in fast_ranges)
-                parts.append(f"tmix=frames=3:weights='1 2 1':enable='{enable_expr}'")
+                parts.append(f"tmix=frames={k_shutter}:weights='{weights}':enable='{enable_expr}'")
     if correct:
         parts.append(
             "colorbalance=rs={r}:gs={g}:bs={b}:rm={r}:gm={g}:bm={b}".format(

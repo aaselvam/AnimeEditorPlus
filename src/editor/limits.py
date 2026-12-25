@@ -16,11 +16,17 @@ JOB_MEMORY = 2 * 1024 ** 3
 ENCODE_MEMORY = 3 * 1024 ** 3
 PROCESS_MEMORY = 1536 * 1024 ** 2
 ENCODE_PROCESS_MEMORY = 2560 * 1024 ** 2
+# Measured cap profile for dedicated GPU ML subprocesses (CUDA torch / RIFE / ESRGAN).
+GPU_JOB_MEMORY = 8 * 1024 ** 3
+GPU_PROCESS_MEMORY = 6 * 1024 ** 3
 CPU_PERCENT = 25
 THREADS = 2
 MAX_PROCESSES = 12
 MIN_FREE_RAM = 1536 * 1024 ** 2
 MIN_FREE_COMMIT = 2 * 1024 ** 3
+START_MAX_SYSTEM_COMMIT_PCT = 80.0
+MAX_SYSTEM_COMMIT_PCT = 88.0
+COMMIT_CRITICAL_PCT = 86.0
 MAX_CAPTURE = 64 * 1024 ** 2
 VRAM_BYTES = 0
 HEADROOM_RECHECK_SECONDS = 2.0
@@ -119,15 +125,104 @@ def top_commit_processes(limit=TOP_COMMIT_COUNT):
         return []
 
 
-def ensure_headroom():
+def _system_commit_pct():
+    if sys.platform != "win32":
+        return 0.0
+    committed, limit, _proc_priv = _windows_commit_snapshot()
+    return (committed / limit) * 100.0 if limit > 0 else 0.0
+
+
+def runtime_broker_commit_mb():
+    """Return ``(total_mb_or_none, [(pid, mb), ...])`` for running RuntimeBroker.exe processes.
+
+    Returns ``(None, [])`` when no ``RuntimeBroker.exe`` process is present so callers
+    never conflate "process not found" with ``0.0`` MB.
+    """
+    if sys.platform != "win32":
+        return None, []
+    try:
+        rows = top_commit_processes(40)
+    except Exception:
+        return None, []
+    brokers = []
+    total = 0.0
+    for name, pid, mem in rows:
+        if name.lower() == "runtimebroker.exe":
+            mb = round(mem / (1024 ** 2), 1)
+            brokers.append((int(pid), mb))
+            total += mb
+    if not brokers:
+        return None, []
+    brokers.sort(key=lambda item: item[1], reverse=True)
+    return round(total, 1), brokers
+
+
+def reset_bloated_runtime_broker(threshold_mb=4096.0):
+    """Restart ``RuntimeBroker.exe`` only when commit >= ``threshold_mb`` (default 4096 MB).
+
+    Returns honest telemetry with ``None`` (JSON ``null``) when the process is absent.
+    Enabled by default via ``features["auto_reset_runtime_broker"] = True``
+    (pass ``--no-auto-reset-broker`` to opt out).
+    """
+    before_mb, before_pids = runtime_broker_commit_mb()
+    if sys.platform != "win32" or before_mb is None or before_mb < float(threshold_mb):
+        return {
+            "reset": False,
+            "present_before": bool(before_pids),
+            "present_after": bool(before_pids),
+            "before_mb": before_mb,
+            "after_mb": before_mb,
+            "before_pids": before_pids,
+            "after_pids": before_pids,
+            "reclaimed_mb": None if before_mb is None else 0.0,
+        }
+    try:
+        subprocess.run(
+            ["taskkill", "/F", "/IM", "RuntimeBroker.exe"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return {
+            "reset": False,
+            "present_before": bool(before_pids),
+            "present_after": bool(before_pids),
+            "before_mb": before_mb,
+            "after_mb": before_mb,
+            "before_pids": before_pids,
+            "after_pids": before_pids,
+            "reclaimed_mb": 0.0,
+        }
+    time.sleep(1.5)
+    after_mb, after_pids = runtime_broker_commit_mb()
+    reclaimed = round(max(0.0, before_mb - (after_mb or 0.0)), 1)
+    return {
+        "reset": True,
+        "present_before": bool(before_pids),
+        "present_after": bool(after_pids),
+        "before_mb": before_mb,
+        "after_mb": after_mb,
+        "before_pids": before_pids,
+        "after_pids": after_pids,
+        "reclaimed_mb": reclaimed,
+    }
+
+
+def ensure_headroom(starting=False):
     free, commit = available_ram(), available_commit()
-    if free < MIN_FREE_RAM or commit < MIN_FREE_COMMIT:
+    sys_pct = _system_commit_pct()
+    cap_pct = START_MAX_SYSTEM_COMMIT_PCT if starting else MAX_SYSTEM_COMMIT_PCT
+    if free < MIN_FREE_RAM or commit < MIN_FREE_COMMIT or sys_pct >= cap_pct:
         time.sleep(HEADROOM_RECHECK_SECONDS)
         free, commit = available_ram(), available_commit()
+        sys_pct = _system_commit_pct()
     job = ENCODE_MEMORY if _encode else JOB_MEMORY
     detail = (
-        f" Free RAM is {free // (1024 ** 2)} MB; free commit is {commit // (1024 ** 2)} MB. "
-        f"AnimeEditor+ job cap is {job // (1024 ** 3)} GB."
+        f" Free RAM is {free // (1024 ** 2)} MB; free commit is {commit // (1024 ** 2)} MB "
+        f"(system commit {sys_pct:.1f}%). AnimeEditor+ job cap is {job // (1024 ** 3)} GB."
         f"{_commit_consumer_note()}"
     )
     if free < MIN_FREE_RAM:
@@ -139,6 +234,13 @@ def ensure_headroom():
         raise ValueError(
             f"Only {commit // (1024 ** 2)} MB of commit is free. "
             f"AnimeEditor+ needs {MIN_FREE_COMMIT // (1024 ** 2)} MB of commit before it starts FFmpeg."
+            f"{detail}")
+    if sys_pct >= cap_pct:
+        label = "startup safety limit" if starting else "safety limit"
+        raise ValueError(
+            f"System commit is at {sys_pct:.1f}% (>= {cap_pct:.0f}% {label}). "
+            f"Pausing to prevent Windows Event ID 2004 crash; run fix_runtimebroker.ps1 -ResetBrokerOnly, "
+            f"pass --auto-reset-broker, or restart the top external process (e.g. RuntimeBroker.exe)."
             f"{detail}")
 
 
@@ -258,27 +360,36 @@ def ffmpeg_args(argv, hwaccel=None):
     return out
 
 
-def arm(encode=False, claim_instance=True, hwaccel="cpu"):
+def arm(encode=False, claim_instance=True, hwaccel="cpu", gpu_worker=False):
     """Apply the process, job, CPU, and GPU caps once."""
     global _armed, _encode, _hwaccel
     mode = _normalize_hwaccel(hwaccel)
     with _lock:
         if _armed:
-            if mode == "nvenc" and _hwaccel != "nvenc":
-                _hwaccel = "nvenc"
+            if mode == "nvenc" or gpu_worker:
+                if mode == "nvenc":
+                    _hwaccel = "nvenc"
                 _unhide_nvidia()
             return
         _encode = bool(encode)
         _hwaccel = mode
-        if mode == "nvenc":
+        if mode == "nvenc" or gpu_worker:
             _unhide_nvidia()
         else:
             _hide_gpu()
         _limit_threads()
         if sys.platform == "win32":
+            try:
+                from . import paths as _paths
+                _paths.WORK.mkdir(parents=True, exist_ok=True)
+                for _d in (_paths.WORK, _paths.LIBRARY, _paths.FOOTAGE, _paths.EDITS, _paths.ROOT):
+                    if _d.exists():
+                        _paths.mark_not_content_indexed(_d)
+            except Exception:
+                pass
             if claim_instance:
                 _claim_instance()
-            _arm_windows(encode)
+            _arm_windows(encode, gpu_worker=gpu_worker)
         _armed = True
 
 
@@ -328,8 +439,9 @@ def _hide_gpu():
 
 
 def _unhide_nvidia():
-    if os.environ.get("CUDA_VISIBLE_DEVICES") == "-1":
-        os.environ.pop("CUDA_VISIBLE_DEVICES", None)
+    for key in ("CUDA_VISIBLE_DEVICES", "GPU_DEVICE_ORDINAL", "HIP_VISIBLE_DEVICES"):
+        if os.environ.get(key) == "-1":
+            os.environ.pop(key, None)
     if os.environ.get("NVIDIA_VISIBLE_DEVICES") == "":
         os.environ.pop("NVIDIA_VISIBLE_DEVICES", None)
 
@@ -337,8 +449,187 @@ def _unhide_nvidia():
 def _limit_threads():
     value = str(THREADS)
     for key in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS",
-                "NUMEXPR_NUM_THREADS", "TORCH_NUM_THREADS", "VECLIB_MAXIMUM_THREADS"):
+                "NUMEXPR_NUM_THREADS", "TORCH_NUM_THREADS", "VECLIB_MAXIMUM_THREADS",
+                "CV_NUM_THREADS"):
         os.environ[key] = value
+    os.environ.setdefault("CUDA_MODULE_LOADING", "LAZY")
+    os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+    os.environ.setdefault("OPENCV_OPENCL_RUNTIME", "disabled")
+    os.environ.setdefault("OPENCV_VIDEOIO_PRIORITY_MSMF", "0")
+
+
+def _windows_commit_snapshot():
+    """Return ``(committed_bytes, commit_limit_bytes, process_private_bytes)`` on Windows."""
+    if sys.platform != "win32":
+        return 0, 0, 0
+    import ctypes
+    from ctypes import wintypes
+
+    class MEMORYSTATUSEX(ctypes.Structure):
+        _fields_ = [
+            ("dwLength", wintypes.DWORD),
+            ("dwMemoryLoad", wintypes.DWORD),
+            ("ullTotalPhys", ctypes.c_uint64),
+            ("ullAvailPhys", ctypes.c_uint64),
+            ("ullTotalPageFile", ctypes.c_uint64),
+            ("ullAvailPageFile", ctypes.c_uint64),
+            ("ullTotalVirtual", ctypes.c_uint64),
+            ("ullAvailVirtual", ctypes.c_uint64),
+            ("ullAvailExtendedVirtual", ctypes.c_uint64),
+        ]
+
+    class PROCESS_MEMORY_COUNTERS(ctypes.Structure):
+        _fields_ = [
+            ("cb", wintypes.DWORD),
+            ("PageFaultCount", wintypes.DWORD),
+            ("PeakWorkingSetSize", ctypes.c_size_t),
+            ("WorkingSetSize", ctypes.c_size_t),
+            ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+            ("PagefileUsage", ctypes.c_size_t),
+            ("PeakPagefileUsage", ctypes.c_size_t),
+        ]
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    psapi = ctypes.WinDLL("psapi", use_last_error=True)
+    kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+    psapi.GetProcessMemoryInfo.argtypes = [
+        wintypes.HANDLE, ctypes.POINTER(PROCESS_MEMORY_COUNTERS), wintypes.DWORD]
+    psapi.GetProcessMemoryInfo.restype = wintypes.BOOL
+
+    status = MEMORYSTATUSEX()
+    status.dwLength = ctypes.sizeof(MEMORYSTATUSEX)
+    committed = limit = proc_priv = 0
+    if kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+        limit = int(status.ullTotalPageFile)
+        committed = max(0, limit - int(status.ullAvailPageFile))
+    counters = PROCESS_MEMORY_COUNTERS()
+    counters.cb = ctypes.sizeof(PROCESS_MEMORY_COUNTERS)
+    if psapi.GetProcessMemoryInfo(kernel32.GetCurrentProcess(), ctypes.byref(counters), counters.cb):
+        proc_priv = int(counters.PeakPagefileUsage or counters.PagefileUsage)
+    return committed, limit, proc_priv
+
+
+def _windows_memory_commit_info():
+    """Return ``(avail_ram, avail_commit, commit_limit, committed)``."""
+    if sys.platform != "win32":
+        r = available_ram()
+        return r, r, r, 0
+    committed, limit, _priv = _windows_commit_snapshot()
+    avail_ram, avail_commit = _windows_memory()
+    return avail_ram, avail_commit, limit, committed
+
+
+class CommitMonitor:
+    """Lightweight 1 Hz Windows commit-charge and per-process Private Bytes sampler.
+
+    Records warnings if any external process exceeds ``external_warn_bytes`` (default 4 GB,
+    catching OS leaks like ``RuntimeBroker.exe``) or system commit exceeds ``commit_warn_pct`` (85%).
+    """
+
+    def __init__(self, interval_s=1.0, external_warn_bytes=4 * 1024 ** 3, commit_warn_pct=85.0):
+        self.interval_s = max(0.1, float(interval_s or 1.0))
+        self.external_warn_bytes = int(external_warn_bytes)
+        self.commit_warn_pct = float(commit_warn_pct)
+        self._stop = threading.Event()
+        self._thread = None
+        self._lock = threading.Lock()
+        self.peak_system_commit_bytes = 0
+        self.commit_limit_bytes = 0
+        self.peak_process_private_bytes = 0
+        self.samples = 0
+        self.external_warnings = []
+        self._seen_warn_keys = set()
+
+    def _check_external(self, committed, limit):
+        if limit > 0:
+            pct = (committed / limit) * 100.0
+            if pct >= self.commit_warn_pct and "sys_pct" not in self._seen_warn_keys:
+                self._seen_warn_keys.add("sys_pct")
+                self.external_warnings.append(
+                    f"System commit reached {pct:.1f}% ({committed // (1024 ** 2)} / {limit // (1024 ** 2)} MB)."
+                )
+            if pct >= COMMIT_CRITICAL_PCT and "sys_crit" not in self._seen_warn_keys:
+                self._seen_warn_keys.add("sys_crit")
+                top = top_commit_processes(3)
+                top_str = "; ".join(f"{n} (PID {p}) {m // (1024 ** 2)} MB" for n, p, m in top) if top else "unknown"
+                self.external_warnings.append(
+                    f"CRITICAL: System commit at {pct:.1f}% (>= {COMMIT_CRITICAL_PCT:.0f}%). "
+                    f"Restart top external consumer ({top_str}) before heavy jobs."
+                )
+        # Check external hogs every 10th sample to keep polling overhead near zero.
+        if self.samples == 1 or self.samples % 10 == 0:
+            my_pid = os.getpid()
+            for name, pid, mem in top_commit_processes(5):
+                if pid == my_pid:
+                    continue
+                if mem >= self.external_warn_bytes:
+                    key = f"ext:{name}:{pid}"
+                    if key not in self._seen_warn_keys:
+                        self._seen_warn_keys.add(key)
+                        self.external_warnings.append(
+                            f"External process {name} (PID {pid}) using {mem // (1024 ** 2)} MB commit."
+                        )
+
+    def sample_once(self):
+        committed, limit, proc_priv = _windows_commit_snapshot()
+        with self._lock:
+            self.samples += 1
+            if limit > self.commit_limit_bytes:
+                self.commit_limit_bytes = limit
+            if committed > self.peak_system_commit_bytes:
+                self.peak_system_commit_bytes = committed
+            if proc_priv > self.peak_process_private_bytes:
+                self.peak_process_private_bytes = proc_priv
+            self._check_external(committed, limit)
+
+    def _run(self):
+        while not self._stop.is_set():
+            self.sample_once()
+            self._stop.wait(self.interval_s)
+
+    def start(self):
+        self.sample_once()
+        if self._thread is None:
+            self._stop.clear()
+            self._thread = threading.Thread(target=self._run, daemon=True)
+            self._thread.start()
+        return self
+
+    def stop(self):
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
+            self._thread = None
+        self.sample_once()
+        return self.summary()
+
+    def summary(self):
+        with self._lock:
+            limit = self.commit_limit_bytes
+            peak_sys = self.peak_system_commit_bytes
+            peak_proc = self.peak_process_private_bytes
+            pct = round((peak_sys / limit) * 100.0, 2) if limit > 0 else 0.0
+            return {
+                "samples": self.samples,
+                "peak_system_commit_bytes": peak_sys,
+                "commit_limit_bytes": limit,
+                "peak_system_commit_mb": round(peak_sys / (1024 ** 2), 1),
+                "commit_limit_mb": round(limit / (1024 ** 2), 1),
+                "peak_system_commit_pct": pct,
+                "peak_process_private_bytes": peak_proc,
+                "peak_process_private_mb": round(peak_proc / (1024 ** 2), 1),
+                "external_warnings": list(self.external_warnings),
+            }
+
+    def __enter__(self):
+        return self.start()
+
+    def __exit__(self, exc_type, exc, tb):
+        self.stop()
+        return False
 
 
 def _windows_memory():
@@ -442,7 +733,7 @@ def _windows_top_commit(limit):
     return rows[:limit]
 
 
-def _arm_windows(encode):
+def _arm_windows(encode, gpu_worker=False):
     global _job, _job_note
     import ctypes
     from ctypes import wintypes
@@ -467,8 +758,12 @@ def _arm_windows(encode):
 
     job = kernel32.CreateJobObjectW(None, None)
     if job:
-        memory = ENCODE_MEMORY if encode else JOB_MEMORY
-        process_memory = ENCODE_PROCESS_MEMORY if encode else PROCESS_MEMORY
+        if gpu_worker:
+            memory, process_memory = GPU_JOB_MEMORY, GPU_PROCESS_MEMORY
+        elif encode:
+            memory, process_memory = ENCODE_MEMORY, ENCODE_PROCESS_MEMORY
+        else:
+            memory, process_memory = JOB_MEMORY, PROCESS_MEMORY
         if _set_job_memory(kernel32, job, memory, process_memory):
             cpu_ok = _set_job_cpu(kernel32, job)
             if kernel32.AssignProcessToJobObject(job, process):
@@ -477,9 +772,15 @@ def _arm_windows(encode):
                     _job_note = "warning: CPU rate cap unavailable; RAM cap active"
                 return
         kernel32.CloseHandle(job)
-    # Nested jobs or missing rights: pin the process to two logical CPUs.
-    kernel32.SetProcessAffinityMask(process, (1 << THREADS) - 1)
-    _job_note = "warning: Windows Job Object unavailable; pinned to CPU affinity only"
+    if os.environ.get("AEP_ALLOW_NO_JOB") == "1":
+        # Explicit opt-out for tests/CI inside restrictive nested job objects.
+        kernel32.SetProcessAffinityMask(process, (1 << THREADS) - 1)
+        _job_note = "warning: Windows Job Object bypassed via AEP_ALLOW_NO_JOB=1"
+        return
+    raise RuntimeError(
+        "Windows Job Object unavailable; refusing to run AnimeEditorPlus uncapped. "
+        "Set AEP_ALLOW_NO_JOB=1 only for isolated test environments."
+    )
 
 
 def _set_job_memory(kernel32, job, job_memory, process_memory):

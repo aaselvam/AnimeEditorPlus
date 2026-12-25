@@ -1,4 +1,7 @@
-"""Write schema-4 ViT-L-14 CLIP vectors (global, foreground crop, hflip crop, and focal crop) for action units.
+"""Write schema-4 ViT-B-16/openai CLIP vectors (global, foreground crop, hflip crop, and dynamic focal crop).
+
+For Phase P1 sub-clip-only float16 .npy embeddings (ViT-B-16 + SigLIP-256), use:
+    .venv\\Scripts\\python.exe encode_subclips.py
 
 python encode_embeddings.py yutapon_cubes
 python encode_embeddings.py --files clip1.mp4 clip2.mp4 --json

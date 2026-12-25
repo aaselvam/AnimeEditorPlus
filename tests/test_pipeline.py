@@ -2171,7 +2171,7 @@ class TransitionPhysicsTest(unittest.TestCase):
 
     def test_all_53_resolve_setting_presets_balanced(self):
         preset_files = sorted((ROOT / "resolve_presets").rglob("*.setting"))
-        self.assertEqual(len(preset_files), 66, f"Expected 66 .setting presets, found {len(preset_files)}")
+        self.assertEqual(len(preset_files), 67, f"Expected 67 .setting presets, found {len(preset_files)}")
         for path in preset_files:
             text = path.read_text(encoding="utf-8")
             self.assertIn("GroupOperator", text, path.name)
@@ -3296,8 +3296,8 @@ class Phase2LinkDiscoveryTest(unittest.TestCase):
             vecs = embed_mod._encode_images(model, preprocess, torch_mod, image_cls, paths, device=dev)
             self.assertEqual(len(vecs), 70)
             self.assertEqual(len(vecs[0]), 768)
-            self.assertEqual(chunk_batches, [64, 6])
-            self.assertEqual(chunk_devices, ["cuda", "cuda"])
+            self.assertEqual(chunk_batches, [16, 16, 16, 16, 6])
+            self.assertEqual(chunk_devices, ["cuda"] * 5)
 
             # CPU fallback when CUDA is unavailable (or explicitly requested).
             cuda_available[0] = False
@@ -3308,7 +3308,7 @@ class Phase2LinkDiscoveryTest(unittest.TestCase):
             self.assertEqual(moved_devices[-1], "cpu")
             vecs_cpu = embed_mod._encode_images(model, preprocess, torch_mod, image_cls, paths[:20], device=dev)
             self.assertEqual(len(vecs_cpu), 20)
-            self.assertEqual(chunk_batches, [16, 4])
+            self.assertEqual(chunk_batches, [8, 8, 4])
             self.assertEqual(chunk_devices, [])
 
         # CLI --device flag arms limits with hwaccel="nvenc" for auto/gpu and "cpu" for cpu.
@@ -4439,7 +4439,7 @@ class Phase5CreativeBridgesTest(unittest.TestCase):
             folder = Path(tmp)
             written = write(folder)
             by_name = {p.name: p.read_text(encoding="utf-8") for p in written}
-            self.assertEqual(len(by_name), 66)
+            self.assertEqual(len(by_name), 67)
             for req in ("AEP Glow Match.setting", "AEP Split Sync.setting", "AEP Whip Zoom In.setting"):
                 self.assertIn(req, by_name)
                 text = by_name[req]

@@ -295,23 +295,40 @@ local function safe_call(label, fn)
     return result
 end
 
+local function configure_color_rec709(project)
+    if project == nil or project.SetSetting == nil then
+        return
+    end
+    safe_call("ColorScience", function()
+        return project:SetSetting("colorScienceMode", "davinciYRGB")
+    end)
+    safe_call("ColorSpaceTimeline", function()
+        return project:SetSetting("colorSpaceTimeline", "Rec.709 Gamma 2.4")
+    end)
+    safe_call("TimelineOutputGamma", function()
+        return project:SetSetting("timelineOutputGamma", "Gamma 2.4")
+    end)
+    log("Configured project color management: Rec.709 / Gamma 2.4")
+end
+
 local function import_timeline(mediaPool, manifest)
     if mediaPool == nil then
         return nil
     end
     local timeline_info = manifest.timeline or {}
+    local fcpxml = timeline_info.fcpxml or manifest.fcpxml
     local otio = timeline_info.otio or manifest.otio
     local xml = timeline_info.xml or manifest.xml
     local imported = nil
-    if otio ~= nil and file_exists(otio) then
-        imported = safe_call("Import OTIO", function()
-            return mediaPool:ImportTimelineFromFile(otio, {
+    if fcpxml ~= nil and file_exists(fcpxml) then
+        imported = safe_call("Import FCPXML", function()
+            return mediaPool:ImportTimelineFromFile(fcpxml, {
                 timelineName = manifest.name or "AnimeEditorPlus",
                 importSourceClips = true,
             })
         end)
         if imported ~= nil then
-            log("Imported OTIO timeline")
+            log("Imported baked FCPXML 1.10 timeline (Rec.709)")
             return imported
         end
     end
@@ -327,7 +344,174 @@ local function import_timeline(mediaPool, manifest)
             return imported
         end
     end
+    if otio ~= nil and file_exists(otio) then
+        imported = safe_call("Import OTIO", function()
+            return mediaPool:ImportTimelineFromFile(otio, {
+                timelineName = manifest.name or "AnimeEditorPlus",
+                importSourceClips = true,
+            })
+        end)
+        if imported ~= nil then
+            log("Imported OTIO timeline")
+            return imported
+        end
+    end
     return nil
+end
+
+local function apply_shared_lut(project, timeline, manifest)
+    if project == nil or timeline == nil then
+        return 0
+    end
+    local lut_info = manifest.lut or {}
+    local lut_ref = lut_info.resolve_name or lut_info.path
+    if lut_ref == nil or lut_ref == "" then
+        return 0
+    end
+    safe_call("RefreshLUTList", function()
+        return project:RefreshLUTList()
+    end)
+    local items = safe_call("GetV1Items", function()
+        return timeline:GetItemListInTrack("video", 1)
+    end)
+    if type(items) ~= "table" then
+        return 0
+    end
+    local applied = 0
+    for _, item in ipairs(items) do
+        if item ~= nil and item.SetLUT ~= nil then
+            local ok = safe_call("SetLUT", function()
+                return item:SetLUT(1, lut_ref)
+            end)
+            if ok then
+                applied = applied + 1
+            end
+        end
+    end
+    log("Shared 3D LUT (" .. tostring(lut_ref) .. ") applied to " .. tostring(applied) .. " clip(s)")
+    return applied
+end
+
+local function apply_clip_fusion_macros(timeline, manifest)
+    if timeline == nil or type(manifest.baked_shots) ~= "table" then
+        return 0
+    end
+    local items = safe_call("GetV1ItemsForFusion", function()
+        return timeline:GetItemListInTrack("video", 1)
+    end)
+    if type(items) ~= "table" then
+        return 0
+    end
+    local applied = 0
+    for idx, shot in ipairs(manifest.baked_shots) do
+        local comp_path = type(shot) == "table" and shot.fusion_comp_path or nil
+        local item = items[idx]
+        if item ~= nil and comp_path ~= nil and comp_path ~= "" and file_exists(comp_path) and item.ImportFusionComp ~= nil then
+            local ok = safe_call("ImportFusionComp", function()
+                return item:ImportFusionComp(comp_path)
+            end)
+            if ok then
+                applied = applied + 1
+            end
+        end
+    end
+    log("Imported Fusion macros onto " .. tostring(applied) .. " clip(s)")
+    return applied
+end
+
+local function frames_to_tc(frame, fps, start_frame)
+    local rate = math.max(1, math.floor((tonumber(fps) or 24) + 0.5))
+    local total = math.max(0, math.floor((tonumber(start_frame) or 0) + (tonumber(frame) or 0)))
+    local ff = total % rate
+    local secs = math.floor(total / rate)
+    local ss = secs % 60
+    local mins = math.floor(secs / 60)
+    local mm = mins % 60
+    local hh = math.floor(mins / 60)
+    return string.format("%02d:%02d:%02d:%02d", hh, mm, ss, ff)
+end
+
+local COMPOSITE_MODES = {
+    normal = 0,
+    add = 1,
+    subtract = 2,
+    difference = 3,
+    multiply = 4,
+    screen = 5,
+    overlay = 6,
+    hardlight = 7,
+    softlight = 8,
+    darken = 9,
+    lighten = 10,
+    exclusion = 15,
+}
+
+local function apply_fusion_titles(timeline, manifest)
+    if timeline == nil or type(manifest.titles) ~= "table" or #manifest.titles == 0 then
+        return 0
+    end
+    if timeline.InsertFusionTitleIntoTimeline == nil then
+        log("InsertFusionTitleIntoTimeline unavailable; skip titles")
+        return 0
+    end
+    local fps = tonumber(manifest.fps) or 24
+    local start_frame = 0
+    if timeline.GetStartFrame ~= nil then
+        local sf = safe_call("GetStartFrame", function()
+            return timeline:GetStartFrame()
+        end)
+        if tonumber(sf) ~= nil then
+            start_frame = tonumber(sf)
+        end
+    end
+    local inserted = 0
+    for _, entry in ipairs(manifest.titles) do
+        if type(entry) == "table" and entry.text ~= nil and entry.text ~= "" then
+            if timeline.SetCurrentTimecode ~= nil and entry.start_frame ~= nil then
+                local tc = frames_to_tc(entry.start_frame, fps, start_frame)
+                safe_call("SetCurrentTimecode", function()
+                    return timeline:SetCurrentTimecode(tc)
+                end)
+            end
+            local tmpl = entry.template or "AEP Dracula Blended Text"
+            local item = safe_call("InsertFusionTitleIntoTimeline", function()
+                return timeline:InsertFusionTitleIntoTimeline(tmpl)
+            end)
+            if item == nil then
+                item = safe_call("InsertFusionTitleFallback", function()
+                    return timeline:InsertFusionTitleIntoTimeline("Text+")
+                end)
+            end
+            if item ~= nil then
+                safe_call("SetTitleText", function()
+                    local comp = item:GetFusionCompByIndex(1)
+                    if comp ~= nil then
+                        local tools = comp:GetToolList(false, "TextPlus")
+                        if tools ~= nil and tools[1] ~= nil then
+                            tools[1]:SetInput("StyledText", tostring(entry.text))
+                            if entry.font ~= nil and entry.font ~= "" then
+                                safe_call("SetTitleFont", function()
+                                    tools[1]:SetInput("Font", tostring(entry.font))
+                                end)
+                            end
+                        end
+                    end
+                end)
+                if entry.composite_mode ~= nil and entry.composite_mode ~= "" and item.SetProperty ~= nil then
+                    local key = tostring(entry.composite_mode):lower():gsub("[%s_%-]", "")
+                    local mode_val = COMPOSITE_MODES[key]
+                    if mode_val ~= nil then
+                        safe_call("SetCompositeMode", function()
+                            return item:SetProperty("CompositeMode", mode_val)
+                        end)
+                    end
+                end
+                inserted = inserted + 1
+            end
+        end
+    end
+    log("Inserted " .. tostring(inserted) .. " Fusion lyric title(s)")
+    return inserted
 end
 
 local function import_media(mediaPool, manifest)
@@ -474,6 +658,7 @@ local function assemble()
     local mediaPool = safe_call("GetMediaPool", function()
         return project:GetMediaPool()
     end)
+    configure_color_rec709(project)
     import_media(mediaPool, manifest)
     local timeline = import_timeline(mediaPool, manifest)
     if timeline == nil then
@@ -490,6 +675,9 @@ local function assemble()
     end
     local marker_count = add_markers(timeline, manifest)
     log("Markers added: " .. tostring(marker_count))
+    apply_shared_lut(project, timeline, manifest)
+    apply_clip_fusion_macros(timeline, manifest)
+    apply_fusion_titles(timeline, manifest)
     stage_presets(timeline, manifest)
     log("AEP assemble complete (Resolve Free 18.6)")
 end

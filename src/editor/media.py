@@ -1,4 +1,5 @@
 """Inspect common MP4s without an install; use FFmpeg for conversion when it is available."""
+import json
 import shutil
 import subprocess
 import threading
@@ -270,6 +271,42 @@ def inspect_mp4(path):
                 raise ValueError("Nonstandard frame rate.")
             return Clip(path, width, height, frames, rate)
     raise ValueError("No video track found.")
+
+
+def write_clip_sidecar(path, clip):
+    """Persist pure-stdlib metadata beside non-MP4 intermediate video files (e.g. .aepseg)."""
+    p = Path(path)
+    sidecar = p.with_suffix(p.suffix + ".clip.json")
+    try:
+        sidecar.write_text(json.dumps({
+            "width": int(clip.width),
+            "height": int(clip.height),
+            "frames": int(clip.frames),
+            "fps": float(clip.fps),
+        }), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def inspect_video(path):
+    """Inspect MP4 via ISO BMFF boxes, or .aepseg/.nut intermediates via sidecar JSON."""
+    p = Path(path)
+    if p.suffix.lower() in (".mp4", ".m4v", ".mov"):
+        return inspect_mp4(p)
+    for sc in (p.with_suffix(p.suffix + ".clip.json"), p.with_suffix(".meta.json")):
+        if sc.is_file():
+            try:
+                data = json.loads(sc.read_text(encoding="utf-8"))
+                clip_info = data.get("clip") if isinstance(data.get("clip"), dict) else data
+                w = int(clip_info["width"])
+                h = int(clip_info["height"])
+                frames = int(clip_info["frames"])
+                fps = float(clip_info["fps"])
+                if w > 0 and h > 0 and frames > 0 and fps > 0:
+                    return Clip(p, w, h, frames, fps)
+            except (OSError, ValueError, KeyError, TypeError):
+                pass
+    return inspect_mp4(p)
 
 
 def check_size(width, height, allow_low=False):

@@ -41,6 +41,9 @@
         <button type="button" id="tabEditor" class="tab-btn active" role="tab" aria-selected="true">
           <svg><use href="#film"/></svg>Editor
         </button>
+        <button type="button" id="tabSubclips" class="tab-btn" role="tab" aria-selected="false">
+          <svg><use href="#spark"/></svg>Sub-clips <span id="subclipsCount" class="pill-count">0</span>
+        </button>
         <button type="button" id="tabEdits" class="tab-btn" role="tab" aria-selected="false">
           <svg><use href="#layers"/></svg>Generated edits <span id="editsCount" class="pill-count">0</span>
         </button>
@@ -142,7 +145,10 @@
             </div>
 
             <div class="row options">
-              <label class="toggle"><input type="checkbox" id="lowRes" checked> Allow low-res clips <small>(under 720p)</small></label>
+              <div class="inline">
+                <label class="toggle"><input type="checkbox" id="lowRes" checked> Allow low-res clips <small>(under 720p)</small></label>
+                <label class="toggle"><input type="checkbox" id="autoExtractImport"> Auto-extract sub-clips on import</label>
+              </div>
               <small id="folderPath"></small>
             </div>
 
@@ -152,8 +158,8 @@
                 <div class="inline">
                   <button type="button" class="ghost" id="selectAll">Select all</button>
                   <button type="button" class="ghost" id="selectNone">Select none</button>
-                  <button type="button" class="accent-outline" id="embedSelected" title="Generate CLIP visual embeddings for selected clips to improve flow/match-cut transitions">
-                    <svg><use href="#spark"/></svg>Generate CLIP
+                  <button type="button" class="accent-outline" id="embedSelected" title="Extract 1-3.5s flow sub-clips and generate ViT-B-16 + SigLIP embeddings for selected clips">
+                    <svg><use href="#spark"/></svg>Extract sub-clips
                   </button>
                   <button type="button" class="danger" id="deleteSelected">Delete selected</button>
                 </div>
@@ -257,6 +263,33 @@
                 <option value="4x">Flowframes 4× (short clips)</option>
               </select>
             </div>
+            <div class="field"><label for="lyricsMode">On-Screen Lyrics</label>
+              <select id="lyricsMode">
+                <option value="off" selected>Off</option>
+                <option value="occasionally">Occasionally (hooks &amp; breathing room)</option>
+                <option value="every_line">Every line (Dracula blended)</option>
+              </select>
+            </div>
+            <div class="field"><label for="lyricFont">Lyric font</label>
+              <select id="lyricFont">
+                <option value="auto" selected>Auto (pick by vibes)</option>
+              </select>
+            </div>
+            <details class="advanced-toggles" id="advancedToggles">
+              <summary>Engine &amp; Resolve options</summary>
+              <div class="toggle-list">
+                <label class="toggle-sm"><input type="checkbox" id="featAutoResetBroker" checked> Auto-reset RuntimeBroker (&ge;4 GB)</label>
+                <label class="toggle-sm"><input type="checkbox" id="featSfxVariety" checked> SFX variety &amp; anti-spam</label>
+                <label class="toggle-sm"><input type="checkbox" id="featHeroBreathing" checked> Hero breathing shots (2–3.8s)</label>
+                <label class="toggle-sm"><input type="checkbox" id="featLyricBeatMap" checked> Lyric-aligned cuts</label>
+                <label class="toggle-sm"><input type="checkbox" id="featResolveBaked" checked> Baked Resolve export (DNxHR + FCPXML)</label>
+                <label class="toggle-sm"><input type="checkbox" id="featFlowV2" checked> Flow Engine V2</label>
+                <label class="toggle-sm"><input type="checkbox" id="featMotionComp" checked> Motion blur bridges</label>
+                <label class="toggle-sm"><input type="checkbox" id="featLut3d" checked> 3D LUT color grading</label>
+                <label class="toggle-sm"><input type="checkbox" id="featUpscaleSd" checked> Upscale low-res (&lt;720p)</label>
+                <label class="toggle-sm"><input type="checkbox" id="featNonIndexed"> Non-indexed edits folder (AppData)</label>
+              </div>
+            </details>
             <div class="field"><label for="direction">Director note <small>optional cut guidance</small></label>
               <textarea id="direction" rows="4" maxlength="800" placeholder="Flash the logo on the opening beats, then the computer guy. Flow into the eye, the headache, and the red figure climbing out. Finish on the fight."></textarea>
             </div>
@@ -264,7 +297,7 @@
 
           <hr>
 
-          <div class="row"><strong>Output</strong><small class="badge">FCP 7 XML + MP4</small></div>
+          <div class="row"><strong>Output</strong><small class="badge">FCPXML + MP4</small></div>
           <p class="spec">1920 × 1080 &nbsp;/&nbsp; 24 fps &nbsp;/&nbsp; Stereo</p>
           <div class="row meterLabel"><span>Selected footage</span><output id="total">0 / 30 s</output></div>
           <progress id="meter" max="30" value="0"></progress>
@@ -283,6 +316,42 @@
         </aside>
       </div>
     </div>
+
+    <section id="subclipsView" hidden>
+      <div class="intro row">
+        <div>
+          <h1>Sub-clips library</h1>
+          <p class="subtitle">Extracted 1–3.5s flow cuts indexed with RAFT camera patterns, palette worlds, and ViT-B-16 / SigLIP embeddings.</p>
+        </div>
+        <div class="inline">
+          <small id="subclipsStats"></small>
+          <button type="button" class="ghost" id="refreshSubclips"><svg><use href="#refresh"/></svg>Refresh</button>
+        </div>
+      </div>
+
+      <div class="subclip-filters">
+        <input id="subclipSearch" type="search" placeholder="Search parent clip, folder, role, or pattern…" autocomplete="off">
+        <select id="subclipPoolFilter" aria-label="Filter sub-clip pool">
+          <option value="flow" selected>Flow pool (unique)</option>
+          <option value="curated">Curated only</option>
+          <option value="all">All segments</option>
+        </select>
+        <select id="subclipPatternFilter" aria-label="Filter camera pattern">
+          <option value="" selected>All patterns</option>
+        </select>
+        <select id="subclipWorldFilter" aria-label="Filter palette world">
+          <option value="" selected>All palette worlds</option>
+        </select>
+      </div>
+
+      <div id="subclipsEmpty" class="panel empty-edits" hidden>
+        <svg><use href="#spark"/></svg>
+        <strong>No sub-clips found</strong>
+        <p>Select clips in the Editor tab and click <b>Extract sub-clips</b>, or enable sub-clip extraction when downloading from Sakugabooru.</p>
+      </div>
+
+      <div id="subclipsGrid" class="subclips-grid"></div>
+    </section>
 
     <section id="editsView" hidden>
       <div class="intro row">
@@ -319,11 +388,11 @@
   <dialog id="help">
     <h2>Import into Resolve Free</h2>
     <ol>
+      <li>Run <code>python -B -S install_resolve_presets.py</code> once to sync LUTs, Fusion presets, and the Lua assembler into Resolve 18.6 Free.</li>
       <li>Build a timeline, then choose <b>Show XML in folder</b>.</li>
-      <li>In a new 24 fps Resolve project, choose <b>File → Import → Timeline</b> and select <b>AnimeEditorPlus.xml</b>.</li>
-      <li>Enable automatic source clip import and sizing information if available. Use “Scale entire image to fit” for mixed resolutions.</li>
-      <li>Check sync and joins against the song. The rendered MP4 bakes the style's grade and transitions.</li>
-      <li>For the smear, flash, leak, and zoom, install <b>resolve_presets</b> and drag the matching <b>AEP</b> transition onto the cut. Drag <b>AEP Ember, Ink, Heat, Night, or Bloom</b> from Effects onto the clips. The MP4 already has that grade.</li>
+      <li>In a new <b>24 fps</b> Resolve project, run <b>Workspace → Scripts → Utility → AEP_Assemble_Edit</b> and pick <b>resolve_manifest.json</b>.</li>
+      <li>It auto-imports the baked <b>AnimeEditorPlus.fcpxml</b> (falling back to <b>.xml</b> / <b>.otio</b> if needed), sets Rec.709 / Gamma 2.4, applies the shared <b>.cube</b> LUT on node 1, and adds any Fusion lyric titles at their timestamps.</li>
+      <li>Check sync and joins against the song. Baked clips are pre-look &amp; text-free for clean grading inside Resolve; the MP4 already has the finished look and lyrics baked in.</li>
     </ol>
     <p>Keep the project folder in place. XML links to the media; it doesn’t contain it.</p>
     <form method="dialog"><button class="primary">Got it</button></form>
@@ -337,6 +406,7 @@
       <input id="sakugaTags" placeholder="flcl yutaka_nakamura -genga" maxlength="120" autocomplete="off">
       <label for="sakugaCount">Clips <small>1–20</small></label>
       <input id="sakugaCount" type="number" min="1" max="20" value="10">
+      <label class="toggle-sm"><input type="checkbox" id="sakugaExtractSubclips" checked> Extract &amp; embed flow sub-clips after download</label>
     </div>
     <div class="actions">
       <button type="button" id="sakugaCancel">Cancel</button>

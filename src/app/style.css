@@ -301,6 +301,26 @@ canvas { display: block; width: 100%; height: 100%; touch-action: pan-y }
 .options { margin-top: 12px; gap: 14px; flex-wrap: wrap }
 .toggle { display: flex; gap: 8px; align-items: center; font-weight: 500; font-size: 13.5px; cursor: pointer; color: var(--ink) }
 .toggle input { width: 16px; height: 16px; margin: 0 }
+.advanced-toggles {
+  margin-top: 14px; border: 1px solid var(--line); border-radius: 10px;
+  background: var(--surface-2); padding: 8px 12px;
+}
+.advanced-toggles summary {
+  cursor: pointer; font-size: 13px; font-weight: 600; color: var(--text);
+  list-style: none; display: flex; align-items: center; justify-content: space-between;
+  user-select: none;
+}
+.advanced-toggles summary::-webkit-details-marker { display: none }
+.advanced-toggles summary::after { content: "▾"; font-size: 12px; color: var(--muted); transition: transform .15s }
+.advanced-toggles[open] summary::after { transform: rotate(180deg) }
+.advanced-toggles[open] summary { color: var(--ink); margin-bottom: 8px }
+.toggle-list { display: grid; gap: 6px; padding-top: 2px }
+.toggle-sm {
+  display: flex; align-items: center; gap: 8px;
+  font-size: 12.5px; font-weight: 500; color: var(--text); cursor: pointer;
+}
+.toggle-sm:hover { color: var(--ink) }
+.toggle-sm input[type=checkbox] { width: 15px; height: 15px; min-height: 15px; margin: 0; flex: none; cursor: pointer }
 #folderPath { overflow-wrap: anywhere; text-align: right }
 .drag { outline: 2px dashed var(--accent); outline-offset: 2px }
 
@@ -346,7 +366,40 @@ canvas { display: block; width: 100%; height: 100%; touch-action: pan-y }
   letter-spacing: .1px;
 }
 .clip-badge.ok { background: var(--mint-soft); color: var(--mint) }
+.clip-badge.warn { background: #ffb86c26; color: var(--amber) }
 .clip-badge.missing { background: var(--surface-3); color: var(--muted) }
+
+/* Sub-clips Browser */
+.subclip-filters {
+  display: grid;
+  grid-template-columns: minmax(200px, 1.8fr) repeat(3, minmax(140px, 1fr));
+  gap: 10px;
+  margin-bottom: 18px;
+}
+.subclip-filters input[type=search], .subclip-filters select { margin-top: 0; width: 100% }
+.subclips-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(290px, 1fr));
+  gap: 14px;
+}
+.subclip-card {
+  display: flex; flex-direction: column; gap: 8px;
+  padding: 14px 15px; border-radius: 14px;
+  background: var(--surface); border: 1px solid var(--line);
+  box-shadow: var(--shadow);
+}
+.subclip-card-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px }
+.subclip-card-head strong {
+  font-size: 13.5px; color: var(--ink);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.subclip-span { font-size: 12px; color: var(--cyan); font-variant-numeric: tabular-nums; white-space: nowrap }
+.subclip-meta { font-size: 12px; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+.subclip-actions { display: flex; gap: 8px; margin-top: auto }
+.subclip-actions button { flex: 1; min-height: 32px; font-size: 12.5px }
+@media (max-width: 780px) {
+  .subclip-filters { grid-template-columns: 1fr }
+}
 
 /* Sidebar Settings */
 .sidebar { position: sticky; top: 88px }

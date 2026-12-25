@@ -1344,3 +1344,114 @@ def narrative_arcs(phrases, climax, duration):
         })
     return arcs
 
+
+def align_beat_phase_and_tempo(beats, kicks=None, snares=None, start=0.0, duration=None, tol_s=0.055):
+    """Choose beat phase and tempo multiple maximizing kick/snare onset strength.
+
+    Fixes off-beat ("and") phase locks and double-time traps on fast tracks (e.g.
+    173 BPM pop-punk) using a single pure-stdlib pass over ``beats``.
+    Returns ``(aligned_beats, info_dict)`` preserving ``(time_s, energy)`` tuples.
+    """
+    raw = []
+    for item in beats or ():
+        if isinstance(item, (list, tuple)) and item:
+            t = float(item[0])
+            rest = tuple(item[1:]) if len(item) >= 2 else (0.5, 0.0)
+            if len(rest) == 1:
+                rest = (float(rest[0]), 0.0)
+        elif isinstance(item, dict):
+            t = float(item.get("t", item.get("time", 0.0)))
+            rest = (float(item.get("energy", 0.5)), float(item.get("accent", 0.0)))
+        else:
+            t, rest = float(item), (0.5, 0.0)
+        raw.append((t, *rest))
+    raw.sort(key=lambda x: x[0])
+    if len(raw) < 4:
+        return raw, {"mode": "base", "bpm_est": 0.0, "score": 0.0}
+
+    lo_t = float(start or 0.0)
+    hi_t = lo_t + float(duration) if duration is not None else raw[-1][0]
+    win_beats = [b for b in raw if lo_t - 0.5 <= b[0] <= hi_t + 0.5]
+    if len(win_beats) < 4:
+        win_beats = raw
+
+    dts = [b[0] - a[0] for a, b in zip(win_beats, win_beats[1:]) if 0.22 <= (b[0] - a[0]) <= 1.25]
+    if not dts:
+        return raw, {"mode": "base", "bpm_est": 0.0, "score": 0.0}
+    dt = float(median(dts))
+
+    # Build weighted onset list (kicks + snares) inside the analysis window
+    onsets = []
+    for seq, weight in ((kicks, 1.0), (snares, 0.9)):
+        for item in seq or ():
+            if isinstance(item, (list, tuple)) and item:
+                ot = float(item[0])
+                os_ = float(item[1]) if len(item) >= 2 else 0.6
+            elif isinstance(item, dict):
+                ot = float(item.get("t", item.get("time", 0.0)))
+                os_ = float(item.get("strength", 0.6))
+            else:
+                ot, os_ = float(item), 0.6
+            if lo_t - 1.0 <= ot <= hi_t + 1.0:
+                onsets.append((ot, max(0.1, os_) * weight))
+
+    if not onsets:
+        return raw, {"mode": "base", "bpm_est": round(60.0 / dt, 1), "score": 0.0}
+
+    def _score(grid_times, step_s):
+        hits = []
+        for gt in grid_times:
+            if gt < lo_t - 0.25 or gt > hi_t + 0.25:
+                continue
+            best_w = 0.0
+            for ot, ow in onsets:
+                if abs(ot - gt) <= tol_s and ow > best_w:
+                    best_w = ow
+            hits.append(best_w)
+        if not hits:
+            return 0.0
+        mean_hit = sum(hits) / len(hits)
+        bpm = 60.0 / max(0.15, step_s)
+        # Gentle comfort prior for AMV cut pacing (70-150 BPM)
+        if 70.0 <= bpm <= 150.0:
+            prior = 1.0
+        elif bpm > 150.0:
+            prior = max(0.72, 1.0 - (bpm - 150.0) / 140.0)
+        else:
+            prior = max(0.75, 1.0 - (70.0 - bpm) / 80.0)
+        return mean_hit * prior
+
+    candidates = [
+        ("base", raw, dt),
+        ("half_phase", [(row[0] + 0.5 * dt, *row[1:]) for row in raw], dt),
+        ("half_time_even", raw[::2], 2.0 * dt),
+        ("half_time_odd", raw[1::2], 2.0 * dt),
+    ]
+    if dt > 0.58:
+        dbl = []
+        for r0, r1 in zip(raw, raw[1:]):
+            dbl.append(r0)
+            mid_e = 0.7 * max(float(r0[1]), float(r1[1]))
+            mid_rest = (mid_e, *r0[2:]) if len(r0) >= 3 else (mid_e,)
+            dbl.append((0.5 * (r0[0] + r1[0]), *mid_rest))
+        dbl.append(raw[-1])
+        candidates.append(("double_time", dbl, 0.5 * dt))
+
+    scored = []
+    for name, grid, step_s in candidates:
+        sc = _score([g[0] for g in grid], step_s)
+        scored.append((sc, name, grid, step_s))
+    scored.sort(key=lambda x: x[0], reverse=True)
+    best_sc, best_name, best_grid, best_step = scored[0]
+    base_sc = next((s for s, n, _, _ in scored if n == "base"), best_sc)
+    # Switch away from base only when clearly stronger (>= +6%)
+    if best_name != "base" and best_sc < base_sc * 1.06:
+        best_name, best_grid, best_step, best_sc = "base", raw, dt, base_sc
+    return best_grid, {
+        "mode": best_name,
+        "bpm_est": round(60.0 / max(0.15, best_step), 1),
+        "base_score": round(base_sc, 4),
+        "selected_score": round(best_sc, 4),
+        "candidates": {n: round(s, 4) for s, n, _, _ in scored},
+    }
+

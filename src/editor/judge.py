@@ -130,11 +130,15 @@ def inspect_plan(plan, clip_count, brief=None):
                 "at": 0, "kind": "reuse",
                 "detail": f"Clips {reused} repeat while unused clips remain.",
             })
-        elif reused and clip_count >= max(4, len(plan) // 2):
-            issues.append({
-                "at": 0, "kind": "reuse",
-                "detail": f"Clips {reused} repeat even though the library can cover the edit.",
-            })
+        else:
+            # Non-overlapping forward intercuts are allowed once all clips are used;
+            # only flag excessive returns (> 2 returns = > 3 total uses) per clip.
+            over_used = [clip for clip, count in seen.items() if count > 3]
+            if over_used:
+                issues.append({
+                    "at": 0, "kind": "reuse",
+                    "detail": f"Clips {over_used} exceed max 2 intercut returns.",
+                })
     return issues
 
 
@@ -1251,12 +1255,39 @@ def score_aesthetics(plan, tracks=None, marks=None, phrases=None, brief=None, tr
 
 
 def review(ffmpeg, video, plan, clips, tracks, duration, work, brief=None,
-           marks=None, phrases=None, treatment=None, climax=None):
+           marks=None, phrases=None, treatment=None, climax=None,
+           look=None, interp_report=None, run_pixel_qa=True, canonical_map=None,
+           intro_s=0.0, outro_s=0.0):
+    from . import qa_p0
     issues = inspect_plan(plan, len(clips), brief=brief)
     aesthetic = score_aesthetics(
         plan, tracks=tracks, marks=marks, phrases=phrases,
         brief=brief, treatment=treatment, climax=climax,
     )
+    pixel_qa = None
+    if run_pixel_qa and ffmpeg and video and Path(video).is_file():
+        src_lumas = []
+        for tr in tracks or ():
+            if isinstance(tr, dict) and tr.get("samples"):
+                from . import finishing
+                st = finishing.compute_clip_stats(tr["samples"])
+                if st:
+                    src_lumas.append(st["mean_luma"])
+        src_mean = (sum(src_lumas) / len(src_lumas)) if src_lumas else None
+        pixel_qa = qa_p0.audit_rendered_video(
+            ffmpeg, video, plan,
+            look=look or (treatment or {}).get("look") or "native",
+            source_mean_luma=src_mean,
+            interp_report=interp_report,
+            fps=24,
+            canonical_map=canonical_map,
+            intro_s=intro_s,
+            outro_s=outro_s,
+        )
+        for p_issue in pixel_qa.get("issues") or ():
+            if p_issue.get("kind") == "repeated_footage" and any(x.get("kind") == "repeated_footage" and abs(float(x.get("at", -1)) - float(p_issue.get("at", -2))) < 0.1 for x in issues):
+                continue
+            issues.append(p_issue)
     critical_kinds = {"transition_monotony", "excessive_clip_reuse", "rhythm_collapse"}
     critical = [d for d in (aesthetic.get("defects") or []) if d.get("kind") in critical_kinds]
     verdict = {"ok": not issues and not critical, "issues": issues, "repair": bool(issues) or bool(critical),
@@ -1267,6 +1298,8 @@ def review(ffmpeg, video, plan, clips, tracks, duration, work, brief=None,
                    "defect_count": len(aesthetic["defects"]),
                    "critical": [d.get("kind") for d in critical],
                }}
+    if pixel_qa is not None:
+        verdict["pixel_qa"] = pixel_qa
     if ffmpeg and Path(video).is_file() and api_key():
         try:
             images = contact_sheet(ffmpeg, video, sample_times(plan, duration), Path(work) / "judge")
@@ -1354,18 +1387,38 @@ def _shot_in_time(shot):
     return max(0.0, float(excerpt.get("start") or shot.get("in") or 0.0) + 0.04)
 
 
+def _clip_duration_s(clip):
+    try:
+        fps = float(getattr(clip, "fps", 0.0) or 0.0)
+        frames = int(getattr(clip, "frames", 0) or 0)
+        return (frames / fps) if fps > 0 and frames > 0 else 0.0
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _clamp_seek(when, clip):
+    dur = _clip_duration_s(clip)
+    t = max(0.0, float(when or 0.0))
+    if dur > 0.0:
+        t = min(t, max(0.0, dur - 0.12))
+    return t
+
+
 def _grab_png(ffmpeg, source, when, dest):
     dest = Path(dest)
     dest.parent.mkdir(parents=True, exist_ok=True)
     from .media import ffmpeg_run
-    ffmpeg_run(
-        [str(ffmpeg), "-nostdin", "-y", "-v", "error", "-ss", f"{max(0.0, when):.3f}",
-         "-i", str(source), "-frames:v", "1",
-         "-vf", "scale=320:180:force_original_aspect_ratio=decrease,pad=320:180:(ow-iw)/2:(oh-ih)/2",
-         str(dest)],
-        check=True, timeout=30,
-    )
-    return dest
+    vf = "scale=320:180:force_original_aspect_ratio=decrease,pad=320:180:(ow-iw)/2:(oh-ih)/2"
+    for seek in (max(0.0, float(when or 0.0)), 0.0):
+        dest.unlink(missing_ok=True)
+        ffmpeg_run(
+            [str(ffmpeg), "-nostdin", "-y", "-v", "error", "-ss", f"{seek:.3f}",
+             "-i", str(source), "-frames:v", "1", "-vf", vf, str(dest)],
+            check=True, timeout=30,
+        )
+        if dest.is_file() and dest.stat().st_size > 0:
+            return dest
+    raise ValueError(f"Could not extract join-strip frame from {source} at {when:.3f}s.")
 
 
 def build_join_strip_sheet(ffmpeg, clips, plan, dest, work=None, join_indices=None):
@@ -1387,8 +1440,8 @@ def build_join_strip_sheet(ffmpeg, clips, plan, dest, work=None, join_indices=No
         right_clip = _clip_for_shot(clips, right)
         if left_clip is None or right_clip is None:
             continue
-        t_out = _shot_out_time(left)
-        t_in = _shot_in_time(right)
+        t_out = _clamp_seek(_shot_out_time(left), left_clip)
+        t_in = _clamp_seek(_shot_in_time(right), right_clip)
         t_mid_left = t_out
         out_png = folder / f"j{join_i:02d}-out.png"
         mid_png = folder / f"j{join_i:02d}-mid.png"
@@ -1527,8 +1580,8 @@ def run_pre_render_join_audit(ffmpeg, clips, plan, work, enabled=True, vision_fn
     sheet = work / "join_strip.png"
     try:
         built = build_join_strip_sheet(ffmpeg, clips, plan, sheet, work=work / "join_strip")
-    except (OSError, ValueError, TypeError, subprocess.SubprocessError):
-        result = {"ok": True, "skipped": True, "reason": "sheet_failed", "joins": [], "sheet": ""}
+    except (OSError, ValueError, TypeError, subprocess.SubprocessError) as exc:
+        result = {"ok": True, "skipped": True, "reason": "sheet_failed", "error": str(exc)[:300], "joins": [], "sheet": ""}
         (work / "join_audit.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
         return result
     verdict = audit_joins_with_vision(

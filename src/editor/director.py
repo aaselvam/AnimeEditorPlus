@@ -3548,13 +3548,73 @@ def _sequence_sheets(ffmpeg, clips, sequences, work):
 def direct(ffmpeg, clips, beats, duration=60, start=0, work=None, kicks=None, downbeats=None, bpm=None,
            style="flow", note="", use_model=True, save_joins=False, drops=None,
            snares=None, risers=None, sub_beats=None, look="auto", framing="auto", fx_intensity="balanced",
-           cuts=None, interp_enabled=False):
-    from . import flow as flow_mod
+           cuts=None, interp_enabled=False, features=None, sentence_graph=None, clause_matches=None):
+    from . import features as features_mod, finishing as finishing_mod, flow as flow_mod, flow_v2 as flow_v2_mod, paths as paths_mod
     from .flow import search as beam_search
 
     limits.ensure_headroom()
-    clips = _limit_clip_pool(clips, duration)
     work = Path(work or Path(clips[0].path).parent / "work")
+    active_features = features_mod.normalize_features(features) if features is not None else None
+    subclips_idx = paths_mod.LIBRARY / "subclips_index.json"
+    if (active_features and active_features.get("flow_engine_v2")
+            and subclips_idx.is_file() and not note):
+        try:
+            from . import reference_profile as ref_prof_mod
+            ref_defaults = ref_prof_mod.recommended_director_defaults()
+            plan, v2_meta = flow_v2_mod.build_flow_v2_plan(
+                clips, beats, duration, start,
+                subclips_index_path=subclips_idx,
+                feedback_path=paths_mod.LIBRARY / "user_feedback.json",
+                drops=drops, kicks=kicks, downbeats=downbeats,
+                snares=snares, risers=risers,
+                bridged_transitions=bool(active_features.get("bridged_transitions", True)),
+                motion_compositor=bool(active_features.get("motion_compositor", True)),
+                style=style,
+                target_shot_s=max(0.95, float(ref_defaults.get("target_shot_s") or 1.15)),
+                hero_breathing_shots=bool(active_features.get("hero_breathing_shots", True)),
+                sentence_graph=(sentence_graph if active_features.get("lyric_beat_mapping", True) else None),
+                clause_matches=clause_matches,
+            )
+            phrases = segment_phrases(beats, start, duration, kicks, downbeats, drops, risers=risers, snares=snares, cuts=cuts)
+            climax = _detect_climax(phrases, beats, start, duration, drops=drops)
+            resolved_look = finishing_mod.resolve_look(look, style=style)
+            resolved_framing = "full" if (not framing or framing == "auto") else framing
+            work.mkdir(parents=True, exist_ok=True)
+            (work / "cuts.json").write_text(json.dumps({
+                "planner": "flow_v2.2",
+                "style": style,
+                "look": resolved_look,
+                "framing": resolved_framing,
+                "fx_intensity": fx_intensity,
+                "features": active_features,
+                "meta": v2_meta,
+                "cuts": plan,
+            }, indent=2), encoding="utf-8")
+            return plan, {
+                "source": "flow_v2.2", "error": "", "raw": "", "usage": {},
+                "excerpts": v2_meta.get("pool_size", 0),
+                "pairs": [], "joins": v2_meta.get("joins", []), "arc": [], "flow": [],
+                "phrases": phrases, "climax": climax, "brief": None,
+                "treatment": {"look": resolved_look, "framing": resolved_framing},
+                "set_pieces": [],
+                "adjustment_look": resolved_look,
+                "framing": resolved_framing,
+                "fx_intensity": fx_intensity,
+                "aesthetic_scorecard": None,
+                "style": style, "look": resolved_look,
+                "embeddings": v2_meta.get("pool_size", 0),
+                "stories": [],
+                "tracks": [],
+                "planner": "flow_v2.2",
+                "features": active_features,
+                "flow_v2_meta": v2_meta,
+                "cuts": plan,
+            }
+        except (ValueError, OSError, json.JSONDecodeError, KeyError):
+            # Clean fallback to legacy clip-level beam search if pool doesn't overlap
+            pass
+
+    clips = _limit_clip_pool(clips, duration)
     probe = work / "_probe.rgb"
     cards = []
     preloaded = {}
@@ -3690,6 +3750,25 @@ def direct(ffmpeg, clips, beats, duration=60, start=0, work=None, kicks=None, do
     plan, score_before, score_after = polish_plan(
         plan, tracks, marks, phrases, brief=brief, treatment=treatment, climax=climax, max_iters=2,
     )
+    # P0: Quantize all cut boundaries onto exact integer output frames (24fps grid) so
+    # transition overlap math can never drift cut timing by > 0.5 frame (~21ms).
+    fps_grid = 24.0
+    total_f = max(len(plan), round(duration * fps_grid))
+    prev_f = 0
+    for idx_s, shot in enumerate(plan):
+        shot["start_frame"] = prev_f
+        shot["start"] = prev_f / fps_grid
+        shot["anchor_t"] = shot["start"]
+        if idx_s == len(plan) - 1:
+            end_f = total_f
+        else:
+            raw_end_f = round(float(shot["end"]) * fps_grid)
+            min_end_f = prev_f + 1
+            max_end_f = total_f - (len(plan) - 1 - idx_s)
+            end_f = max(min_end_f, min(max_end_f, raw_end_f))
+        shot["end_frame"] = end_f
+        shot["end"] = end_f / fps_grid
+        prev_f = end_f
     mattes = compositor_mod.load_matte_index(work)
     lyric_pack = None
     if mattes:

@@ -1196,6 +1196,56 @@ def lua_script_path():
     return LUA_SRC
 
 
+def dracula_blended_text_title():
+    """Resolve Free 18.6 Dracula-style editorial serif blended with SoftLight + SoftGlow."""
+    tools = "\n".join([
+        eased_lut("TextSettle", -0.06, 1.06, "Sine", "Expo", source="Duration"),
+        f"""\t\t\t\tPlate = Transform {{ Inputs = {{
+\t\t\t\t\tEdges = Input {{ Value = 3, }},
+\t\t\t\t}}, ViewInfo = OperatorInfo {{ Pos = {{ 0, 0 }} }}, }},""",
+        f"""\t\t\t\tTitleText = TextPlus {{ Inputs = {{
+\t\t\t\t\tStyledText = Input {{ Value = "lyric", }},
+\t\t\t\t\tFont = Input {{ Value = "Georgia", }},
+\t\t\t\t\tStyle = Input {{ Value = "Regular", }},
+\t\t\t\t\tSize = Input {{ Value = 0.132, }},
+\t\t\t\t\tRed1 = Input {{ Value = 0.98, }},
+\t\t\t\t\tGreen1 = Input {{ Value = 0.94, }},
+\t\t\t\t\tBlue1 = Input {{ Value = 0.86, }},
+\t\t\t\t\tCenter = Input {{ Value = {{ 0.5, 0.48 }}, }},
+\t\t\t\t}}, ViewInfo = OperatorInfo {{ Pos = {{ 110, -40 }} }}, }},""",
+        f"""\t\t\t\tTextGlow = SoftGlow {{ Inputs = {{
+\t\t\t\t\tInput = Input {{ SourceOp = "TitleText", Source = "Output", }},
+\t\t\t\t\tThreshold = Input {{ Value = 0.35, }},
+\t\t\t\t\tGain = Input {{ Value = 0.65, }},
+\t\t\t\t\tXGlowSize = Input {{ Value = 14.0, }},
+\t\t\t\t}}, ViewInfo = OperatorInfo {{ Pos = {{ 220, -40 }} }}, }},""",
+        f"""\t\t\t\tTextMove = Transform {{ Inputs = {{
+\t\t\t\t\tInput = Input {{ SourceOp = "TextGlow", Source = "Output", }},
+\t\t\t\t\tSize = Input {{ SourceOp = "TextSettle", Source = "Value", }},
+\t\t\t\t\tEdges = Input {{ Value = 3, }},
+\t\t\t\t}}, ViewInfo = OperatorInfo {{ Pos = {{ 330, -40 }} }}, }},""",
+        f"""\t\t\t\tBlendText = Merge {{ Inputs = {{
+\t\t\t\t\tBackground = Input {{ SourceOp = "Plate", Source = "Output", }},
+\t\t\t\t\tForeground = Input {{ SourceOp = "TextMove", Source = "Output", }},
+\t\t\t\t\tApplyMode = Input {{ Value = FuID {{ "SoftLight" }}, }},
+\t\t\t\t\tBlend = Input {{ Value = 0.85, }},
+\t\t\t\t\tPerformDepthMerge = Input {{ Value = 0, }},
+\t\t\t\t}}, ViewInfo = OperatorInfo {{ Pos = {{ 440, 0 }} }}, }},""",
+    ])
+    extras = (
+        '\t\t\t\tTitle = InstanceInput { SourceOp = "TitleText", Source = "StyledText", Name = "Title", },',
+        '\t\t\t\tTextSize = InstanceInput { SourceOp = "TitleText", Source = "Size", Name = "Size", Default = 0.132, },',
+        '\t\t\t\tBlend = InstanceInput { SourceOp = "BlendText", Source = "Blend", Name = "Blend", Default = 0.85, },',
+    )
+    return macro("AEP_DraculaBlendedText", "BlendText", "Plate", tools, extra_inputs=extras)
+
+
+def luts_dir():
+    """Resolve system LUT directory for AnimeEditorPlus (with user-local fallback)."""
+    pd = os.environ.get("PROGRAMDATA", r"C:\ProgramData")
+    return Path(pd) / "Blackmagic Design" / "DaVinci Resolve" / "Support" / "LUT" / "AnimeEditorPlus"
+
+
 def scripts_dir():
     """Resolve user Scripts root (parent of Templates)."""
     return templates().parent / "Scripts"
@@ -1283,6 +1333,7 @@ def write(folder=OUT):
     ]
     files += [
         (titles / "AEP Behind Subject Text.setting", behind_subject_text_title()),
+        (titles / "AEP Dracula Blended Text.setting", dracula_blended_text_title()),
     ]
     for dest, text in files:
         dest.write_text(text, encoding="utf-8")
@@ -1309,6 +1360,23 @@ def install():
         util = scripts_dir() / "Utility"
         util.mkdir(parents=True, exist_ok=True)
         copied.append(Path(shutil.copy2(lua_src, util / lua_src.name)))
+    lut_src_dir = OUT / "luts"
+    if lut_src_dir.is_dir():
+        cubes = sorted(lut_src_dir.glob("*.cube"))
+        if cubes:
+            dest_luts = luts_dir()
+            try:
+                dest_luts.mkdir(parents=True, exist_ok=True)
+                for cube in cubes:
+                    copied.append(Path(shutil.copy2(cube, dest_luts / cube.name)))
+            except OSError:
+                fallback_luts = templates().parent.parent / "LUT" / "AnimeEditorPlus"
+                try:
+                    fallback_luts.mkdir(parents=True, exist_ok=True)
+                    for cube in cubes:
+                        copied.append(Path(shutil.copy2(cube, fallback_luts / cube.name)))
+                except OSError:
+                    pass
     return copied
 
 

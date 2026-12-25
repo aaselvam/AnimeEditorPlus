@@ -2,23 +2,33 @@
 
 python extract_lyrics.py song.wav --lyrics song.srt
 python extract_lyrics.py song.wav --lyrics song.lrc --out work/<edit>
+python extract_lyrics.py song.wav --faster-whisper --out work/<edit>
+python extract_lyrics.py song.mp3 --lrclib --out work/<edit>
 python extract_lyrics.py song.wav --whisper
 
 Passing an existing --lyrics .srt/.lrc/.json file never needs Whisper.
-Word-level Whisper alignment is optional and stays outside the companion:
-
-    python -m pip install --user openai-whisper
+``--faster-whisper`` runs via the project ``.venv`` (with optional ``--demucs``
+vocal stem separation or lightweight FFmpeg vocal bandpass pre-filtering).
 """
 import argparse
 import json
+import os
+import re
+import subprocess
 import sys
+import tempfile
+import urllib.parse
+import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from src.editor.lyrics import parse_lyrics, write_lyric_sidecars
+from src.editor import media
+from src.editor.lyrics import parse_lrc, parse_lyrics, write_lyric_sidecars
+
+VENV_PYTHON = ROOT / ".venv" / "Scripts" / "python.exe"
 
 MISSING_WHISPER = (
     "Word-level lyric alignment needs OpenAI Whisper (optional, offline).\n"
@@ -119,16 +129,127 @@ def _lrc_word_ts(seconds):
     return f"{m:02d}:{s:05.2f}"
 
 
-def run(audio=None, lyrics=None, out=None, whisper=False, model="base", language=None):
+def _guess_track_query(audio_path):
+    stem = Path(audio_path).stem
+    stem = re.sub(r"\s*-\s*SoundLoadMate\.com.*$", "", stem, flags=re.IGNORECASE)
+    stem = re.sub(r"\s*[\(\[](?:HQ|Official|Audio|Lyrics|Remix|Bass Boosted).*?[\)\]]", "", stem, flags=re.IGNORECASE)
+    return stem.replace("_", " ").strip()
+
+
+def fetch_lrclib(audio_path, query=None, timeout=12):
+    """Fetch synced LRC lyrics from public LRCLIB API (pure stdlib)."""
+    q = (query or _guess_track_query(audio_path)).strip()
+    if not q:
+        raise RuntimeError("Could not infer track query for LRCLIB.")
+    url = "https://lrclib.net/api/search?" + urllib.parse.urlencode({"q": q})
+    req = urllib.request.Request(url, headers={"User-Agent": "AnimeEditorPlus/1.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            items = json.loads(resp.read().decode("utf-8", errors="replace"))
+    except Exception as exc:
+        raise RuntimeError(f"LRCLIB lookup failed for '{q}': {exc}") from exc
+    if not isinstance(items, list):
+        raise RuntimeError(f"LRCLIB returned unexpected payload for '{q}'.")
+    synced = [it for it in items if isinstance(it, dict) and str(it.get("syncedLyrics") or "").strip()]
+    if not synced:
+        raise RuntimeError(f"No synced lyrics found on LRCLIB for '{q}'.")
+    packed = parse_lrc(synced[0]["syncedLyrics"])
+    packed["format"] = "lrclib_lrc"
+    packed["lrclib_track"] = f"{synced[0].get('artistName', '')} - {synced[0].get('trackName', '')}".strip(" -")
+    return packed
+
+
+def _isolate_vocals_bandpass(audio_path, dest_wav):
+    ff = media.ffmpeg()
+    if not ff:
+        return Path(audio_path)
+    media.ffmpeg_run(
+        [
+            str(ff), "-nostdin", "-y", "-v", "error",
+            "-i", str(audio_path),
+            "-af", "highpass=f=180,lowpass=f=3800",
+            "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", str(dest_wav),
+        ],
+        check=True, timeout=120,
+    )
+    return Path(dest_wav)
+
+
+def align_with_faster_whisper(audio_path, model_name="small", language=None, use_demucs=False):
+    """Run word-level alignment via ``.venv`` ``faster-whisper`` (CPU int8, zero GPU leak)."""
+    py_exe = str(VENV_PYTHON) if VENV_PYTHON.is_file() else sys.executable
+    with tempfile.TemporaryDirectory(prefix="aep_lyrics_") as td:
+        work_wav = Path(td) / "vocals_16k.wav"
+        src_for_asr = Path(audio_path)
+        if use_demucs and VENV_PYTHON.is_file():
+            try:
+                demucs_out = Path(td) / "demucs"
+                subprocess.run(
+                    [py_exe, "-m", "demucs", "--two-stems=vocals", "-o", str(demucs_out), "--segment", "7", "-j", "1", str(audio_path)],
+                    check=True, timeout=300,
+                )
+                hits = list(demucs_out.rglob("vocals.wav"))
+                if hits:
+                    src_for_asr = hits[0]
+            except (OSError, subprocess.SubprocessError):
+                src_for_asr = _isolate_vocals_bandpass(audio_path, work_wav)
+        else:
+            try:
+                src_for_asr = _isolate_vocals_bandpass(audio_path, work_wav)
+            except (OSError, subprocess.SubprocessError, ValueError):
+                src_for_asr = Path(audio_path)
+
+        out_json = Path(td) / "fw_out.json"
+        worker_code = (
+            "import json, subprocess, sys\n"
+            "import numpy as np\n"
+            "from faster_whisper import WhisperModel\n"
+            "wav, out_p, model_name, lang, ff = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4] or None, sys.argv[5]\n"
+            "pcm = subprocess.check_output([ff, '-nostdin', '-v', 'error', '-i', wav, '-ac', '1', '-ar', '16000', '-f', 'f32le', '-'])\n"
+            "arr = np.frombuffer(pcm, dtype=np.float32).copy()\n"
+            "m = WhisperModel(model_name, device='cpu', compute_type='int8', cpu_threads=4)\n"
+            "segs, info = m.transcribe(arr, word_timestamps=True, language=lang, vad_filter=True)\n"
+            "lines, words = [], []\n"
+            "for seg in segs:\n"
+            "    sw = []\n"
+            "    for w in (seg.words or []):\n"
+            "        tok = (w.word or '').strip()\n"
+            "        if not tok: continue\n"
+            "        it = {'start': round(float(w.start), 3), 'end': round(float(w.end), 3), 'word': tok}\n"
+            "        sw.append(it); words.append(it)\n"
+            "    txt = (seg.text or '').strip()\n"
+            "    if txt or sw:\n"
+            "        lines.append({'start': round(float(seg.start), 3), 'end': round(float(seg.end), 3), 'text': txt, 'words': sw})\n"
+            "open(out_p, 'w', encoding='utf-8').write(json.dumps({'format': 'faster_whisper', 'language': info.language, 'lines': lines, 'words': words}))\n"
+        )
+        cflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+        done = subprocess.run(
+            [py_exe, "-c", worker_code, str(src_for_asr), str(out_json), str(model_name), str(language or ""), str(media.ffmpeg() or "ffmpeg")],
+            capture_output=True, text=True, timeout=300, creationflags=cflags,
+        )
+        if done.returncode != 0 or not out_json.is_file():
+            raise RuntimeError(f"faster-whisper failed: {done.stderr.strip()[-400:]}")
+        return json.loads(out_json.read_text(encoding="utf-8"))
+
+
+def run(audio=None, lyrics=None, out=None, whisper=False, faster_whisper=False, lrclib=False, demucs=False, model="base", language=None, query=None):
     if lyrics:
         packed = parse_lyrics(lyrics)
+    elif lrclib:
+        if not audio and not query:
+            raise RuntimeError("--lrclib needs a song audio path or --query.")
+        packed = fetch_lrclib(audio or query, query=query)
+    elif faster_whisper:
+        if not audio:
+            raise RuntimeError("faster-whisper alignment needs a song audio path.")
+        packed = align_with_faster_whisper(audio, model_name=("small" if model == "base" else model), language=language, use_demucs=demucs)
     elif whisper:
         if not audio:
             raise RuntimeError("Whisper alignment needs a song audio path.")
         packed = align_with_whisper(audio, model_name=model, language=language)
     else:
         raise RuntimeError(
-            "Pass --lyrics path.srt|path.lrc (no Whisper needed) or --whisper for word-level alignment."
+            "Pass --lyrics path.srt|path.lrc, --lrclib, --faster-whisper, or --whisper."
         )
     dest_dir = Path(out) if out else (Path(audio).parent if audio else Path(lyrics).parent)
     if dest_dir.suffix:
@@ -150,14 +271,20 @@ def main():
     parser.add_argument("--lyrics", help="Existing .srt, .lrc, or .json lyric file")
     parser.add_argument("--out", help="Output folder (defaults next to the audio or lyric file)")
     parser.add_argument("--whisper", action="store_true", help="Run optional local Whisper word alignment")
-    parser.add_argument("--model", default="base", help="Whisper model name (default: base)")
+    parser.add_argument("--faster-whisper", action="store_true", help="Run .venv faster-whisper CPU int8 word alignment")
+    parser.add_argument("--demucs", action="store_true", help="Separate vocals with Demucs before faster-whisper")
+    parser.add_argument("--lrclib", action="store_true", help="Fetch synced LRC lyrics from public LRCLIB API")
+    parser.add_argument("--query", help="Optional track query override for --lrclib")
+    parser.add_argument("--model", default="base", help="Whisper/faster-whisper model name (default: base; small for faster-whisper)")
     parser.add_argument("--language", help="Optional Whisper language code")
     parser.add_argument("--json", action="store_true", help="Emit only JSON on stdout")
     args = parser.parse_args()
     try:
         packed = run(
             audio=args.audio, lyrics=args.lyrics, out=args.out,
-            whisper=args.whisper, model=args.model, language=args.language,
+            whisper=args.whisper, faster_whisper=args.faster_whisper,
+            lrclib=args.lrclib, demucs=args.demucs,
+            model=args.model, language=args.language, query=args.query,
         )
     except (RuntimeError, OSError, ValueError) as exc:
         raise SystemExit(str(exc)) from exc

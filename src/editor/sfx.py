@@ -27,6 +27,10 @@ WHOOSH_KINDS = (
 IMPACT_KINDS = ("impact_sub", "impact_punch")
 RISER_KIND = "riser_sweep"
 GLITCH_KIND = "sfx_glitch"
+SEMANTIC_ACTION_KINDS = ("sword_clang", "fist_impact", "fire_whoosh", "energy_charge")
+SEMANTIC_TRANSITION_KINDS = frozenset(("fire_whoosh", "energy_charge"))
+SEMANTIC_IMPACT_KINDS = frozenset(("sword_clang", "fist_impact"))
+_PITCH_CYCLE = (1.0, 1.055, 0.945, 1.08, 0.925)
 
 _WHOOSH_TRANSITIONS = {
     "whip_left": "whoosh_left",
@@ -65,6 +69,10 @@ _PACK_FOLDER = {
     "impact_punch": "impact",
     "riser_sweep": "riser",
     "sfx_glitch": "glitch",
+    "sword_clang": "sword",
+    "fist_impact": "fist",
+    "fire_whoosh": "fire",
+    "energy_charge": "energy",
 }
 _MODE_GAPS = {
     "subtle": {"whoosh": 0.28, "impact": 0.34, "glitch": 0.30},
@@ -476,20 +484,180 @@ def synth_glitch(duration=0.120, seed=4):
     return left, right
 
 
+def synth_sword_clang(duration=0.42, seed=5):
+    """Metallic inharmonic sword clang + crisp steel scrape transient."""
+    n = _n_samples(duration)
+    rng = random.Random(seed)
+    base_hz = 1180.0 + rng.uniform(-55.0, 55.0)
+    partials = ((1.0, 0.44, 6.2), (2.756, 0.30, 8.8), (5.404, 0.18, 12.5), (8.933, 0.10, 16.0))
+    phases = [0.0] * len(partials)
+    left = [0.0] * n
+    right = [0.0] * n
+    hp_prev_x = hp_prev_y = 0.0
+    scrape_n = max(16, int(0.024 * SAMPLE_RATE))
+    for i in range(n):
+        t = i / SAMPLE_RATE
+        sig = 0.0
+        for p_idx, (mult, amp, decay) in enumerate(partials):
+            phases[p_idx] += 2.0 * math.pi * (base_hz * mult) / SAMPLE_RATE
+            sig += amp * math.sin(phases[p_idx]) * math.exp(-t * decay)
+        if i < scrape_n:
+            w = rng.uniform(-1.0, 1.0)
+            hp = 0.86 * (hp_prev_y + w - hp_prev_x)
+            hp_prev_x, hp_prev_y = w, hp
+            sig += hp * (1.0 - i / scrape_n) * 0.58
+        env = min(1.0, i / max(1, int(0.002 * SAMPLE_RATE)))
+        left[i] = sig * env * 0.92
+        right[i] = sig * env * 0.86 + 0.06 * math.sin(phases[1] + 0.7) * math.exp(-t * 10.0)
+    peak = max(max(abs(v) for v in left), max(abs(v) for v in right), 1e-6)
+    scale = 0.88 / peak
+    return [v * scale for v in left], [v * scale for v in right]
+
+
+def synth_fist_impact(duration=0.36, seed=6):
+    """Tight punch sub-drop + bandpass air/crack burst + short body resonance."""
+    n = _n_samples(duration)
+    rng = random.Random(seed)
+    left = [0.0] * n
+    right = [0.0] * n
+    crack_n = max(16, int(0.022 * SAMPLE_RATE))
+    raw_noise = [rng.uniform(-1.0, 1.0) for _ in range(crack_n)]
+    cuts = [650.0 + 1950.0 * (i / max(1, crack_n - 1)) for i in range(crack_n)]
+    crack_bp = _bandpass_sweep(raw_noise, cuts)
+    phase = 0.0
+    body_phase = 0.0
+    for i in range(n):
+        t = i / SAMPLE_RATE
+        frac = min(1.0, t / max(0.05, duration))
+        hz = 140.0 + (40.0 - 140.0) * (frac ** 0.55)
+        phase += 2.0 * math.pi * hz / SAMPLE_RATE
+        body_phase += 2.0 * math.pi * 210.0 / SAMPLE_RATE
+        sub = math.sin(phase) * math.exp(-t * 11.5) * 0.92
+        body = math.sin(body_phase) * math.exp(-t * 18.0) * 0.34
+        crack = crack_bp[i] * (1.0 - i / crack_n) * 1.45 if i < crack_n else 0.0
+        sample = sub + body + crack
+        left[i] = sample
+        right[i] = sample * 0.97 + crack * 0.10
+    peak = max(max(abs(v) for v in left), max(abs(v) for v in right), 1e-6)
+    scale = 0.90 / peak
+    return [v * scale for v in left], [v * scale for v in right]
+
+
+def synth_fire_whoosh(duration=0.44, seed=7):
+    """Warm low-mid swept pink noise roar + sparse flame crackle impulses."""
+    n = _n_samples(duration)
+    rng = random.Random(seed)
+    noise = _pink_noise(n, rng)
+    cuts = [0.0] * n
+    for i in range(n):
+        t = i / max(1, n - 1)
+        if t < 0.45:
+            cuts[i] = 160.0 + (980.0 - 160.0) * (t / 0.45)
+        else:
+            cuts[i] = 980.0 + (240.0 - 980.0) * ((t - 0.45) / 0.55)
+    roar = _bandpass_sweep(noise, cuts)
+    env = _envelope(n, attack=0.14, release=0.44)
+    crackle_raw = [0.0] * n
+    for i in range(n):
+        if rng.random() < 0.0022:
+            burst_len = min(n - i, rng.randint(6, 28))
+            amp = rng.uniform(0.35, 0.95) * env[i]
+            for j in range(burst_len):
+                crackle_raw[i + j] += rng.uniform(-1.0, 1.0) * amp * (1.0 - j / burst_len)
+    crackle_cuts = [3800.0 + 3400.0 * (i / max(1, n - 1)) for i in range(n)]
+    crackle = _bandpass_sweep(crackle_raw, crackle_cuts)
+    peak = max((abs(roar[i] * env[i] + crackle[i] * 0.45) for i in range(n)), default=1.0) or 1.0
+    scale = 0.84 / peak
+    left = [(roar[i] * env[i] + crackle[i] * 0.45) * scale for i in range(n)]
+    right = [(roar[i] * env[i] + crackle[i] * 0.35) * scale for i in range(n)]
+    return _apply_pan_curve(left, right, lambda t: -0.35 + 0.70 * t)
+
+
+def synth_energy_charge(duration=0.52, seed=8):
+    """Rising detuned harmonic fifth/octave shimmer + airy filtered sweep."""
+    n = _n_samples(duration)
+    rng = random.Random(seed)
+    noise = _pink_noise(n, rng)
+    cuts = [320.0 + 3600.0 * ((i / max(1, n - 1)) ** 1.2) for i in range(n)]
+    air = _bandpass_sweep(noise, cuts)
+    air_peak = max((abs(v) for v in air), default=1.0) or 1.0
+    left = [0.0] * n
+    right = [0.0] * n
+    p1 = p2 = p3 = 0.0
+    for i in range(n):
+        t = i / max(1, n - 1)
+        f0 = 260.0 + (920.0 - 260.0) * (t ** 1.15)
+        p1 += 2.0 * math.pi * f0 / SAMPLE_RATE
+        p2 += 2.0 * math.pi * (f0 * 1.498) / SAMPLE_RATE
+        p3 += 2.0 * math.pi * (f0 * 2.008) / SAMPLE_RATE
+        env = math.sin(min(1.0, t) * math.pi) ** 0.75
+        if t > 0.90:
+            env *= max(0.0, (1.0 - t) / 0.10)
+        tone_l = (0.45 * math.sin(p1) + 0.28 * math.sin(p2) + 0.20 * math.sin(p3))
+        tone_r = (0.45 * math.sin(p1 + 0.12) + 0.28 * math.sin(p2 - 0.18) + 0.20 * math.sin(p3 + 0.24))
+        sw = (air[i] / air_peak) * 0.34
+        left[i] = (tone_l * 0.72 + sw) * env
+        right[i] = (tone_r * 0.72 + sw) * env
+    peak = max(max(abs(v) for v in left), max(abs(v) for v in right), 1e-6)
+    scale = 0.84 / peak
+    return [v * scale for v in left], [v * scale for v in right]
+
+
+def _pitch_shift_stereo(left, right, pitch_ratio=1.0):
+    """Pure-stdlib pitch variation via linear resampling + 8ms tail fade."""
+    ratio = _clamp(float(pitch_ratio or 1.0), 0.75, 1.35)
+    if abs(ratio - 1.0) < 0.005:
+        return left, right
+    src_n = min(len(left), len(right))
+    if src_n <= 16:
+        return left, right
+    dst_n = max(16, int(round(src_n / ratio)))
+    out_l = _resample_channel(left[:src_n], SAMPLE_RATE, SAMPLE_RATE, dst_n)
+    out_r = _resample_channel(right[:src_n], SAMPLE_RATE, SAMPLE_RATE, dst_n)
+    return _fade_tail(out_l, out_r, SAMPLE_RATE, fade_s=0.008)
+
+
+_USER_FAMILY_KEYWORDS = {
+    "sword_clang": ("sword", "blade", "katana", "clang", "slash", "steel"),
+    "fist_impact": ("fist", "punch", "hit", "kick", "strike", "smack"),
+    "fire_whoosh": ("fire", "flame", "blaze", "burn", "boom_fire"),
+    "energy_charge": ("energy", "charge", "power", "beam", "aura", "zap"),
+    "whoosh_left": ("whoosh", "whip", "swoosh", "left"),
+    "whoosh_right": ("whoosh", "whip", "swoosh", "right"),
+    "whoosh_up": ("whoosh", "whip", "swoosh", "up"),
+    "whoosh_down": ("whoosh", "whip", "swoosh", "down"),
+    "whoosh_zoom": ("whoosh", "whip", "zoom", "swoosh"),
+    "impact_sub": ("impact", "sub", "drop", "boom", "thump", "bass"),
+    "impact_punch": ("impact", "punch", "hit", "boom"),
+    "riser_sweep": ("riser", "sweep", "swell", "build"),
+    "sfx_glitch": ("glitch", "tear", "stutter", "digital"),
+}
+
+
 def _pack_candidates(sfx_dir, kind):
     folder_name = _PACK_FOLDER.get(kind)
     if not folder_name:
         return []
     root = Path(sfx_dir) if sfx_dir else DEFAULT_SFX_DIR
-    folder = root / folder_name
-    if not folder.is_dir():
-        return []
-    files = sorted(p for p in folder.iterdir() if p.is_file() and p.suffix.lower() == ".wav")
-    if not files:
-        return []
     token = kind.split("_")[-1]
-    named = [p for p in files if token in p.stem.lower() or kind in p.stem.lower()]
-    return named or files
+    folder = root / folder_name
+    if folder.is_dir():
+        files = sorted(p for p in folder.iterdir() if p.is_file() and p.suffix.lower() == ".wav")
+        if files:
+            named = [p for p in files if token in p.stem.lower() or kind in p.stem.lower()]
+            return named or files
+    # Also scan flat sfx/user/ drop folder, inferring family/action from filenames.
+    user_dir = root / "user"
+    if user_dir.is_dir():
+        ufiles = sorted(p for p in user_dir.iterdir() if p.is_file() and p.suffix.lower() == ".wav")
+        kws = _USER_FAMILY_KEYWORDS.get(kind, (token,))
+        exact = [p for p in ufiles if kind in p.stem.lower()]
+        if exact:
+            return exact
+        matched = [p for p in ufiles if any(kw in p.stem.lower() for kw in kws)]
+        if matched:
+            return matched
+    return []
 
 
 def _max_cue_seconds(kind):
@@ -501,6 +669,14 @@ def _max_cue_seconds(kind):
         return 2.2
     if kind == GLITCH_KIND:
         return 0.20
+    if kind == "sword_clang":
+        return 0.65
+    if kind == "fist_impact":
+        return 0.55
+    if kind == "fire_whoosh":
+        return 0.55
+    if kind == "energy_charge":
+        return 0.70
     return 1.0
 
 
@@ -533,15 +709,16 @@ def _user_max_seconds(kind, duration=None):
     return cap
 
 
-def load_or_synth(kind, sfx_dir=None, duration=None, seed=1):
-    """Prefer a user pack WAV when present; otherwise synthesize the cue."""
+def load_or_synth(kind, sfx_dir=None, duration=None, seed=1, pitch_ratio=1.0):
+    """Prefer a user pack WAV when present; otherwise synthesize the cue (optional pitch_ratio)."""
     dur_key = None if duration is None else round(float(duration), 3)
+    pitch_key = round(_clamp(float(pitch_ratio or 1.0), 0.75, 1.35), 3)
     candidates = _pack_candidates(sfx_dir, kind)
     user_path = candidates[0] if candidates else None
     if user_path is not None:
-        cache_key = ("user", str(kind), str(user_path), _pack_mtime_ns(user_path), dur_key)
+        cache_key = ("user", str(kind), str(user_path), _pack_mtime_ns(user_path), dur_key, pitch_key)
     else:
-        cache_key = ("synth", str(kind), dur_key, int(seed))
+        cache_key = ("synth", str(kind), dur_key, int(seed), pitch_key)
     cached = _cache_get(cache_key)
     if cached is not None:
         return cached
@@ -563,9 +740,19 @@ def load_or_synth(kind, sfx_dir=None, duration=None, seed=1):
             cue = synth_riser(duration=duration or 1.6, seed=seed)
         elif kind == GLITCH_KIND:
             cue = synth_glitch(duration=duration or 0.120, seed=seed)
+        elif kind == "sword_clang":
+            cue = synth_sword_clang(duration=duration or 0.42, seed=seed)
+        elif kind == "fist_impact":
+            cue = synth_fist_impact(duration=duration or 0.36, seed=seed)
+        elif kind == "fire_whoosh":
+            cue = synth_fire_whoosh(duration=duration or 0.44, seed=seed)
+        elif kind == "energy_charge":
+            cue = synth_energy_charge(duration=duration or 0.52, seed=seed)
         else:
             cue = synth_whoosh("whoosh_zoom", duration=duration or 0.28, seed=seed)
-        cache_key = ("synth", str(kind), dur_key, int(seed))
+        cache_key = ("synth", str(kind), dur_key, int(seed), pitch_key)
+    if abs(pitch_key - 1.0) >= 0.005:
+        cue = _pitch_shift_stereo(cue[0], cue[1], pitch_key)
     return _cache_put(cache_key, cue)
 
 
@@ -673,8 +860,37 @@ def _too_close(stamps, when, gap):
     return any(abs(when - prev) < gap for prev in stamps)
 
 
+def _sfx_family(kind):
+    k = str(kind or "")
+    if k in WHOOSH_KINDS:
+        return "whoosh"
+    if k in IMPACT_KINDS:
+        return "impact"
+    if k == "sword_clang":
+        return "sword"
+    if k == "fist_impact":
+        return "fist"
+    if k == "fire_whoosh":
+        return "fire"
+    if k == "energy_charge":
+        return "energy"
+    if k == GLITCH_KIND:
+        return "glitch"
+    return k
+
+
+def _infer_semantic_sfx(item):
+    """Return explicit semantic_sfx or None."""
+    if not isinstance(item, dict):
+        return None
+    sem = str(item.get("semantic_sfx") or "").strip().lower()
+    if sem in SEMANTIC_ACTION_KINDS:
+        return sem
+    return None
+
+
 def plan_sfx_events(plan, duration, drops=None, risers=None, phrases=None,
-                    sfx_mode="auto", start=0.0):
+                    sfx_mode="auto", start=0.0, sfx_variety=True):
     """Plan A2 transition cues and A3 impact/riser cues from the directed timeline."""
     mode = normalize_sfx_mode(sfx_mode)
     duration = max(0.0, float(duration or 0.0))
@@ -696,6 +912,8 @@ def plan_sfx_events(plan, duration, drops=None, risers=None, phrases=None,
     whoosh_times = []
     glitch_times = []
     impact_times = []
+    consecutive_whoosh = 0
+    last_whoosh_t = -999.0
 
     shots = list(plan or ())
     for i, item in enumerate(shots):
@@ -708,8 +926,74 @@ def plan_sfx_events(plan, duration, drops=None, risers=None, phrases=None,
         if when < 0.02 or when > duration - 0.02:
             continue
         name = str(item.get("transition") or "cut")
+        sem = _infer_semantic_sfx(item) if sfx_variety else None
+        if sem in SEMANTIC_IMPACT_KINDS:
+            if not _too_close(impact_times, when, gaps["impact"]):
+                impacts.append({
+                    "t": round(when, 4),
+                    "kind": sem,
+                    "stem": "impacts",
+                    "gain": 0.86 if mode != "bold" else 0.98,
+                    "dur": 0.42 if sem == "sword_clang" else 0.36,
+                })
+                impact_times.append(when)
+            consecutive_whoosh = 0
+            continue
+        if sem in SEMANTIC_TRANSITION_KINDS:
+            if not _too_close(whoosh_times, when, gaps["whoosh"]):
+                transitions.append({
+                    "t": round(max(0.0, when - 0.05), 4),
+                    "kind": sem,
+                    "stem": "transitions",
+                    "gain": 0.80 if mode != "bold" else 0.94,
+                    "dur": 0.44 if sem == "fire_whoosh" else 0.52,
+                })
+                whoosh_times.append(when)
+            consecutive_whoosh = 0
+            continue
+
+        mbridge = item.get("motion_bridge") if isinstance(item.get("motion_bridge"), dict) else None
+        mb_sfx = str(mbridge.get("sfx_kind") or "") if mbridge else ""
+        if mb_sfx in WHOOSH_KINDS:
+            if sfx_variety and (consecutive_whoosh >= 2 or (consecutive_whoosh >= 2 and when - last_whoosh_t < 0.90)):
+                consecutive_whoosh = 0
+                if mbridge.get("impact_flash") and not _too_close(impact_times, when, gaps["impact"]):
+                    impacts.append({
+                        "t": round(when, 4),
+                        "kind": "fist_impact",
+                        "stem": "impacts",
+                        "gain": 0.84 if mode != "bold" else 0.96,
+                        "dur": 0.36,
+                    })
+                    impact_times.append(when)
+                continue
+            if not _too_close(whoosh_times, when, gaps["whoosh"]):
+                transitions.append({
+                    "t": round(max(0.0, when - 0.04), 4),
+                    "kind": mb_sfx,
+                    "stem": "transitions",
+                    "gain": 0.78 if mode != "bold" else 0.92,
+                    "dur": 0.30,
+                })
+                whoosh_times.append(when)
+                consecutive_whoosh += 1
+                last_whoosh_t = when
+            if mbridge.get("impact_flash") and not _too_close(impact_times, when, gaps["impact"]):
+                impacts.append({
+                    "t": round(when, 4),
+                    "kind": "impact_punch",
+                    "stem": "impacts",
+                    "gain": 0.85 if mode != "bold" else 0.98,
+                    "dur": 0.44,
+                })
+                impact_times.append(when)
+            continue
         if name in _WHOOSH_TRANSITIONS:
             if mode == "subtle" and name.startswith(("slide_", "swoosh_")):
+                consecutive_whoosh = 0
+                continue
+            if sfx_variety and consecutive_whoosh >= 2:
+                consecutive_whoosh = 0
                 continue
             if _too_close(whoosh_times, when, gaps["whoosh"]):
                 continue
@@ -722,7 +1006,10 @@ def plan_sfx_events(plan, duration, drops=None, risers=None, phrases=None,
                 "dur": 0.32,
             })
             whoosh_times.append(when)
+            consecutive_whoosh += 1
+            last_whoosh_t = when
         elif name in _GLITCH_TRANSITIONS:
+            consecutive_whoosh = 0
             if mode == "subtle" and name == "glitch":
                 continue
             if _too_close(glitch_times, when, gaps["glitch"]):
@@ -735,6 +1022,8 @@ def plan_sfx_events(plan, duration, drops=None, risers=None, phrases=None,
                 "dur": 0.120,
             })
             glitch_times.append(when)
+        else:
+            consecutive_whoosh = 0
 
         impact_hit = name in _IMPACT_TRANSITIONS
         if mode == "subtle":
@@ -815,6 +1104,29 @@ def plan_sfx_events(plan, duration, drops=None, risers=None, phrases=None,
     transitions.sort(key=lambda ev: ev["t"])
     impacts.sort(key=lambda ev: ev["t"])
     eq_windows.sort(key=lambda w: w["start"])
+
+    # Global density cap on long auto timelines + deterministic pitch variation on repeated families.
+    if sfx_variety:
+        if mode == "auto" and len(shots) >= 10:
+            max_whooshes = max(4, int(round(len(shots) * 0.48)))
+            whoosh_indices = [idx for idx, ev in enumerate(transitions) if ev.get("kind") in WHOOSH_KINDS]
+            if len(whoosh_indices) > max_whooshes:
+                # Keep evenly-spaced whooshes across the timeline.
+                keep = {
+                    whoosh_indices[int(round(j * (len(whoosh_indices) - 1) / max(1, max_whooshes - 1)))]
+                    for j in range(max_whooshes)
+                }
+                transitions = [
+                    ev for idx, ev in enumerate(transitions)
+                    if ev.get("kind") not in WHOOSH_KINDS or idx in keep
+                ]
+        fam_counts = {}
+        for ev in sorted(transitions + impacts, key=lambda e: (e["t"], e.get("stem", ""))):
+            fam = _sfx_family(ev.get("kind"))
+            cnt = fam_counts.get(fam, 0)
+            ev["pitch_ratio"] = _PITCH_CYCLE[cnt % len(_PITCH_CYCLE)]
+            fam_counts[fam] = cnt + 1
+
     return {
         "mode": mode,
         "duration": duration,
@@ -862,13 +1174,19 @@ def render_audio_stems(events, dest_dir, duration, sfx_dir=None):
     for ev in (events or {}).get("transitions") or ():
         kind = ev.get("kind") or "whoosh_zoom"
         seed = 11 + (idx % 4)
-        cue_l, cue_r = load_or_synth(kind, sfx_dir=sfx_dir, duration=ev.get("dur"), seed=seed)
+        cue_l, cue_r = load_or_synth(
+            kind, sfx_dir=sfx_dir, duration=ev.get("dur"), seed=seed,
+            pitch_ratio=ev.get("pitch_ratio", 1.0),
+        )
         idx += 1
         _mix_cue(t_l, t_r, cue_l, cue_r, ev.get("t") or 0.0, ev.get("gain") or 1.0)
     for ev in (events or {}).get("impacts") or ():
         kind = ev.get("kind") or "impact_sub"
         seed = 11 + (idx % 4)
-        cue_l, cue_r = load_or_synth(kind, sfx_dir=sfx_dir, duration=ev.get("dur"), seed=seed)
+        cue_l, cue_r = load_or_synth(
+            kind, sfx_dir=sfx_dir, duration=ev.get("dur"), seed=seed,
+            pitch_ratio=ev.get("pitch_ratio", 1.0),
+        )
         idx += 1
         _mix_cue(i_l, i_r, cue_l, cue_r, ev.get("t") or 0.0, ev.get("gain") or 1.0)
 

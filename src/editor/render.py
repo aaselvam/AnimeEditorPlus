@@ -2,7 +2,7 @@
 import subprocess
 from pathlib import Path
 
-from . import compositor, finishing, interpolate, limits, lyrics, sfx, transitions, velocity
+from . import compositor, finishing, interpolate, limits, lyrics, motion_compositor, paths, sfx, transitions, upscale, velocity
 from .edit import FPS, Shot, normalize_transform
 from .looks import (LOOKS, base as looks_base, bounce_tail_filtergraph, reverse_prefix_filter,
                     shot_filter, shot_transform_spatial_filters, speed_is_active, speed_keyframes,
@@ -12,11 +12,28 @@ from src.resolve.xml import export
 from src.resolve.otio import export as export_otio
 from src.resolve.resolve_bridge import write_resolve_manifest
 
-# Fixed codec/timescale params so shot clips and xfade clusters concat cleanly via -c copy.
+# Fixed lossless codec/timescale params so shot clips and xfade clusters concat cleanly via -c copy
+# with ZERO generational loss before the single final libx264 CRF 16 slow animation encode.
 _TIMESCALE = "12288"
 _ENC_ARGS = (
-    "-c:v", "libx264", "-preset", "fast", "-crf", "16",
+    "-c:v", "libx264", "-preset", "ultrafast", "-qp", "0",
     "-pix_fmt", "yuv420p", "-r", str(FPS), "-video_track_timescale", _TIMESCALE,
+)
+# Leak-free Matroska intermediate args for internal .aepseg segments (0.0 MB RuntimeBroker leak).
+_INTER_ENC_ARGS = (
+    "-c:v", "libx264", "-preset", "ultrafast", "-qp", "0",
+    "-pix_fmt", "yuv420p", "-r", str(FPS), "-f", paths.INTERMEDIATE_FMT,
+)
+_FINAL_ENC_ARGS = (
+    "-c:v", "libx264", "-preset", "slow", "-crf", "16", "-tune", "animation",
+    "-pix_fmt", "yuv420p", "-r", str(FPS), "-video_track_timescale", _TIMESCALE,
+    "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv",
+)
+_FINAL_ENC_ARGS_INTER = (
+    "-c:v", "libx264", "-preset", "slow", "-crf", "16", "-tune", "animation",
+    "-pix_fmt", "yuv420p", "-r", str(FPS),
+    "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv",
+    "-f", paths.INTERMEDIATE_FMT,
 )
 
 
@@ -41,23 +58,56 @@ def _apply_normalize_to_vf(vf, norm_filter):
     return f"{vf},{norm_filter}"
 
 
-def _build_norm_map(tracks, look=None):
-    """Map 1-based clip index -> look-aware finishing pre-normalization filter."""
+def _build_norm_map(tracks, look=None, plan=None):
+    """Map shot index (or 1-based clip index) -> non-crushing relative smoothing filter.
+
+    When ``plan`` is supplied, computes a rolling +-2 neighbor median luma per shot so
+    each shot smoothly matches its immediate context (+-15 Y clamp) instead of pushing
+    every clip toward an absolute dark gamut.
+    """
+    clip_stats = {}
+    if tracks:
+        for idx, track in enumerate(tracks, 1):
+            if not isinstance(track, dict):
+                continue
+            clip_id = track.get("clip", idx)
+            samples = track.get("samples")
+            if not samples:
+                continue
+            stats = finishing.compute_clip_stats(samples)
+            if stats:
+                clip_stats[clip_id] = stats
+
     norm_map = {}
-    if not tracks:
-        return norm_map
-    for idx, track in enumerate(tracks, 1):
-        if not isinstance(track, dict):
-            continue
-        clip_id = track.get("clip", idx)
-        samples = track.get("samples")
-        if not samples:
-            continue
-        stats = finishing.compute_clip_stats(samples)
-        if stats:
-            filt = finishing.shot_normalize_filter(stats, look=look)
+    if plan:
+        shot_lumas = []
+        for item in plan:
+            cid = (item.get("excerpt") or {}).get("clip")
+            st = clip_stats.get(cid)
+            shot_lumas.append(st["mean_luma"] if st else None)
+        n = len(plan)
+        for i, item in enumerate(plan):
+            cid = (item.get("excerpt") or {}).get("clip")
+            st = clip_stats.get(cid)
+            if not st:
+                continue
+            nbrs = [
+                shot_lumas[j] for j in range(max(0, i - 2), min(n, i + 3))
+                if shot_lumas[j] is not None
+            ]
+            if nbrs:
+                nbrs_sorted = sorted(nbrs)
+                mid = len(nbrs_sorted) // 2
+                nbr_med = nbrs_sorted[mid] if len(nbrs_sorted) % 2 else 0.5 * (nbrs_sorted[mid - 1] + nbrs_sorted[mid])
+            else:
+                nbr_med = None
+            filt = finishing.shot_normalize_filter(st, look=look, neighbor_luma=nbr_med)
             if filt:
-                norm_map[clip_id] = filt
+                norm_map[("shot", i)] = filt
+    for cid, st in clip_stats.items():
+        filt = finishing.shot_normalize_filter(st, look=look)
+        if filt:
+            norm_map[cid] = filt
     return norm_map
 
 
@@ -222,7 +272,8 @@ def render_shot(clips, item, dest, preroll=0, handle=0, blur_in=None, blur_out=N
             bounce_s=tx["bounce_tail_s"], fps=FPS,
         )
         run(["-ss", f"{input_start:.3f}", "-t", f"{min(2.5, source_len):.3f}", "-i", str(input_path), "-an",
-             "-filter_complex", graph, "-map", "[outv]", "-frames:v", str(total), *_ENC_ARGS, str(dest)])
+             "-filter_complex", graph, "-map", "[outv]", "-frames:v", str(total),
+             *(_INTER_ENC_ARGS if Path(dest).suffix.lower() == paths.INTERMEDIATE_EXT else _ENC_ARGS), str(dest)])
         return clip, slot, lead, spd, source_body
 
     try:
@@ -252,6 +303,11 @@ def render_shot(clips, item, dest, preroll=0, handle=0, blur_in=None, blur_out=N
             else:
                 vf = f"{pts},{vf}"
 
+    # BT.601 -> BT.709 matrix fix for untagged SD anime clips (<720p).
+    matrix_filt = finishing.input_matrix_filter(getattr(clip, "height", 1080))
+    if not vf.startswith(matrix_filt):
+        vf = f"{matrix_filt},{vf}"
+
     # Only pad with a cloned tail when the slot or outgoing transition handle needs extra frames.
     if (not active_speed and slot > visible) or handle > 0 or (tx and tx.get("reverse")):
         pad = max(0.4, (max(0, slot - visible) + handle) / FPS + 0.5)
@@ -259,7 +315,8 @@ def render_shot(clips, item, dest, preroll=0, handle=0, blur_in=None, blur_out=N
 
     decode_len = min(2.5, source_len) if (tx and tx.get("reverse")) else source_len
     run(["-ss", f"{input_start:.3f}", "-t", f"{decode_len:.3f}", "-i", str(input_path), "-an",
-         "-vf", vf, "-frames:v", str(total), *_ENC_ARGS, str(dest)])
+         "-vf", vf, "-frames:v", str(total),
+         *(_INTER_ENC_ARGS if Path(dest).suffix.lower() == paths.INTERMEDIATE_EXT else _ENC_ARGS), str(dest)])
     return clip, slot, lead, spd, source_body
 
 
@@ -270,8 +327,9 @@ def _shot_wh():
 def _replace_encoded(src, dest_path, frames):
     """Re-encode src onto dest_path with exact frame count (in-place safe)."""
     dest_path = Path(dest_path)
-    tmp = dest_path.with_name(dest_path.stem + "._fx.mp4")
-    run(["-i", str(src), "-an", "-frames:v", str(int(frames)), *_ENC_ARGS, str(tmp)])
+    enc = _INTER_ENC_ARGS if dest_path.suffix.lower() == paths.INTERMEDIATE_EXT else _ENC_ARGS
+    tmp = dest_path.with_name(dest_path.stem + f"._fx{dest_path.suffix}")
+    run(["-i", str(src), "-an", "-frames:v", str(int(frames)), *enc, str(tmp)])
     tmp.replace(dest_path)
     return dest_path
 
@@ -282,18 +340,20 @@ def _apply_shot_cutout(item, shot_path, total_frames, matte_path, folder, index)
         return
     width, height = _shot_wh()
     n = max(1, int(total_frames))
-    tmp = Path(folder) / f"_cutout_{index:03d}.mp4"
+    ext = paths.INTERMEDIATE_EXT
+    enc = _INTER_ENC_ARGS
+    tmp = Path(folder) / f"_cutout_{index:03d}{ext}"
     behind = item.get("behind_subject_text") if isinstance(item.get("behind_subject_text"), dict) else None
     parallax = item.get("parallax_cutout") if isinstance(item.get("parallax_cutout"), dict) else None
     try:
         if behind and behind.get("text"):
             compositor.render_behind_subject_text(
                 run, shot_path, shot_path, matte_path, tmp, behind.get("text"),
-                _ENC_ARGS, n, fps=FPS, width=width, height=height,
+                enc, n, fps=FPS, width=width, height=height,
             )
         elif parallax:
             compositor.render_parallax_cutout(
-                run, shot_path, shot_path, matte_path, tmp, _ENC_ARGS, n,
+                run, shot_path, shot_path, matte_path, tmp, enc, n,
                 fps=FPS, width=width, height=height,
                 bg_rate=float(parallax.get("bg_rate") or compositor.BG_PARALLAX_RATE),
                 fg_rate=float(parallax.get("fg_rate") or compositor.FG_PARALLAX_RATE),
@@ -320,12 +380,13 @@ def _apply_cutout_carries(plan, files, totals, folder):
         if n < 2:
             continue
         width, height = _shot_wh()
-        carry = Path(folder) / f"_carry_{i:03d}.mp4"
-        rest = Path(folder) / f"_carry_rest_{i:03d}.mp4"
-        merged = Path(folder) / f"_carry_merged_{i:03d}.mp4"
+        ext = paths.INTERMEDIATE_EXT
+        carry = Path(folder) / f"_carry_{i:03d}{ext}"
+        rest = Path(folder) / f"_carry_rest_{i:03d}{ext}"
+        merged = Path(folder) / f"_carry_merged_{i:03d}{ext}"
         try:
             compositor.render_cutout_carry_transition(
-                run, files[i - 1], files[i], matte, carry, _ENC_ARGS, n,
+                run, files[i - 1], files[i], matte, carry, _INTER_ENC_ARGS, n,
                 fps=FPS, width=width, height=height,
                 out_start_frame=max(0, int(totals[i - 1]) - n),
                 in_start_frame=0,
@@ -338,7 +399,7 @@ def _apply_cutout_carries(plan, files, totals, folder):
                     f"file '{_concat_quote(carry)}'\nfile '{_concat_quote(rest)}'\n",
                     encoding="utf-8",
                 )
-                run(["-f", "concat", "-safe", "0", "-i", str(concat_list), "-c", "copy", str(merged)])
+                run(["-f", "concat", "-safe", "0", "-i", str(concat_list), "-c", "copy", "-f", paths.INTERMEDIATE_FMT, str(merged)])
                 merged.replace(files[i])
                 concat_list.unlink(missing_ok=True)
                 rest.unlink(missing_ok=True)
@@ -356,8 +417,8 @@ def _concat_quote(path):
     return str(Path(path).resolve()).replace("\\", "/").replace("'", "'\\''")
 
 
-def _plan_cuts(plan, lengths):
-    """Plan linear O(N) cuts (hard cut, Phase 4 bridge, or Phase 5 composite) with zero drift.
+def _plan_cuts(plan, lengths, motion_compositor_enabled=False):
+    """Plan linear O(N) cuts (hard cut, Phase 5 composite, P2 motion_bridge, or Phase 4 bridge).
 
     Returns ``(cuts, preroll, tail)`` satisfying:
       - ``take_left[k] + take_right[k] <= lengths[k]`` for every shot ``k``
@@ -402,6 +463,25 @@ def _plan_cuts(plan, lengths):
                 take_left[i] += req_l
                 tail[i - 1] = req_l
                 preroll[i] = req_r
+                continue
+
+        # Priority 1.5: Phase P2 transform-choreography motion_bridge (exact butt accounting).
+        mbridge = item.get("motion_bridge")
+        if (motion_compositor_enabled and isinstance(mbridge, dict)
+                and motion_compositor.is_available()):
+            af = max(2, min(4, int(mbridge.get("a_frames") or 3)))
+            bf = max(2, min(4, int(mbridge.get("b_frames") or 3)))
+            if avail_r >= af and avail_l >= bf:
+                cuts[i] = {
+                    "kind": "motion_bridge",
+                    "name": str(mbridge.get("kind") or "motion_carry"),
+                    "spec": dict(mbridge),
+                    "take_r": af,
+                    "take_l": bf,
+                    "out_frames": af + bf,
+                }
+                take_right[i - 1] += af
+                take_left[i] += bf
                 continue
 
         # Priority 2: Phase 4 localized optical/physics micro-bridge.
@@ -462,7 +542,8 @@ def _trim_shot_slice(src_path, start_frame, frame_count, dest):
     if count <= 0:
         raise ValueError(f"frame_count must be positive, got {count}")
     vf = f"trim=start_frame={start}:end_frame={start + count},setpts=PTS-STARTPTS"
-    run(["-i", str(src_path), "-an", "-vf", vf, "-frames:v", str(count), *_ENC_ARGS, str(dest)])
+    enc = _INTER_ENC_ARGS if Path(dest).suffix.lower() == paths.INTERMEDIATE_EXT else _ENC_ARGS
+    run(["-i", str(src_path), "-an", "-vf", vf, "-frames:v", str(count), *enc, str(dest)])
     return Path(dest)
 
 
@@ -483,6 +564,35 @@ def _stitch_timeline(shot_files, cuts, lengths, leads, totals, folder):
         take_right[i - 1] += cuts[i]["take_r"]
         take_left[i] += cuts[i]["take_l"]
 
+    # Pre-render all motion_bridge cuts inside ONE .venv worker process to avoid
+    # Windows 11 Build 26300 RuntimeBroker 64 MB commit-block leaks from repeated spawns.
+    mb_jobs = []
+    for i in range(n - 1):
+        cut = cuts[i + 1]
+        if cut["kind"] != "motion_bridge":
+            continue
+        a_start = max(0, leads[i] + lengths[i] - cut["take_r"])
+        b_start = leads[i + 1]
+        bridge_path = folder / f"_mbridge_{i + 1:03d}{paths.INTERMEDIATE_EXT}"
+        mb_jobs.append({
+            "cut_idx": i + 1,
+            "a_path": shot_files[i],
+            "b_path": shot_files[i + 1],
+            "a_start_frame": a_start,
+            "b_start_frame": b_start,
+            "a_frames": cut["take_r"],
+            "b_frames": cut["take_l"],
+            "bridge_spec": cut["spec"],
+            "dest": bridge_path,
+            "fps": FPS,
+        })
+    mb_status = {}
+    if mb_jobs:
+        try:
+            mb_status = motion_compositor.render_motion_bridges_batch(mb_jobs)
+        except (ValueError, OSError, subprocess.SubprocessError) as exc:
+            mb_status = {str(Path(j["dest"]).resolve()): str(exc) for j in mb_jobs}
+
     segments = []
     temps = []
     frame_counts = []
@@ -493,7 +603,7 @@ def _stitch_timeline(shot_files, cuts, lengths, leads, totals, folder):
             if _slice_is_complete(body_start, body_frames, totals[i]):
                 segments.append(Path(shot_files[i]))
             else:
-                body_path = folder / f"_body_{i:03d}.mp4"
+                body_path = folder / f"_body_{i:03d}{paths.INTERMEDIATE_EXT}"
                 _trim_shot_slice(shot_files[i], body_start, body_frames, body_path)
                 segments.append(body_path)
                 temps.append(body_path)
@@ -512,7 +622,7 @@ def _stitch_timeline(shot_files, cuts, lengths, leads, totals, folder):
                 b_start = leads[i + 1]
 
             if kind == "composite":
-                comp_path = folder / f"_comp_{i + 1:03d}.mp4"
+                comp_path = folder / f"_comp_{i + 1:03d}{paths.INTERMEDIATE_EXT}"
                 compositor.render_composite(
                     run,
                     shot_files[i],
@@ -522,14 +632,36 @@ def _stitch_timeline(shot_files, cuts, lengths, leads, totals, folder):
                     b_start_frame=b_start,
                     overlap_frames=out_frames,
                     dest=comp_path,
-                    enc_args=_ENC_ARGS,
+                    enc_args=_INTER_ENC_ARGS,
                     fps=FPS,
                 )
                 segments.append(comp_path)
                 temps.append(comp_path)
                 frame_counts.append(out_frames)
+            elif kind == "motion_bridge":
+                bridge_path = folder / f"_mbridge_{i + 1:03d}{paths.INTERMEDIATE_EXT}"
+                err_msg = mb_status.get(str(bridge_path.resolve()), "missing")
+                if err_msg or not bridge_path.is_file() or bridge_path.stat().st_size == 0:
+                    fallback_tr = str(cut["spec"].get("fallback_transition") or "whip_left")
+                    if not transitions.is_bridge_transition(fallback_tr):
+                        fallback_tr = "whip_left"
+                    transitions.render_bridge(
+                        run,
+                        shot_files[i],
+                        shot_files[i + 1],
+                        fallback_tr,
+                        out_frames,
+                        bridge_path,
+                        _INTER_ENC_ARGS,
+                        fps=FPS,
+                        a_start_frame=a_start,
+                        b_start_frame=b_start,
+                    )
+                segments.append(bridge_path)
+                temps.append(bridge_path)
+                frame_counts.append(out_frames)
             else:
-                bridge_path = folder / f"_bridge_{i + 1:03d}.mp4"
+                bridge_path = folder / f"_bridge_{i + 1:03d}{paths.INTERMEDIATE_EXT}"
                 transitions.render_bridge(
                     run,
                     shot_files[i],
@@ -537,7 +669,7 @@ def _stitch_timeline(shot_files, cuts, lengths, leads, totals, folder):
                     cut["name"],
                     out_frames,
                     bridge_path,
-                    _ENC_ARGS,
+                    _INTER_ENC_ARGS,
                     fps=FPS,
                     a_start_frame=a_start,
                     b_start_frame=b_start,
@@ -555,17 +687,24 @@ def render(dest, clips, plan, music, duration, title, look=None, keep_shots=Fals
            framing="full", phrases=None, drops=None, climax=None,
            fx_intensity="balanced", tracks=None, start=0.0,
            interp_mode="off", interp_model="auto", interp_device="auto",
-           interp_max_factor=2, interp_img_ext="jpg", interp_cache_dir=None,
+           interp_max_factor=2, interp_img_ext=interpolate.DEFAULT_IMG_EXT, interp_cache_dir=None,
            flowframes_base=None, interp_report=None, title_card=None,
            intro_s=0.75, outro_s=0.60, sfx_mode="auto", sfx_dir=None,
-           risers=None):
-    limits.ensure_headroom()
+           risers=None, skip_interp_shots=None, enable_upscale=True, upscale_cache_dir=None,
+           use_lut_3d=False, motion_compositor_enabled=False, bridged_transitions=True,
+           sentence_graph=None, on_screen_lyrics=False, lyric_style="auto",
+           lyric_density="drop_only", lyric_font="auto", lyric_composite="auto",
+           sfx_variety=True, export_resolve_baked=True):
+    limits.ensure_headroom(starting=True)
     dest = Path(dest)
     parts = dest / "shots"
     parts.mkdir(parents=True, exist_ok=True)
-    for old in parts.glob("shot-*.mp4"):
+    for old in list(parts.glob("shot-*.mp4")) + list(parts.glob(f"shot-*{paths.INTERMEDIATE_EXT}")):
         old.unlink()
-    for pattern in ("_body_*.mp4", "_bridge_*.mp4", "_comp_*.mp4", "_master_raw.mp4", "_concat_linear.txt"):
+    for pattern in ("_body_*.mp4", "_bridge_*.mp4", "_comp_*.mp4", "_master_raw.mp4",
+                    f"_body_*{paths.INTERMEDIATE_EXT}", f"_bridge_*{paths.INTERMEDIATE_EXT}",
+                    f"_comp_*{paths.INTERMEDIATE_EXT}", f"_master_raw{paths.INTERMEDIATE_EXT}",
+                    "_concat_linear.txt"):
         for old in parts.glob(pattern):
             old.unlink()
 
@@ -580,10 +719,12 @@ def render(dest, clips, plan, music, duration, title, look=None, keep_shots=Fals
         lengths.append(frames)
         cursor += frames
 
-    cuts, preroll, tail = _plan_cuts(plan, lengths)
+    cuts, preroll, tail = _plan_cuts(
+        plan, lengths, motion_compositor_enabled=bool(motion_compositor_enabled and bridged_transitions)
+    )
     look = look or next((item.get("look") for item in plan if item.get("look")), "native")
     look_key = str(look or "native").strip().lower() or "native"
-    norm_map = _build_norm_map(tracks, look=look_key)
+    norm_map = _build_norm_map(tracks, look=look_key, plan=plan)
     cuts_map = _track_cuts_map(tracks)
 
     # Optional Flowframes optical-flow interpolation for budgeted slow-mo/speed-ramp shots.
@@ -596,6 +737,7 @@ def render(dest, clips, plan, music, duration, title, look=None, keep_shots=Fals
         "model": str(interp_model or "auto"), "max_factor": int(interp_max_factor or 2),
         "shots_interpolated": 0, "total_source_s": 0.0, "peak_temp_mb": 0.0,
         "proxy_total_mb": 0.0, "elapsed_s": 0.0, "shots": [], "fallbacks": [],
+        "gpu_process_launches": {"upscale": 0, "rife": 0, "total": 0},
     }
     if mode_key in ("auto", "on"):
         caps = interpolate.capabilities(flowframes_base)
@@ -610,6 +752,10 @@ def render(dest, clips, plan, music, duration, title, look=None, keep_shots=Fals
             )
 
     interp_dir = dest / "interp"
+    upscale_dir = dest / "upscale"
+    skip_set = {int(s) for s in (skip_interp_shots or ())}
+    can_upscale = bool(enable_upscale and upscale.is_available())
+    up_cache = Path(upscale_cache_dir) if upscale_cache_dir else (dest.parent / "_upscale_cache")
     framing_key = str(framing or "full").strip().lower() or "full"
     local_drops = finishing.window_drops(drops, start, duration) if drops else []
     intro_on = intro_s is not None and float(intro_s or 0.0) > 0.0
@@ -626,7 +772,7 @@ def render(dest, clips, plan, music, duration, title, look=None, keep_shots=Fals
 
     files, xml_shots, leads, totals, cursor = [], [], [], [], 0
     temps = []
-    silent = dest / "picture.mp4"
+    silent = dest / f"picture{paths.INTERMEDIATE_EXT}"
     matte_index = compositor.load_matte_index(dest)
     if matte_index:
         lyric_pack = lyrics.load_lyrics_from_work(dest)
@@ -634,42 +780,166 @@ def render(dest, clips, plan, music, duration, title, look=None, keep_shots=Fals
     final = dest / "edit.mp4"
     mixed_audio = None
     try:
-        for i, item in enumerate(plan):
-            shot = parts / f"shot-{i:03d}.mp4"
-            norm_filter = item.get("normalize")
-            if norm_filter is None:
-                norm_filter = norm_map.get(item["excerpt"]["clip"], "")
+        # Pre-batch all SD (<720p) Real-ESRGAN upscales into ONE Vulkan process launch
+        # to avoid Windows 11 Build 26300 RuntimeBroker 64 MB commit-block leaks.
+        upscale_results = {}
+        if can_upscale:
+            up_jobs = []
+            for i, item in enumerate(plan):
+                raw_clip = clips[item["excerpt"]["clip"] - 1]
+                src_h = getattr(raw_clip, "height", None)
+                if not src_h or int(src_h) >= 720:
+                    continue
+                win_start, win_len, _s, _l, _isp, _act, _spd, _sb, _vis = _shot_source_window(
+                    raw_clip, item, preroll=preroll[i], handle=tail[i]
+                )
+                clip_s = raw_clip.frames / raw_clip.fps if raw_clip.fps else 0.0
+                up_jobs.append({
+                    "shot_idx": i,
+                    "clip_path": raw_clip.path,
+                    "clip_seconds": clip_s,
+                    "src_start": win_start,
+                    "src_dur": win_len,
+                    "src_height": src_h,
+                    "dest_mp4": upscale_dir / f"shot-{i:03d}{paths.INTERMEDIATE_EXT}",
+                    "src_fps": raw_clip.fps or FPS,
+                })
+            if up_jobs:
+                try:
+                    upscale_results = upscale.upscale_batch(
+                        up_jobs, cache_dir=up_cache, scratch_root=parts,
+                    )
+                    if any(not v.get("cached") for v in upscale_results.values()):
+                        interp_stats["gpu_process_launches"]["upscale"] += 1
+                except (ValueError, OSError, subprocess.SubprocessError):
+                    upscale_results = {}
 
-            interp_proxy = None
-            cand = interp_candidates.get(i)
-            if cand:
+        # Pre-batch all eligible slow-mo shots into ONE rife-ncnn-vulkan launch!
+        batched_interp_results = {}
+        if interp_candidates:
+            rife_jobs = []
+            for i, item in enumerate(plan):
+                cand = interp_candidates.get(i)
+                if not cand or i in skip_set or float(cand.get("min_speed", 1.0)) >= 0.90:
+                    continue
                 raw_clip = clips[item["excerpt"]["clip"] - 1]
                 win_start, win_len, _s, _l, _isp, _act, _spd, _sb, _vis = _shot_source_window(
                     raw_clip, item, preroll=preroll[i], handle=tail[i]
                 )
                 clip_s = raw_clip.frames / raw_clip.fps if raw_clip.fps else 0.0
-                proxy_dest = interp_dir / f"shot-{i:03d}-{cand['factor']}x.mp4"
+                up_res = upscale_results.get(i)
+                if up_res and up_res.get("path"):
+                    up_clip = up_res["clip"]
+                    up_s = up_clip.frames / up_clip.fps if up_clip.fps else win_len
+                    rife_jobs.append({
+                        "shot_idx": i, "clip_path": up_res["path"], "clip_seconds": up_s,
+                        "src_start": 0.0, "src_dur": min(win_len, up_s),
+                        "dest_mp4": interp_dir / f"shot-{i:03d}-{cand['factor']}x{paths.INTERMEDIATE_EXT}",
+                        "src_fps": raw_clip.fps or FPS, "factor": cand["factor"],
+                        "max_factor": interp_max_factor, "cut_times": (),
+                        "src_height": up_clip.height,
+                        "tta": (cand.get("reason") == "apex_slowmo"),
+                        "source_id": (f"upscale:{up_res['cache_key']}" if up_res.get("cache_key") else None),
+                    })
+                else:
+                    rife_jobs.append({
+                        "shot_idx": i, "clip_path": raw_clip.path, "clip_seconds": clip_s,
+                        "src_start": win_start, "src_dur": win_len,
+                        "dest_mp4": interp_dir / f"shot-{i:03d}-{cand['factor']}x{paths.INTERMEDIATE_EXT}",
+                        "src_fps": raw_clip.fps or FPS, "factor": cand["factor"],
+                        "max_factor": interp_max_factor,
+                        "cut_times": cuts_map.get(item["excerpt"]["clip"], ()),
+                        "src_height": getattr(raw_clip, "height", None),
+                        "tta": (cand.get("reason") == "apex_slowmo"),
+                        "source_id": None,
+                    })
+            if rife_jobs:
                 try:
-                    interp_proxy = interpolate.interpolate_window(
-                        clip_path=raw_clip.path,
-                        clip_seconds=clip_s,
-                        src_start=win_start,
-                        src_dur=win_len,
-                        dest_mp4=proxy_dest,
-                        src_fps=raw_clip.fps or FPS,
-                        factor=cand["factor"],
-                        max_factor=interp_max_factor,
-                        model=interp_model,
-                        device=interp_device,
-                        img_ext=interp_img_ext,
-                        cut_times=cuts_map.get(item["excerpt"]["clip"], ()),
-                        base_dir=flowframes_base,
-                        cache_dir=interp_cache_dir,
-                        scratch_root=parts,
+                    batched_interp_results, rife_launches = interpolate.interpolate_batch(
+                        rife_jobs, model=interp_model, device=interp_device,
+                        img_ext=interp_img_ext, base_dir=flowframes_base,
+                        cache_dir=interp_cache_dir, scratch_root=parts,
                     )
+                    interp_stats["gpu_process_launches"]["rife"] += int(rife_launches)
+                except ValueError as exc:
+                    if mode_key == "on":
+                        raise
+                    interp_stats["fallbacks"].append(f"batch: {exc}")
+                    batched_interp_results = {}
+        interp_stats["gpu_process_launches"]["total"] = (
+            interp_stats["gpu_process_launches"]["upscale"]
+            + interp_stats["gpu_process_launches"]["rife"]
+        )
+
+        for i, item in enumerate(plan):
+            shot = parts / f"shot-{i:03d}{paths.INTERMEDIATE_EXT}"
+            norm_filter = item.get("normalize")
+            if norm_filter is None:
+                norm_filter = norm_map.get(("shot", i), norm_map.get(item["excerpt"]["clip"], ""))
+
+            interp_proxy = None
+            raw_clip = clips[item["excerpt"]["clip"] - 1]
+            win_start, win_len, _s, _l, _isp, _act, _spd, _sb, _vis = _shot_source_window(
+                raw_clip, item, preroll=preroll[i], handle=tail[i]
+            )
+            clip_s = raw_clip.frames / raw_clip.fps if raw_clip.fps else 0.0
+            src_for_interp_path = raw_clip.path
+            src_for_interp_start = win_start
+            src_for_interp_dur = win_len
+            src_for_interp_clip_s = clip_s
+            src_for_interp_h = getattr(raw_clip, "height", None)
+
+            # Use batched lazy 480p -> 1080p Real-ESRGAN upscale result BEFORE RIFE.
+            up_res = upscale_results.get(i)
+            if up_res and up_res.get("path"):
+                src_for_interp_path = up_res["path"]
+                src_for_interp_start = 0.0
+                up_clip = up_res["clip"]
+                src_for_interp_clip_s = up_clip.frames / up_clip.fps if up_clip.fps else win_len
+                src_for_interp_dur = min(win_len, src_for_interp_clip_s)
+                src_for_interp_h = up_clip.height
+                item["upscaled"] = {"scale": up_res["scale"], "w": up_res["width"], "h": up_res["height"]}
+
+            cand = interp_candidates.get(i)
+            if cand and i not in skip_set and float(cand.get("min_speed", 1.0)) < 0.90:
+                proxy_dest = interp_dir / f"shot-{i:03d}-{cand['factor']}x{paths.INTERMEDIATE_EXT}"
+                try:
+                    interp_proxy = batched_interp_results.get(i)
+                    if interp_proxy is None:
+                        interp_proxy = interpolate.interpolate_window(
+                            clip_path=src_for_interp_path,
+                            clip_seconds=src_for_interp_clip_s,
+                            src_start=src_for_interp_start,
+                            src_dur=src_for_interp_dur,
+                            dest_mp4=proxy_dest,
+                            src_fps=raw_clip.fps or FPS,
+                            factor=cand["factor"],
+                            max_factor=interp_max_factor,
+                            model=interp_model,
+                            device=interp_device,
+                            img_ext=interp_img_ext,
+                            cut_times=cuts_map.get(item["excerpt"]["clip"], ()) if src_for_interp_start == win_start else (),
+                            base_dir=flowframes_base,
+                            cache_dir=interp_cache_dir,
+                            scratch_root=parts,
+                            src_height=src_for_interp_h,
+                            tta=(cand.get("reason") == "apex_slowmo"),
+                            source_id=(f"upscale:{up_res['cache_key']}" if (up_res and up_res.get("cache_key")) else None),
+                        )
+                        if not interp_proxy.get("cached"):
+                            interp_stats["gpu_process_launches"]["rife"] += 1
+                            interp_stats["gpu_process_launches"]["total"] = (
+                                interp_stats["gpu_process_launches"]["upscale"]
+                                + interp_stats["gpu_process_launches"]["rife"]
+                            )
+                    interp_dur_s = max(0.0, float(interp_proxy["trim_end"]) - float(interp_proxy["trim_start"]))
+                    if interp_proxy and src_for_interp_start == 0.0 and win_start > 0.0:
+                        # Adjust both trim bounds back into parent clip coordinates for render_shot offset math.
+                        interp_proxy["trim_start"] = win_start + float(interp_proxy.get("trim_start", 0.0))
+                        interp_proxy["trim_end"] = win_start + float(interp_proxy.get("trim_end", 0.0))
                     interp_stats["shots_interpolated"] += 1
                     interp_stats["total_source_s"] = round(
-                        interp_stats["total_source_s"] + (interp_proxy["trim_end"] - interp_proxy["trim_start"]), 3
+                        interp_stats["total_source_s"] + interp_dur_s, 3
                     )
                     interp_stats["peak_temp_mb"] = max(interp_stats["peak_temp_mb"], interp_proxy["peak_temp_mb"])
                     interp_stats["proxy_total_mb"] = round(
@@ -685,6 +955,8 @@ def render(dest, clips, plan, music, duration, title, look=None, keep_shots=Fals
                         "proxy_mb": interp_proxy["proxy_mb"], "cached": interp_proxy["cached"],
                         "proxy": str(interp_proxy["path"]),
                         "cache_file": str(interp_proxy.get("cache_file") or ""),
+                        "synthetic_indices": interp_proxy.get("synthetic_indices"),
+                        "cut_or_flash_out_indices": interp_proxy.get("cut_or_flash_out_indices", []),
                     })
                     item["interp"] = {
                         "factor": interp_proxy["factor"], "fps": interp_proxy["fps"],
@@ -787,7 +1059,7 @@ def render(dest, clips, plan, music, duration, title, look=None, keep_shots=Fals
         if len(segments) == 1:
             raw_master = segments[0]
         else:
-            raw_master = parts / "_master_raw.mp4"
+            raw_master = parts / f"_master_raw{paths.INTERMEDIATE_EXT}"
             concat_list = parts / "_concat_linear.txt"
             concat_list.write_text(
                 "\n".join(f"file '{_concat_quote(seg)}'" for seg in segments) + "\n",
@@ -795,7 +1067,7 @@ def render(dest, clips, plan, music, duration, title, look=None, keep_shots=Fals
             )
             temps.append(concat_list)
             temps.append(raw_master)
-            run(["-f", "concat", "-safe", "0", "-i", str(concat_list), "-c", "copy", str(raw_master)])
+            run(["-f", "concat", "-safe", "0", "-i", str(concat_list), "-c", "copy", "-f", paths.INTERMEDIATE_FMT, str(raw_master)])
 
         graph = finishing.build_adjustment_graph(
             look_key,
@@ -808,16 +1080,36 @@ def render(dest, clips, plan, music, duration, title, look=None, keep_shots=Fals
             title=title_card,
             intro_s=intro_s,
             outro_s=outro_s,
+            use_lut_3d=bool(use_lut_3d),
         )
         if graph == "[0:v]null[out]" and not use_adjustment:
-            run(["-i", str(raw_master), "-c", "copy", "-frames:v", str(target), str(silent)])
+            run(["-i", str(raw_master), "-vf", f"setpts=N/({FPS}*TB)", "-frames:v", str(target), *_FINAL_ENC_ARGS_INTER, str(silent)])
         else:
-            finishing.apply_adjustment_pass(run, raw_master, silent, target, graph, _ENC_ARGS)
+            finishing.apply_adjustment_pass(run, raw_master, silent, target, graph, _FINAL_ENC_ARGS_INTER, fps=FPS)
+
+        if on_screen_lyrics and sentence_graph and sentence_graph.get("clauses"):
+            from . import fonts as _fonts, kinetic_text as _ktext
+            picked_font = _fonts.pick_font_for_vibe(lyric_font, look=look_key)
+            text_silent = dest / f"picture_lyrics{paths.INTERMEDIATE_EXT}"
+            try:
+                if _ktext.apply_kinetic_lyrics(
+                    silent, text_silent, sentence_graph,
+                    enabled=True, lyric_style=lyric_style,
+                    lyric_density=lyric_density, drops=local_drops, climax=climax,
+                    font_path=picked_font.get("path") or None,
+                    font_choice=lyric_font,
+                    look=look_key,
+                    composite_mode=lyric_composite,
+                    fps=FPS,
+                ) and text_silent.is_file() and text_silent.stat().st_size > 1024:
+                    text_silent.replace(silent)
+            finally:
+                text_silent.unlink(missing_ok=True)
 
         sfx_key = sfx.normalize_sfx_mode(sfx_mode)
         sfx_events = sfx.plan_sfx_events(
             plan, duration, drops=drops, risers=risers, phrases=phrases,
-            sfx_mode=sfx_key, start=start,
+            sfx_mode=sfx_key, start=start, sfx_variety=bool(sfx_variety),
         )
         stems = sfx.render_audio_stems(sfx_events, dest, duration, sfx_dir=sfx_dir)
         mixed_audio = dest / "master_mix.wav"
@@ -836,6 +1128,74 @@ def render(dest, clips, plan, music, duration, title, look=None, keep_shots=Fals
             mixed_audio.unlink(missing_ok=True)
         run(["-i", str(silent), "-i", str(mux_audio), "-c:v", "copy", "-c:a", "aac",
              "-b:a", "192k", "-shortest", "-movflags", "+faststart", str(final)])
+
+        # Phase P4: export pre-look, text-free baked Resolve 18.6 Free shot clips before temp cleanup.
+        # Prefer DNxHR HQ .mxf (4:2:2 grading headroom + no Explorer .mp4 thumbnailer leak);
+        # fall back to Rec.709 8-bit H.264 .mp4 if FFmpeg rejects non-standard test dimensions.
+        baked_shots = []
+        if export_resolve_baked and files:
+            rmedia = dest / "resolve_media"
+            rmedia.mkdir(parents=True, exist_ok=True)
+            for old_rm in list(rmedia.glob("shot_*.mxf")) + list(rmedia.glob("shot_*.mp4")):
+                old_rm.unlink(missing_ok=True)
+            is_pre_look = bool(shot_look == "native")
+            for i, shot_file in enumerate(files):
+                if not shot_file.is_file():
+                    continue
+                in_f = max(0, int(leads[i]))
+                n_f = max(1, int(lengths[i]))
+                out_f_excl = in_f + n_f
+                mxf_out = rmedia / f"shot_{i:03d}.mxf"
+                mp4_out = rmedia / f"shot_{i:03d}.mp4"
+                baked_path = None
+                codec_tag = None
+                try:
+                    run([
+                        "-i", str(shot_file),
+                        "-vf", f"trim=start_frame={in_f}:end_frame={out_f_excl},setpts=PTS-STARTPTS",
+                        "-frames:v", str(n_f), "-an",
+                        "-c:v", "dnxhd", "-profile:v", "dnxhr_hq",
+                        "-pix_fmt", "yuv422p", "-r", str(FPS),
+                        "-colorspace", "bt709", "-color_primaries", "bt709",
+                        "-color_trc", "bt709", "-color_range", "tv",
+                        "-f", "mxf", str(mxf_out),
+                    ])
+                    if mxf_out.is_file() and mxf_out.stat().st_size > 1024:
+                        baked_path = mxf_out
+                        codec_tag = "dnxhr_hq_mxf"
+                except Exception:
+                    mxf_out.unlink(missing_ok=True)
+                if baked_path is None:
+                    try:
+                        run([
+                            "-i", str(shot_file),
+                            "-vf", f"trim=start_frame={in_f}:end_frame={out_f_excl},setpts=PTS-STARTPTS",
+                            "-frames:v", str(n_f), "-an",
+                            "-c:v", "libx264", "-preset", "fast", "-crf", "16",
+                            "-pix_fmt", "yuv420p", "-r", str(FPS),
+                            "-colorspace", "bt709", "-color_primaries", "bt709",
+                            "-color_trc", "bt709", "-color_range", "tv",
+                            "-movflags", "+faststart", str(mp4_out),
+                        ])
+                        if mp4_out.is_file() and mp4_out.stat().st_size > 1024:
+                            baked_path = mp4_out
+                            codec_tag = "h264_rec709_mp4"
+                    except Exception:
+                        continue
+                if baked_path is None:
+                    continue
+                p_item = plan[i] if i < len(plan) else {}
+                baked_shots.append({
+                    "index": i,
+                    "path": str(baked_path),
+                    "codec": codec_tag,
+                    "frames": n_f,
+                    "graded": not is_pre_look,
+                    "text_burned": False,
+                    "transition": str(p_item.get("transition") or "cut") if i else "cut",
+                    "effect": str(p_item.get("effect") or "none"),
+                    "semantic_sfx": p_item.get("semantic_sfx"),
+                })
     finally:
         silent.unlink(missing_ok=True)
         if mixed_audio is not None and mixed_audio != music:
@@ -878,6 +1238,65 @@ def render(dest, clips, plan, music, duration, title, look=None, keep_shots=Fals
         export_otio(otio_path, xml_shots, music, title, **otio_kwargs)
     except Exception:
         otio_path = None
+    fcpxml_path = None
+    lut_cube = paths.ROOT.parent / "resolve_presets" / "luts" / f"{look_key}.cube"
+    repo_lut_cube = Path(__file__).resolve().parents[2] / "resolve_presets" / "luts" / f"{look_key}.cube"
+    lut_path = repo_lut_cube if repo_lut_cube.is_file() else (lut_cube if lut_cube.is_file() else None)
+    resolve_titles = []
+    if sentence_graph and sentence_graph.get("clauses"):
+        try:
+            from . import fonts as _fonts, kinetic_text as _ktext
+            picked_font = _fonts.pick_font_for_vibe(lyric_font, look=look_key)
+            font_family = picked_font.get("family") or "Georgia"
+            sel = _ktext.select_clauses_for_density(
+                sentence_graph, lyric_density=lyric_density, drops=local_drops, climax=climax,
+            )
+            req_comp = str(lyric_composite or "auto").strip().lower()
+            comp_map = {
+                "difference": "Difference",
+                "exclusion": "Exclusion",
+                "overlay": "Overlay",
+                "soft_light": "SoftLight",
+                "screen": "Screen",
+            }
+            for cl in sel:
+                txt = str(cl.get("text") or " ".join(str(w.get("word") or "") for w in (cl.get("words") or ()))).strip()
+                if not txt:
+                    continue
+                sf = max(0, int(round(float(cl.get("start") or 0.0) * FPS)))
+                ef = max(sf + 12, int(round(float(cl.get("end") or (cl.get("start") or 0.0) + 1.5) * FPS)))
+                n_words = len([w for w in (cl.get("words") or ()) if str(w.get("word") or "").strip()]) or len(txt.split())
+                if req_comp in comp_map:
+                    comp_label = comp_map[req_comp]
+                else:
+                    comp_label = "Difference" if n_words <= 3 else "SoftLight"
+                resolve_titles.append({
+                    "text": txt,
+                    "start": round(float(cl.get("start") or 0.0), 3),
+                    "end": round(float(cl.get("end") or 0.0), 3),
+                    "start_frame": sf,
+                    "duration_frames": ef - sf,
+                    "template": "AEP Dracula Blended Text",
+                    "font": font_family,
+                    "composite_mode": comp_label,
+                    "crop_slices": _ktext.compute_word_crop_slices(cl, fps=FPS),
+                })
+        except Exception:
+            resolve_titles = []
+    if baked_shots:
+        try:
+            from src.resolve.fcpxml import export_fcpxml
+            fcpxml_out = dest / "AnimeEditorPlus.fcpxml"
+            fcpxml_path = export_fcpxml(
+                fcpxml_out, baked_shots, music, title,
+                look=look_key, framing=framing_key, phrases=phrases,
+                drops=local_drops, risers=risers,
+                sfx_transitions=export_kwargs.get("sfx_transitions"),
+                sfx_impacts=export_kwargs.get("sfx_impacts"),
+                titles=resolve_titles, fps=FPS,
+            )
+        except Exception:
+            fcpxml_path = None
     try:
         write_resolve_manifest(
             dest, xml_shots, music, title,
@@ -886,6 +1305,8 @@ def render(dest, clips, plan, music, duration, title, look=None, keep_shots=Fals
             sfx_transitions=export_kwargs.get("sfx_transitions"),
             sfx_impacts=export_kwargs.get("sfx_impacts"),
             xml_path=timeline, otio_path=otio_path or (dest / "AnimeEditorPlus.otio"),
+            fcpxml_path=fcpxml_path, baked_shots=baked_shots,
+            lut_path=lut_path, titles=resolve_titles,
         )
     except Exception:
         pass

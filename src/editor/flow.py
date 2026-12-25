@@ -699,13 +699,16 @@ def _pair_metrics(out_feat, in_feat, out_phase, in_phase, tag_cost, use_clip,
     if out_mag < 3 and in_mag < 3:
         direction = 0.0
     else:
-        direction = 22 * (1 - cosine(out_feat[0], in_feat[0]))
+        direction = 28 * (1 - cosine(out_feat[0], in_feat[0]))
     speed = abs(out_mag - in_mag) * 0.4
-    framing = 40 * (abs(out_feat[3] - in_feat[3]) + abs(out_feat[4] - in_feat[4]))
+    framing = 22 * (abs(out_feat[3] - in_feat[3]) + abs(out_feat[4] - in_feat[4]))
     out_cam, in_cam = out_feat[5], in_feat[5]
-    cam = 4 * (1 - cosine(out_cam, in_cam))
+    out_cmag = math.hypot(float(out_cam.get("dx", 0.0)), float(out_cam.get("dy", 0.0)))
+    in_cmag = math.hypot(float(in_cam.get("dx", 0.0)), float(in_cam.get("dy", 0.0)))
+    cam = 0.0 if (out_cmag < 0.5 and in_cmag < 0.5) else 20 * (1 - cosine(out_cam, in_cam))
     gap = abs(out_feat[2] - in_feat[2])
-    scale_cost = 48 * gap + (20 if gap >= 0.18 else 0)
+    # Relax scale penalty for dynamic orbits/projectiles, keep strong guard against static reaction jumps.
+    scale_cost = 18 * gap + (30 if (gap >= 0.18 and (in_mag < 8 or out_mag < 8)) else 0)
     cost = direction + speed + framing + cam + scale_cost
     # A moving action that lands on a held frame stops dead. That is the flying shot into a close-up.
     stopped = out_mag >= 12 and (in_feat[6] or in_mag < 4)
@@ -763,7 +766,15 @@ def _pair_metrics(out_feat, in_feat, out_phase, in_phase, tag_cost, use_clip,
 def _sample_feat(sample, track, when, roles, use_clip):
     look = (sample or {}).get("look") or {}
     mv = travel(sample)
-    vec = nearest_fg_vector(track, when, roles) if use_clip else None
+    # Enforce shot_bounds so CLIP lookups never leak across internal scene cuts!
+    bounds = (sample or {}).get("shot_bounds")
+    if bounds is None and isinstance(track, dict) and when is not None:
+        cuts = sorted(float(c) for c in ((track.get("card") or {}).get("cuts") or ()))
+        if cuts:
+            lo = max((c for c in cuts if c <= float(when)), default=0.0)
+            hi = min((c for c in cuts if c > float(when)), default=float(track.get("seconds") or 1e9))
+            bounds = (lo, hi)
+    vec = nearest_fg_vector(track, when, roles, shot_bounds=bounds) if use_clip else None
     raw_cam = (sample or {}).get("camera") or {}
     cam_feat = {"dx": raw_cam.get("dx", 0), "dy": raw_cam.get("dy", 0)}
     if "zoom" in raw_cam and raw_cam["zoom"] is not None:

@@ -107,9 +107,21 @@ def collect_markers(total, phrases=None, markers=None, drops=None, risers=None, 
     return out
 
 
+def _fusion_setting_path(label):
+    if not label or label == "Hard Cut":
+        return None
+    base = Path(__file__).resolve().parents[2] / "resolve_presets"
+    for sub in ("Effects", "Transitions", "Titles"):
+        cand = base / sub / f"{label}.setting"
+        if cand.is_file():
+            return str(cand.resolve())
+    return None
+
+
 def write_resolve_manifest(dest, shots, music, name, look=None, framing="full", phrases=None,
                            markers=None, drops=None, risers=None, sfx_transitions=None,
-                           sfx_impacts=None, xml_path=None, otio_path=None):
+                           sfx_impacts=None, xml_path=None, otio_path=None,
+                           fcpxml_path=None, baked_shots=None, lut_path=None, titles=None):
     dest = Path(dest)
     dest.mkdir(parents=True, exist_ok=True)
     xml_path = Path(xml_path) if xml_path else dest / "AnimeEditorPlus.xml"
@@ -170,20 +182,64 @@ def write_resolve_manifest(dest, shots, music, name, look=None, framing="full", 
         if cut.get("composite_preset"):
             manifest_markers.append(_marker("set_piece", cut["composite_preset"], cut["start"], cut["composite"]))
 
+    baked_out = []
+    for bs in (baked_shots or ()):
+        if not isinstance(bs, dict):
+            continue
+        f_lbl = fusion_name(bs.get("transition") or "cut") if bs.get("index", 0) else "Hard Cut"
+        f_path = _fusion_setting_path(f_lbl)
+        if not f_path and bs.get("effect") and bs.get("effect") != "none":
+            eff_map = {
+                "punch_in": "AEP Zoom Settle",
+                "zoom_settle": "AEP Zoom Settle",
+                "impact_shake": "AEP Impact Shake",
+                "exposure_pop": "AEP Exposure Pop",
+            }
+            f_path = _fusion_setting_path(eff_map.get(str(bs.get("effect")), ""))
+        baked_out.append({
+            "index": int(bs.get("index", 0)),
+            "path": _as_path(bs.get("path")),
+            "codec": str(bs.get("codec") or "h264_rec709_mp4"),
+            "frames": int(bs.get("frames", 0)),
+            "graded": bool(bs.get("graded", False)),
+            "text_burned": bool(bs.get("text_burned", False)),
+            "transition": str(bs.get("transition") or "cut"),
+            "effect": str(bs.get("effect") or "none"),
+            "fusion": f_lbl,
+            "fusion_comp_path": f_path,
+        })
+
+    lut_obj = {
+        "name": look_key,
+        "path": _as_path(lut_path) if lut_path else None,
+        "resolve_name": f"AnimeEditorPlus/{look_key}.cube" if lut_path else None,
+    }
+
     payload = {
-        "schema": 1,
+        "schema": 2,
         "name": name or "AnimeEditorPlus",
         "fps": FPS,
         "duration_frames": total,
+        "color_space": {
+            "standard": "Rec.709",
+            "gamma": "2.4",
+            "fcpxml_tag": "1-1-1 (Rec. 709)",
+        },
         "timeline": {
+            "primary": "fcpxml" if fcpxml_path else "xml",
+            "fcpxml": _as_path(fcpxml_path) if fcpxml_path else None,
             "xml": _as_path(xml_path),
             "otio": _as_path(otio_path),
         },
+        "fcpxml": _as_path(fcpxml_path) if fcpxml_path else None,
         "xml": _as_path(xml_path),
         "otio": _as_path(otio_path),
         "music": _as_path(music),
         "media": media,
+        "baked_shots": baked_out,
         "interp_proxies": interp_proxies,
+        "lut": lut_obj,
+        "titles": list(titles or ()),
         "sfx": {
             "transitions": _as_path(sfx_transitions) if sfx_transitions else None,
             "impacts": _as_path(sfx_impacts) if sfx_impacts else None,

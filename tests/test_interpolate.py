@@ -41,9 +41,9 @@ class InterpolateGuardrailsTest(unittest.TestCase):
             _make_fake_flowframes(tmp, with_models=True)
             caps = interpolate.capabilities(tmp)
             self.assertTrue(caps["available"])
-            self.assertEqual(caps["default_model"], "rife-v3.1")
-            self.assertEqual(interpolate.resolve_model("auto", tmp).name, "rife-v3.1")
-            self.assertEqual(interpolate.resolve_model("rife-anime", tmp).name, "rife-anime")
+            self.assertEqual(caps["default_model"], "rife-anime")
+            self.assertEqual(interpolate.resolve_model("auto", tmp).name, "rife-anime")
+            self.assertEqual(interpolate.resolve_model("rife-v3.1", tmp).name, "rife-v3.1")
             self.assertIsNone(interpolate.resolve_model("does-not-exist", tmp))
 
     def test_plan_window_rejects_long_clip_explosion(self):
@@ -180,7 +180,7 @@ class InterpolatePipelineIntegrationTest(unittest.TestCase):
         with mock.patch.object(render, "run", side_effect=fake_run):
             # Without proxy -> minterpolate=mi_mode=blend IS present.
             render.render_shot([clip], item, Path("shot_a.mp4"))
-            # With proxy -> minterpolate is REMOVED, input is proxy, tmix stays active!
+            # With proxy -> minterpolate AND tmix smearing are REMOVED, input is proxy!
             proxy = {"path": Path("proxy_48fps.mp4"), "trim_start": 1.92, "fps": 48.0, "factor": 2}
             render.render_shot([clip], item, Path("shot_b.mp4"), interp_proxy=proxy)
 
@@ -189,7 +189,7 @@ class InterpolatePipelineIntegrationTest(unittest.TestCase):
         in_proxy = captured_cmds[1][captured_cmds[1].index("-i") + 1]
         self.assertIn("minterpolate=fps=24:mi_mode=blend", vf_no_proxy)
         self.assertNotIn("minterpolate", vf_proxy)
-        self.assertIn("tmix=frames=3", vf_proxy)
+        self.assertNotIn("tmix=frames=3", vf_proxy)
         self.assertEqual(in_proxy, "proxy_48fps.mp4")
 
     def test_elastic_snap_widens_slowdown_only_when_enabled_and_short(self):
@@ -321,15 +321,17 @@ class InterpolateDedupTest(unittest.TestCase):
 
             def fake_ffmpeg(argv, **kwargs):
                 out_arg = Path(argv[-1])
-                if out_arg.name == "%08d.jpg":
+                if out_arg.name in ("%08d.jpg", "%08d.png"):
+                    ext = out_arg.suffix
                     for i in range(1, 13):
-                        (out_arg.parent / f"{i:08d}.jpg").write_bytes(b"\xff\xd8\xff\xd9")
+                        (out_arg.parent / f"{i:08d}{ext}").write_bytes(b"\x89PNG\r\n\x1a\n")
                 else:
                     in_pattern = Path(argv[argv.index("-i") + 1])
-                    encoded_frame_counts.append(len(list(in_pattern.parent.glob("*.jpg"))))
+                    ext = in_pattern.suffix
+                    encoded_frame_counts.append(len(list(in_pattern.parent.glob(f"*{ext}"))))
                     out_arg.write_bytes(b"mp4")
 
-            def fake_rife(exe, in_dir, out_dir, model_dir, img_ext="jpg", **kwargs):
+            def fake_rife(exe, in_dir, out_dir, model_dir, img_ext="png", **kwargs):
                 ins = sorted(Path(in_dir).glob(f"*.{img_ext}"))
                 rife_input_counts.append(len(ins))
                 seq = 1
@@ -345,15 +347,16 @@ class InterpolateDedupTest(unittest.TestCase):
                  mock.patch.object(media, "ffmpeg_run", side_effect=fake_ffmpeg), \
                  mock.patch.object(media, "inspect_mp4", return_value=fake_clip), \
                  mock.patch.object(interpolate, "_extract_luma_stream", return_value=lumas), \
-                 mock.patch.object(interpolate, "_run_rife_ncnn", side_effect=fake_rife):
+                 mock.patch.object(interpolate, "_run_rife_ncnn", side_effect=fake_rife), \
+                 mock.patch.object(interpolate, "detect_pixel_cuts_and_flashes", return_value=([], [])):
                 info = interpolate.interpolate_window(
                     clip_path=src, clip_seconds=5.0, src_start=1.0, src_dur=0.5,
                     dest_mp4=dest, factor=2, base_dir=ff_root, device="gpu",
                     scratch_root=work, dedup=True,
                 )
 
-            # Max active run is 3, factor is 2 -> needed_sub=6 -> 3 passes on 5 unique cels (5 -> 10 -> 20)!
-            self.assertEqual(rife_input_counts, [5, 10, 20])
+            # P0 caps legacy models (rife-anime / rife-v3.x) strictly to 1 pass (no 3-pass 8x cascade)!
+            self.assertEqual(rife_input_counts, [5])
             # Reconstructed exact 12 * 2 = 24 frames!
             self.assertEqual(encoded_frame_counts, [24])
             self.assertEqual(info["in_frames"], 12)

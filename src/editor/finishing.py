@@ -42,149 +42,149 @@ ADJUSTMENT_LOOKS = {
         "grain": 0,
         "vignette_angle": 0.0,
     },
-    # --- New cinematic looks ---
+    # --- New cinematic looks (calibrated: no crushed blacks, readable skies/shadows) ---
     "cyberpunk_neon": {
-        "bloom_brightness": -0.52,
-        "bloom_contrast": 2.35,
+        "bloom_brightness": -0.48,
+        "bloom_contrast": 2.15,
         "bloom_sigma": 22.0,
-        "bloom_opacity": 0.42,
-        "bloom_tint": (0.28, -0.08, 0.24),
-        "curves_preset": "0/0 0.18/0.12 0.50/0.50 0.78/0.84 1/1",
-        "colorbalance": "rs=-0.06:gs=-0.02:bs=0.08:rm=0.03:gm=-0.03:bm=0.07:rh=0.14:gh=-0.04:bh=0.16",
-        "contrast": 1.16,
-        "saturation": 1.28,
-        "gamma": 0.94,
-        "brightness": -0.02,
-        "sharpen": 0.55,
-        "grain": 4,
-        "vignette_angle": 0.52,
+        "bloom_opacity": 0.34,
+        "bloom_tint": (0.24, -0.06, 0.22),
+        "curves_preset": "0/0.063 0.20/0.21 0.50/0.52 0.78/0.84 1/1",
+        "colorbalance": "rs=-0.03:gs=-0.01:bs=0.06:rm=0.02:gm=-0.02:bm=0.05:rh=0.10:gh=-0.03:bh=0.12",
+        "contrast": 1.06,
+        "saturation": 1.14,
+        "gamma": 1.02,
+        "brightness": 0.0,
+        "sharpen": 0.45,
+        "grain": 3,
+        "vignette_angle": 0.22,
     },
     "cinema_halation": {
-        "bloom_brightness": -0.54,
-        "bloom_contrast": 2.40,
+        "bloom_brightness": -0.50,
+        "bloom_contrast": 2.20,
         "bloom_sigma": 20.0,
-        "bloom_opacity": 0.36,
-        "bloom_tint": (0.30, 0.09, -0.16),
-        "curves_preset": "0/0 0.25/0.20 0.50/0.51 0.75/0.80 1/1",
-        "colorbalance": "rs=0.03:gs=-0.01:bs=-0.06:rm=0.04:gm=0.01:bm=-0.04:rh=0.12:gh=0.04:bh=-0.10",
-        "contrast": 1.12,
-        "saturation": 1.10,
-        "gamma": 0.97,
+        "bloom_opacity": 0.32,
+        "bloom_tint": (0.26, 0.08, -0.14),
+        "curves_preset": "0/0.063 0.25/0.25 0.50/0.52 0.75/0.80 1/1",
+        "colorbalance": "rs=0.02:gs=-0.01:bs=-0.04:rm=0.03:gm=0.01:bm=-0.03:rh=0.10:gh=0.03:bh=-0.08",
+        "contrast": 1.06,
+        "saturation": 1.06,
+        "gamma": 1.00,
         "brightness": 0.0,
-        "sharpen": 0.42,
-        "grain": 4,
-        "vignette_angle": 0.58,
+        "sharpen": 0.38,
+        "grain": 3,
+        "vignette_angle": 0.24,
     },
     "dark_trance": {
-        "bloom_brightness": -0.56,
-        "bloom_contrast": 2.50,
+        "bloom_brightness": -0.52,
+        "bloom_contrast": 2.30,
         "bloom_sigma": 18.0,
-        "bloom_opacity": 0.34,
-        "bloom_tint": (0.26, -0.06, -0.04),
-        "curves_preset": "0/0 0.22/0.15 0.50/0.48 0.76/0.82 1/1",
-        "colorbalance": "rs=-0.06:gs=0.02:bs=0.07:rm=-0.02:gm=0.00:bm=0.03:rh=0.10:gh=-0.03:bh=-0.02",
-        "contrast": 1.22,
+        "bloom_opacity": 0.30,
+        "bloom_tint": (0.22, -0.04, -0.03),
+        "curves_preset": "0/0.063 0.22/0.20 0.50/0.49 0.76/0.82 1/1",
+        "colorbalance": "rs=-0.04:gs=0.01:bs=0.05:rm=-0.01:gm=0.00:bm=0.02:rh=0.08:gh=-0.02:bh=-0.01",
+        "contrast": 1.10,
         "saturation": 0.94,
-        "gamma": 0.91,
-        "brightness": -0.03,
-        "sharpen": 0.52,
-        "grain": 5,
-        "vignette_angle": 0.65,
+        "gamma": 0.97,
+        "brightness": 0.0,
+        "sharpen": 0.45,
+        "grain": 4,
+        "vignette_angle": 0.28,
     },
     "dream_romance": {
         "bloom_brightness": -0.46,
         "bloom_contrast": 2.05,
         "bloom_sigma": 24.0,
-        "bloom_opacity": 0.38,
+        "bloom_opacity": 0.36,
         "bloom_tint": (0.20, 0.08, -0.04),
-        "curves_preset": "0/0.04 0.25/0.28 0.50/0.54 0.75/0.80 1/0.98",
+        "curves_preset": "0/0.063 0.25/0.28 0.50/0.54 0.75/0.80 1/0.99",
         "colorbalance": "rs=0.05:gs=0.01:bs=-0.02:rm=0.05:gm=0.02:bm=-0.02:rh=0.08:gh=0.04:bh=-0.03",
         "contrast": 1.04,
         "saturation": 1.08,
-        "gamma": 1.05,
-        "brightness": 0.02,
+        "gamma": 1.04,
+        "brightness": 0.01,
         "sharpen": 0.25,
-        "grain": 3,
-        "vignette_angle": 0.40,
+        "grain": 2,
+        "vignette_angle": 0.18,
     },
-    # --- Upgraded legacy looks (exact identities preserved) ---
+    # --- Upgraded legacy looks (exact identities preserved, non-crushing) ---
     "ember": {
-        "bloom_brightness": -0.55,
-        "bloom_contrast": 2.35,
+        "bloom_brightness": -0.52,
+        "bloom_contrast": 2.20,
         "bloom_sigma": 18.0,
-        "bloom_opacity": 0.28,
-        "bloom_tint": (0.24, 0.07, -0.14),
-        "curves_preset": "0/0 0.25/0.22 0.50/0.51 0.75/0.79 1/1",
-        "colorbalance": "rs=0.05:gs=-0.02:bs=-0.07:rm=0.04:bm=-0.04:rh=0.10:gh=0.03:bh=-0.07",
-        "contrast": 1.12,
-        "saturation": 1.08,
-        "gamma": 0.97,
+        "bloom_opacity": 0.26,
+        "bloom_tint": (0.22, 0.06, -0.12),
+        "curves_preset": "0/0.063 0.25/0.25 0.50/0.52 0.75/0.80 1/1",
+        "colorbalance": "rs=0.04:gs=-0.01:bs=-0.05:rm=0.03:bm=-0.03:rh=0.09:gh=0.03:bh=-0.06",
+        "contrast": 1.06,
+        "saturation": 1.06,
+        "gamma": 1.00,
         "brightness": 0.0,
         "sharpen": 0.35,
         "grain": 3,
-        "vignette_angle": 0.46,
+        "vignette_angle": 0.22,
     },
     "ink": {
-        "bloom_brightness": -0.58,
-        "bloom_contrast": 2.60,
+        "bloom_brightness": -0.54,
+        "bloom_contrast": 2.40,
         "bloom_sigma": 16.0,
-        "bloom_opacity": 0.30,
+        "bloom_opacity": 0.28,
         "bloom_tint": (0.0, 0.0, 0.0),
-        "curves_preset": "0/0 0.28/0.14 0.50/0.52 0.72/0.88 1/1",
+        "curves_preset": "0/0.063 0.28/0.22 0.50/0.52 0.72/0.86 1/1",
         "colorbalance": "",
-        "contrast": 1.36,
+        "contrast": 1.22,
         "saturation": 0.0,
-        "gamma": 0.88,
-        "brightness": -0.03,
-        "sharpen": 0.65,
-        "grain": 4,
-        "vignette_angle": 0.785,
+        "gamma": 0.94,
+        "brightness": 0.0,
+        "sharpen": 0.55,
+        "grain": 3,
+        "vignette_angle": 0.28,
     },
     "heat": {
-        "bloom_brightness": -0.50,
-        "bloom_contrast": 2.30,
+        "bloom_brightness": -0.48,
+        "bloom_contrast": 2.15,
         "bloom_sigma": 20.0,
-        "bloom_opacity": 0.36,
-        "bloom_tint": (0.34, 0.08, -0.18),
-        "curves_preset": "0/0 0.24/0.19 0.50/0.52 0.74/0.82 1/1",
-        "colorbalance": "rs=0.12:gs=-0.03:bs=-0.10:rm=0.08:bm=-0.06:rh=0.18:gh=0.04:bh=-0.10",
-        "contrast": 1.18,
-        "saturation": 1.24,
-        "gamma": 0.95,
+        "bloom_opacity": 0.32,
+        "bloom_tint": (0.28, 0.07, -0.14),
+        "curves_preset": "0/0.063 0.24/0.23 0.50/0.52 0.74/0.82 1/1",
+        "colorbalance": "rs=0.09:gs=-0.02:bs=-0.08:rm=0.06:bm=-0.05:rh=0.14:gh=0.03:bh=-0.08",
+        "contrast": 1.08,
+        "saturation": 1.14,
+        "gamma": 1.00,
         "brightness": 0.0,
-        "sharpen": 0.40,
+        "sharpen": 0.38,
         "grain": 3,
-        "vignette_angle": 0.48,
+        "vignette_angle": 0.22,
     },
     "night": {
-        "bloom_brightness": -0.56,
-        "bloom_contrast": 2.40,
+        "bloom_brightness": -0.52,
+        "bloom_contrast": 2.25,
         "bloom_sigma": 18.0,
-        "bloom_opacity": 0.26,
-        "bloom_tint": (-0.06, 0.02, 0.18),
-        "curves_preset": "0/0 0.25/0.19 0.50/0.47 0.75/0.76 1/0.97",
-        "colorbalance": "rs=-0.04:bs=0.07:rm=-0.03:bm=0.05:rh=-0.02:bh=0.02",
-        "contrast": 1.22,
-        "saturation": 0.74,
-        "gamma": 0.90,
-        "brightness": -0.02,
-        "sharpen": 0.40,
-        "grain": 4,
-        "vignette_angle": 0.628,
+        "bloom_opacity": 0.24,
+        "bloom_tint": (-0.05, 0.02, 0.16),
+        "curves_preset": "0/0.063 0.25/0.23 0.50/0.49 0.75/0.78 1/1",
+        "colorbalance": "rs=-0.03:bs=0.06:rm=-0.02:bm=0.04:rh=-0.02:bh=0.02",
+        "contrast": 1.10,
+        "saturation": 0.80,
+        "gamma": 0.96,
+        "brightness": 0.0,
+        "sharpen": 0.38,
+        "grain": 3,
+        "vignette_angle": 0.26,
     },
     "bloom": {
         "bloom_brightness": -0.44,
         "bloom_contrast": 2.00,
         "bloom_sigma": 24.0,
-        "bloom_opacity": 0.40,
+        "bloom_opacity": 0.36,
         "bloom_tint": (0.12, 0.08, 0.06),
-        "curves_preset": "0/0.02 0.25/0.26 0.50/0.53 0.75/0.81 1/1",
+        "curves_preset": "0/0.063 0.25/0.26 0.50/0.53 0.75/0.81 1/1",
         "colorbalance": "rh=0.04:gh=0.02:bh=0.02",
-        "contrast": 1.06,
-        "saturation": 1.14,
+        "contrast": 1.05,
+        "saturation": 1.10,
         "gamma": 1.03,
-        "brightness": 0.02,
-        "sharpen": 0.50,
+        "brightness": 0.01,
+        "sharpen": 0.45,
         "grain": 2,
         "vignette_angle": 0.0,
     },
@@ -297,71 +297,95 @@ def compute_clip_stats(samples):
 
 
 _LOOK_GAMUT = {
-    "native": {"luma": 112.0, "contrast": 48.0, "sat": 1.00, "black": 0.00, "white": 1.00, "gamma": 1.00},
-    "ember": {"luma": 108.0, "contrast": 50.0, "sat": 1.06, "black": 0.02, "white": 0.97, "gamma": 0.98},
-    "ink": {"luma": 104.0, "contrast": 58.0, "sat": 0.00, "black": 0.03, "white": 0.96, "gamma": 0.92},
-    "heat": {"luma": 110.0, "contrast": 52.0, "sat": 1.14, "black": 0.02, "white": 0.97, "gamma": 0.96},
-    "night": {"luma": 96.0, "contrast": 54.0, "sat": 0.82, "black": 0.04, "white": 0.95, "gamma": 0.92},
-    "bloom": {"luma": 118.0, "contrast": 46.0, "sat": 1.10, "black": 0.01, "white": 0.99, "gamma": 1.03},
-    "cyberpunk_neon": {"luma": 102.0, "contrast": 54.0, "sat": 1.18, "black": 0.03, "white": 0.96, "gamma": 0.95},
-    "cinema_halation": {"luma": 110.0, "contrast": 50.0, "sat": 1.06, "black": 0.025, "white": 0.96, "gamma": 0.98},
-    "dark_trance": {"luma": 94.0, "contrast": 56.0, "sat": 0.92, "black": 0.045, "white": 0.94, "gamma": 0.92},
-    "dream_romance": {"luma": 120.0, "contrast": 44.0, "sat": 1.04, "black": 0.01, "white": 0.99, "gamma": 1.04},
+    "native": {"luma": 112.0, "contrast": 48.0, "sat": 1.00, "black": 0.063, "white": 1.00, "gamma": 1.00},
+    "ember": {"luma": 110.0, "contrast": 48.0, "sat": 1.04, "black": 0.063, "white": 1.00, "gamma": 1.00},
+    "ink": {"luma": 106.0, "contrast": 54.0, "sat": 0.00, "black": 0.063, "white": 1.00, "gamma": 0.97},
+    "heat": {"luma": 110.0, "contrast": 48.0, "sat": 1.08, "black": 0.063, "white": 1.00, "gamma": 1.00},
+    "night": {"luma": 100.0, "contrast": 50.0, "sat": 0.85, "black": 0.063, "white": 1.00, "gamma": 0.98},
+    "bloom": {"luma": 116.0, "contrast": 46.0, "sat": 1.06, "black": 0.063, "white": 1.00, "gamma": 1.02},
+    "cyberpunk_neon": {"luma": 108.0, "contrast": 48.0, "sat": 1.10, "black": 0.063, "white": 1.00, "gamma": 1.00},
+    "cinema_halation": {"luma": 110.0, "contrast": 48.0, "sat": 1.04, "black": 0.063, "white": 1.00, "gamma": 1.00},
+    "dark_trance": {"luma": 102.0, "contrast": 50.0, "sat": 0.94, "black": 0.063, "white": 1.00, "gamma": 0.98},
+    "dream_romance": {"luma": 118.0, "contrast": 44.0, "sat": 1.04, "black": 0.063, "white": 1.00, "gamma": 1.03},
 }
 
+# Explicit BT.601 -> BT.709 matrix helper for untagged SD anime clips (<720p).
+TV_BT709_SCALE = "scale=in_range=tv:out_range=tv:in_color_matrix=bt709:out_color_matrix=bt709"
+TV_BT601_TO_709_SCALE = "scale=in_range=tv:out_range=tv:in_color_matrix=bt601:out_color_matrix=bt709"
 
-def shot_normalize_filter(stats, target_luma=112.0, target_contrast=48.0, look=None):
-    """Unify a shot toward the active Look: black floor, midtone gamma, sat clamp, highlight rolloff."""
+
+def input_matrix_filter(height, color_space=None):
+    """Return explicit TV-range matrix conversion filter for SD (BT.601) vs HD (BT.709)."""
+    cs = str(color_space or "").strip().lower()
+    try:
+        h = int(height or 0)
+    except (TypeError, ValueError):
+        h = 0
+    if cs in {"bt470bg", "smpte170m", "bt601"} or (0 < h < 720 and cs != "bt709"):
+        return TV_BT601_TO_709_SCALE
+    return TV_BT709_SCALE
+
+
+def shot_normalize_filter(stats, target_luma=112.0, target_contrast=48.0, look=None, neighbor_luma=None):
+    """Gentle non-crushing shot normalizer using relative +-2 neighbor smoothing (+-15 Y clamp).
+
+    Preserves the TV-range shadow toe (Y >= 16) and peak white (white_out=1.0) so Stage A
+    never double-darkens or clips dark anime skies/silhouettes.
+    """
     if not isinstance(stats, dict):
         return ""
     mean_luma = _as_float(stats.get("mean_luma"))
     if mean_luma is None:
         return ""
     gamut = _LOOK_GAMUT.get(str(look or "native").strip().lower(), _LOOK_GAMUT["native"])
-    tgt_luma = float(gamut["luma"] if look else target_luma)
+    n_luma = _as_float(neighbor_luma)
+    if n_luma is not None:
+        # Relative temporal smoothing toward rolling +-2 neighbor median, strictly clamped to +-15 Y.
+        delta_y = _clamp(n_luma - mean_luma, -15.0, 15.0)
+        luma_err = delta_y / 255.0
+        brightness = _clamp(luma_err * 0.50, -0.059, 0.059)
+        gamma = _clamp(1.0 + luma_err * 0.65, 0.93, 1.07)
+    else:
+        tgt_luma = float(gamut["luma"] if look else target_luma)
+        delta_y = _clamp(tgt_luma - mean_luma, -15.0, 15.0)
+        luma_err = delta_y / 255.0
+        brightness = _clamp(luma_err * 0.50, -0.059, 0.059)
+        gamma = _clamp(1.0 + luma_err * 0.65, 0.93, 1.07)
+
     tgt_contrast = float(gamut["contrast"] if look else target_contrast)
     contrast_p50 = _as_float(stats.get("contrast_p50"))
-    luma_p10 = _as_float(stats.get("luma_p10"))
-    luma_p90 = _as_float(stats.get("luma_p90"))
-    luma_err = (tgt_luma - mean_luma) / 255.0
-    brightness = _clamp(luma_err * 0.22, -0.09, 0.09)
-    gamma = _clamp(float(gamut["gamma"]) + luma_err * 0.42, 0.84, 1.18)
     contrast = 1.0
     if contrast_p50 is not None and contrast_p50 > 0.0:
         ratio = tgt_contrast / max(8.0, contrast_p50)
-        contrast = _clamp(1.0 + (ratio - 1.0) * 0.28, 0.88, 1.16)
+        contrast = _clamp(1.0 + (ratio - 1.0) * 0.18, 0.92, 1.08)
 
     sat_now = _as_float(stats.get("sat"))
-    sat = float(gamut["sat"])
-    if sat_now is not None and sat_now > 1.0:
-        # Pull wildly saturated or washed shots toward the look's chroma budget.
-        sat = _clamp(sat * (42.0 / max(18.0, sat_now)), 0.0 if sat <= 0.01 else 0.72, 1.28)
+    sat = float(gamut["sat"]) if n_luma is None else 1.0
+    if sat_now is not None and sat_now > 1.0 and n_luma is None:
+        sat = _clamp(sat * (42.0 / max(18.0, sat_now)), 0.0 if sat <= 0.01 else 0.78, 1.18)
 
     parts = []
-    # Black-floor + highlight-rolloff matching via colorlevels.
-    black_in = 0.0
-    if luma_p10 is not None:
-        black_in = _clamp((luma_p10 / 255.0) * 0.55, 0.0, 0.10)
+    # Protect TV-range black floor (Y >= 16) with zero black-crush clipping (no p10*0.55 input clip).
+    luma_p90 = _as_float(stats.get("luma_p90"))
     white_in = 1.0
-    if luma_p90 is not None and luma_p90 > 210.0:
-        white_in = _clamp(luma_p90 / 255.0, 0.86, 1.0)
+    if luma_p90 is not None and luma_p90 > 235.0:
+        white_in = _clamp(luma_p90 / 255.0, 0.92, 1.0)
     black_out = float(gamut["black"])
-    white_out = float(gamut["white"])
-    if black_in >= 0.012 or white_in <= 0.985 or black_out >= 0.012 or white_out <= 0.985:
+    if white_in <= 0.985 or (n_luma is None and black_out >= 0.012):
         parts.append(
             "colorlevels="
-            f"rimin={black_in:.3f}:gimin={black_in:.3f}:bimin={black_in:.3f}:"
+            "rimin=0.000:gimin=0.000:bimin=0.000:"
             f"rimax={white_in:.3f}:gimax={white_in:.3f}:bimax={white_in:.3f}:"
             f"romin={black_out:.3f}:gomin={black_out:.3f}:bomin={black_out:.3f}:"
-            f"romax={white_out:.3f}:gomax={white_out:.3f}:bomax={white_out:.3f}"
+            "romax=1.000:gomax=1.000:bomax=1.000"
         )
 
     eq_items = []
     if abs(contrast - 1.0) >= 0.02:
         eq_items.append(f"contrast={contrast:.3f}")
-    if abs(brightness) >= 0.012:
+    if abs(brightness) >= 0.008:
         eq_items.append(f"brightness={brightness:.3f}")
-    if abs(gamma - 1.0) >= 0.02:
+    if abs(gamma - 1.0) >= 0.015:
         eq_items.append(f"gamma={gamma:.3f}")
     if abs(sat - 1.0) >= 0.03:
         eq_items.append(f"saturation={sat:.3f}")
@@ -377,9 +401,9 @@ def shot_normalize_filter(stats, target_luma=112.0, target_contrast=48.0, look=N
         avg = (r + g + b) / 3.0
         max_dev = max(abs(r - avg), abs(g - avg), abs(b - avg))
         if avg > 15.0 and max_dev > 16.0:
-            rm = _clamp((avg - r) / 255.0 * 0.34, -0.09, 0.09)
-            gm = _clamp((avg - g) / 255.0 * 0.34, -0.09, 0.09)
-            bm = _clamp((avg - b) / 255.0 * 0.34, -0.09, 0.09)
+            rm = _clamp((avg - r) / 255.0 * 0.25, -0.06, 0.06)
+            gm = _clamp((avg - g) / 255.0 * 0.25, -0.06, 0.06)
+            bm = _clamp((avg - b) / 255.0 * 0.25, -0.06, 0.06)
             if max(abs(rm), abs(gm), abs(bm)) >= 0.018:
                 parts.append(f"colorbalance=rm={rm:.3f}:gm={gm:.3f}:bm={bm:.3f}")
 
@@ -681,6 +705,8 @@ def build_adjustment_graph(
     title=None,
     intro_s=0.75,
     outro_s=0.60,
+    use_lut_3d=False,
+    lut_dir=None,
 ):
     """Build complete FFmpeg filter_complex string mapping [0:v] -> [out]."""
     w = max(64, _even(width))
@@ -717,29 +743,48 @@ def build_adjustment_graph(
             segments.append(f"[0:v]{','.join(chain)}[out]")
         return _wrap_intro_outro(";".join(segments), dur, rate, title=title, intro_s=intro_s, outro_s=outro_s)
 
-    # Active Adjustment Clip look: pre-grade -> RGB gbrp bloom -> post YUV polish.
-    pre_filters = ["format=yuv420p"]
-    if look_key == "ink":
-        # Keep true monochrome B&W BEFORE bloom so halation stays luminous white.
-        pre_filters.append("hue=s=0")
+    # Active Adjustment Clip look: single-stage 3D .cube LUT (when enabled) OR legacy eq+curves+colorbalance.
+    cube_path = None
+    if use_lut_3d and look_key != "native":
+        from . import luts as _luts
+        cube_path = _luts.ensure_lut(look_key, lut_dir=lut_dir)
 
-    eq_parts = []
-    if abs(spec["contrast"] - 1.0) >= 0.005:
-        eq_parts.append(f"contrast={spec['contrast']:.3f}")
-    if look_key != "ink" and abs(spec["saturation"] - 1.0) >= 0.005:
-        eq_parts.append(f"saturation={spec['saturation']:.3f}")
-    if abs(spec["gamma"] - 1.0) >= 0.005:
-        eq_parts.append(f"gamma={spec['gamma']:.3f}")
-    if abs(spec["brightness"]) >= 0.005:
-        eq_parts.append(f"brightness={spec['brightness']:.3f}")
-    if eq_parts:
-        pre_filters.append("eq=" + ":".join(eq_parts))
+    if cube_path is not None:
+        from . import luts as _luts
+        pre_filters = [
+            TV_BT709_SCALE,
+            "format=yuv420p",
+            "scale=in_color_matrix=bt709:out_color_matrix=bt709:in_range=tv:out_range=full:flags=accurate_rnd+full_chroma_int",
+            "format=gbrp",
+            _luts.ffmpeg_lut3d_filter(cube_path),
+            "scale=in_color_matrix=bt709:out_color_matrix=bt709:in_range=full:out_range=tv:flags=accurate_rnd+full_chroma_int",
+            "format=yuv420p",
+            TV_BT709_SCALE,
+            "format=gbrp",
+        ]
+    else:
+        pre_filters = [TV_BT709_SCALE, "format=yuv420p"]
+        if look_key == "ink":
+            # Keep true monochrome B&W BEFORE bloom so halation stays luminous white.
+            pre_filters.append("hue=s=0")
 
-    pre_filters.append("format=gbrp")
-    if spec["curves_preset"]:
-        pre_filters.append(f"curves=all='{spec['curves_preset']}'")
-    if spec["colorbalance"] and look_key != "ink":
-        pre_filters.append(f"colorbalance={spec['colorbalance']}")
+        eq_parts = []
+        if abs(spec["contrast"] - 1.0) >= 0.005:
+            eq_parts.append(f"contrast={spec['contrast']:.3f}")
+        if look_key != "ink" and abs(spec["saturation"] - 1.0) >= 0.005:
+            eq_parts.append(f"saturation={spec['saturation']:.3f}")
+        if abs(spec["gamma"] - 1.0) >= 0.005:
+            eq_parts.append(f"gamma={spec['gamma']:.3f}")
+        if abs(spec["brightness"]) >= 0.005:
+            eq_parts.append(f"brightness={spec['brightness']:.3f}")
+        if eq_parts:
+            pre_filters.append("eq=" + ":".join(eq_parts))
+
+        pre_filters.extend([TV_BT709_SCALE, "format=gbrp"])
+        if spec["curves_preset"]:
+            pre_filters.append(f"curves=all='{spec['curves_preset']}'")
+        if spec["colorbalance"] and look_key != "ink":
+            pre_filters.append(f"colorbalance={spec['colorbalance']}")
 
     opacity = _clamp(spec["bloom_opacity"] * scale_f, 0.0, 0.72)
     if opacity >= 0.01 and spec["bloom_sigma"] > 0.0:
@@ -759,7 +804,7 @@ def build_adjustment_graph(
         segments.append(f"[0:v]{','.join(pre_filters)}[blended]")
         post_in = "blended"
 
-    post_filters = ["format=yuv420p"]
+    post_filters = [TV_BT709_SCALE, "format=yuv420p"]
     if spec["sharpen"] > 0.01:
         post_filters.append(f"unsharp=5:5:{spec['sharpen']:.2f}:5:5:0.0")
     if drop_times:
@@ -900,19 +945,32 @@ def _wrap_intro_outro(graph, duration, fps, title=None, intro_s=0.75, outro_s=0.
     return text + f";[pre_out]{chain},format=yuv420p[out]"
 
 
-def apply_adjustment_pass(run_fn, src_path, dest_path, target_frames, graph, enc_args):
-    """Execute the single linear Adjustment Clip finishing pass via run_fn."""
+def apply_adjustment_pass(run_fn, src_path, dest_path, target_frames, graph, enc_args, fps=24):
+    """Execute the single linear Adjustment Clip finishing pass via run_fn.
+
+    Normalizes concatenated intermediate timestamps (e.g. Matroska ``.aepseg``
+    1 ms timebase) to exact rational CFR ``N / (fps * TB)`` so ``-r fps`` never
+    injects duplicate frames at segment seams.
+    """
     dest = Path(dest_path)
     dest.parent.mkdir(parents=True, exist_ok=True)
+    fps_i = max(1, int(fps or 24))
+    g_str = str(graph or "[0:v]null[out]")
+    if g_str == "[0:v]null[out]":
+        g_str = f"[0:v]setpts=N/({fps_i}*TB)[out]"
+    elif g_str.startswith("[0:v]") and "setpts=N/" not in g_str:
+        g_str = f"[0:v]setpts=N/({fps_i}*TB)," + g_str[len("[0:v]"):]
     args = [
         "-i", str(src_path),
         "-an",
-        "-filter_complex", str(graph),
+        "-filter_complex", g_str,
         "-map", "[out]",
     ]
     if target_frames and int(target_frames) > 0:
         args.extend(["-frames:v", str(int(target_frames))])
     args.extend(list(enc_args))
+    if "-colorspace" not in enc_args:
+        args.extend(["-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv"])
     args.append(str(dest))
     run_fn(args)
     return dest

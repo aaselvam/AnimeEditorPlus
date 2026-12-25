@@ -7,7 +7,7 @@ import re
 import time
 import urllib.request
 from pathlib import Path
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 
 from .looks import STYLE_NOTES
 from .watch import CAMERA_AXES, MOTIF_VOCAB, PORTAL_HINTS
@@ -46,6 +46,8 @@ API = "https://api.cursor.com/v1"
 MODEL = "grok-4.6"
 GEMINI_API = "https://generativelanguage.googleapis.com/v1/interactions"
 GEMINI_MODEL = "gemini-helium"
+OLLAMA_API = "http://127.0.0.1:11434/api/chat"
+OLLAMA_VISION_MODEL = "qwen2.5vl:7b"
 
 _TAG_CLEAN = re.compile(r"[^a-z0-9]+")
 
@@ -104,11 +106,27 @@ def gemini_model():
     return _read_dotenv(("gemini_model", "GEMINI_MODEL")) or GEMINI_MODEL
 
 
+def ollama_model():
+    val = os.environ.get("OLLAMA_VISION_MODEL", "").strip()
+    if val:
+        return val
+    return _read_dotenv(("ollama_vision_model", "OLLAMA_VISION_MODEL")) or OLLAMA_VISION_MODEL
+
+
+def ollama_url():
+    val = os.environ.get("OLLAMA_URL", "").strip()
+    if val:
+        return val
+    return _read_dotenv(("ollama_url", "OLLAMA_URL")) or OLLAMA_API
+
+
 def provider():
     override = (
         os.environ.get("DIRECTOR_PROVIDER", "").strip()
         or _read_dotenv(("director_provider", "DIRECTOR_PROVIDER"))
     ).lower()
+    if override == "ollama":
+        return "ollama"
     if gemini_api_key() and override != "grok":
         return "gemini"
     if grok_api_key():
@@ -117,6 +135,8 @@ def provider():
 
 
 def api_key():
+    if provider() == "ollama":
+        return "local"
     if provider() == "gemini":
         return gemini_api_key()
     return grok_api_key()
@@ -191,7 +211,7 @@ def run_gemini_prompt(text, images=None, model=None):
     }
     encoded = json.dumps(payload).encode("utf-8")
     data = None
-    for attempt in range(4):
+    for attempt in range(2):
         request = urllib.request.Request(
             GEMINI_API,
             data=encoded,
@@ -199,15 +219,20 @@ def run_gemini_prompt(text, images=None, model=None):
             headers={"x-goog-api-key": key, "Content-Type": "application/json"},
         )
         try:
-            with urllib.request.urlopen(request, timeout=180) as response:
+            with urllib.request.urlopen(request, timeout=45) as response:
                 data = json.loads(response.read() or b"{}")
             break
         except HTTPError as exc:
             detail = exc.read()[:240].decode("utf-8", "replace")
-            if exc.code in {429, 500, 503, 504} and attempt < 3:
-                time.sleep(min(20.0, 2.5 * (2 ** attempt)))
+            if exc.code in {429, 500, 503, 504} and attempt < 1:
+                time.sleep(2.0)
                 continue
             raise ValueError(f"Gemini ({exc.code}): {detail}") from exc
+        except (TimeoutError, OSError, URLError) as exc:
+            if attempt < 1:
+                time.sleep(1.5)
+                continue
+            raise ValueError(f"Gemini request failed: {exc}") from exc
     if data.get("error"):
         raise ValueError(f"Gemini error: {data['error']}")
     status = str(data.get("status") or "").lower()
@@ -228,12 +253,18 @@ def call(key, method, path, payload=None):
         method=method,
         headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
     )
-    try:
-        with urllib.request.urlopen(request, timeout=120) as response:
-            return json.loads(response.read() or b"{}")
-    except HTTPError as exc:
-        detail = exc.read()[:240].decode("utf-8", "replace")
-        raise ValueError(f"Cursor ({exc.code}): {detail}") from exc
+    for attempt in range(2):
+        try:
+            with urllib.request.urlopen(request, timeout=45) as response:
+                return json.loads(response.read() or b"{}")
+        except HTTPError as exc:
+            detail = exc.read()[:240].decode("utf-8", "replace")
+            raise ValueError(f"Cursor ({exc.code}): {detail}") from exc
+        except (TimeoutError, OSError, URLError) as exc:
+            if attempt < 1:
+                time.sleep(1.5)
+                continue
+            raise ValueError(f"Cursor request failed: {exc}") from exc
 
 
 def _run_grok_prompt(text, images=None, name="AnimeEditor brief"):
@@ -273,12 +304,55 @@ def _run_grok_prompt(text, images=None, name="AnimeEditor brief"):
             pass
 
 
+def run_ollama_prompt(text, images=None, model=None, timeout=120, json_mode=False):
+    """Call a local Ollama vision/chat model via pure-stdlib HTTP (zero API quota)."""
+    model = model or ollama_model()
+    msg = {"role": "user", "content": str(text)}
+    if images:
+        msg["images"] = [base64.b64encode(im).decode("ascii") for im in images[:5]]
+    payload = {
+        "model": model,
+        "messages": [msg],
+        "stream": False,
+        "options": {"temperature": 0.0, "num_predict": 256},
+    }
+    if json_mode:
+        payload["format"] = "json"
+    encoded = json.dumps(payload).encode("utf-8")
+    request = urllib.request.Request(
+        ollama_url(),
+        data=encoded,
+        method="POST",
+        headers={"Content-Type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            data = json.loads(response.read() or b"{}")
+    except HTTPError as exc:
+        detail = exc.read()[:240].decode("utf-8", "replace")
+        raise ValueError(f"Ollama ({exc.code}): {detail}") from exc
+    except (TimeoutError, OSError, URLError) as exc:
+        raise ValueError(f"Ollama request failed: {exc}") from exc
+    if data.get("error"):
+        raise ValueError(f"Ollama error: {data['error']}")
+    content = str(((data.get("message") or {}).get("content")) or "")
+    return content, {
+        "provider": "ollama",
+        "model": model,
+        "eval_count": data.get("eval_count"),
+        "total_duration_ms": round(float(data.get("total_duration") or 0) / 1e6, 1),
+    }
+
+
 def run_prompt(text, images=None, name="AnimeEditor brief"):
-    if provider() == "gemini":
+    prov = provider()
+    if prov == "ollama":
+        return run_ollama_prompt(text, images=images, model=ollama_model())
+    if prov == "gemini":
         return run_gemini_prompt(text, images=images, model=gemini_model())
     if grok_api_key():
         return _run_grok_prompt(text, images=images, name=name)
-    raise ValueError("Add gemini_api_key (or grok_api_key) to .env.")
+    raise ValueError("Add gemini_api_key (or grok_api_key), or set DIRECTOR_PROVIDER=ollama.")
 
 
 def _norm_tag(tag):

@@ -43,6 +43,12 @@ class CompanionTest(unittest.TestCase):
         page = self.request("/").decode()
         self.assertIn('data-session="test-session"', page)
         self.assertNotIn("Clip source", page)
+        self.assertIn('id="lyricsMode"', page)
+        for val in ('value="off"', 'value="occasionally"', 'value="every_line"'):
+            self.assertIn(val, page)
+        for req_id in ('id="tabSubclips"', 'id="subclipsView"', 'id="sakugaExtractSubclips"', 'id="autoExtractImport"', 'id="lyricFont"'):
+            self.assertIn(req_id, page)
+        self.assertIn('value="auto"', page)
         ids = re.findall(r'\bid="([^"]+)"', page)
         self.assertEqual(len(ids), len(set(ids)))
         script = self.request("/app.js").decode()
@@ -84,6 +90,38 @@ class CompanionTest(unittest.TestCase):
         self.assertEqual(result["shots"], 1)
         self.assertEqual(result["punches"], 0)
         self.assertTrue(self.server.project.last_export.is_file())
+        self.assertEqual(
+            self.server.project.last_export.resolve().parent,
+            (Path(self.server.project.master) / "edits").resolve(),
+        )
+
+        def test_fake_lyrics_mode(mode, exp_on, exp_density, exp_style):
+            captured = {}
+
+            def capture_render(dest, clips, plan, music, seconds, name, look, **kwargs):
+                captured.update(kwargs)
+                xml_path = dest / "AnimeEditorPlus.xml"
+                mp4_path = dest / "edit.mp4"
+                xml_path.write_text("<xmeml/>", encoding="utf-8")
+                mp4_path.write_bytes(b"mp4")
+                return xml_path, mp4_path, [SimpleNamespace()]
+
+            opts = dict(options, lyrics_mode=mode, lyric_font="Moonscape Demo")
+            with (patch.object(media, "can_render", return_value=True),
+                  patch.object(media, "ffmpeg", return_value="ffmpeg"),
+                  patch("run.direct", return_value=(fake_plan, fake_report)),
+                  patch("run.render", side_effect=capture_render),
+                  patch("run.review", return_value={"ok": True, "issues": [], "source": "local", "repair": False}),
+                  patch("extract_lyrics.run", return_value=None)):
+                self.request("/export", bytes(15 * 48000 * 4), {"X-Edit": json.dumps(opts)})
+            self.assertEqual(captured.get("on_screen_lyrics"), exp_on, mode)
+            self.assertEqual(captured.get("lyric_density"), exp_density, mode)
+            self.assertEqual(captured.get("lyric_style"), exp_style, mode)
+            self.assertEqual(captured.get("lyric_font"), "Moonscape Demo", mode)
+
+        test_fake_lyrics_mode("off", False, "occasionally", "auto")
+        test_fake_lyrics_mode("occasionally", True, "occasionally", "dracula")
+        test_fake_lyrics_mode("every_line", True, "scene_blended", "dracula")
 
         bad = dict(options, markers=[0.1])
         err = self.request("/export", bytes(15 * 48000 * 4), {"X-Edit": json.dumps(bad)}, expected=400)
@@ -222,3 +260,89 @@ class CompanionTest(unittest.TestCase):
         self.assertIn("--json", cmd)
         self.assertIn("--child", cmd)
         self.assertIn("--files", cmd)
+
+    def test_subclips_browse_stream_and_index_endpoint(self):
+        video = mp4()
+        clip = self.request("/clip", video, {"X-Name": "Action%20long.mp4"})
+        # Initially unindexed (not ready)
+        self.assertEqual(clip["ready_state"], "unindexed")
+        self.assertFalse(clip["embedded"])
+
+        lib_dir = Path(self.server.project.library)
+        lib_dir.mkdir(parents=True, exist_ok=True)
+        src_path = Path(self.server.project.entries[clip["id"]]["source"] or self.server.project.clips[clip["id"]].path)
+        (lib_dir / "subclips_clip_vitb16.fp16.npy").write_bytes(b"npy")
+        (lib_dir / "subclips_siglip256.fp16.npy").write_bytes(b"npy")
+        (lib_dir / "subclips_embeddings_meta.json").write_text(json.dumps({
+            "schema": 8, "subclip_ids": ["sc_001"],
+        }), encoding="utf-8")
+        (lib_dir / "subclips_siglip256_ids.json").write_text(json.dumps(["sc_001"]), encoding="utf-8")
+        (lib_dir / "subclips_index.json").write_text(json.dumps({
+            "schema": 8,
+            "subclips": [{
+                "subclip_id": "sc_001",
+                "parent_path": str(src_path),
+                "parent_name": "Action long.mp4",
+                "parent_folder": "action",
+                "width": 1920, "height": 1080, "fps": 24.0,
+                "in_t": 0.5, "out_t": 2.0, "apex_t": 1.2, "duration": 1.5,
+                "pattern_class": "orbit_R", "palette_world_name": "fire_warm",
+                "role": "action_battle", "coolness_pct": 88.0,
+                "curated": True, "is_flow_pool": True, "is_dup": False,
+            }],
+        }), encoding="utf-8")
+
+        listing = self.request("/subclips")
+        self.assertEqual(listing["summary"]["total"], 1)
+        self.assertEqual(listing["summary"]["unique_flow_pool"], 1)
+        self.assertEqual(listing["summary"]["vitb16_count"], 1)
+        self.assertEqual(listing["summary"]["siglip_count"], 1)
+        item = listing["subclips"][0]
+        self.assertEqual(item["subclip_id"], "sc_001")
+        self.assertTrue(item["ready"])
+        self.assertEqual(item["video_url"], "/subclip-media/sc_001")
+
+        # Stream byte range from /subclip-media/sc_001 and reject traversal / unknown IDs
+        chunk = self.request("/subclip-media/sc_001", headers={"Range": "bytes=4-15"}, expected=206)
+        self.assertEqual(chunk, video[4:16])
+        self.request("/subclip-media/nonexistent", expected=404)
+        self.request("/subclip-media/..%2Fsecret", expected=404)
+
+        # POST /subclips/index runs extractor (--append) + embedder (--child) and refreshes readiness
+        fake_ext = SimpleNamespace(returncode=0, stdout=json.dumps({"ok": True, "added_flow_pool": 1, "flow_pool_unique_count": 1}), stderr="")
+        fake_enc = SimpleNamespace(returncode=0, stdout=json.dumps({"ok": True}), stderr="")
+        with patch("run.subprocess.run", side_effect=[fake_ext, fake_enc]) as mocked_run:
+            res = self.request("/subclips/index", json.dumps({"ids": [clip["id"]]}).encode())
+        self.assertTrue(res["ok"])
+        self.assertEqual(mocked_run.call_count, 2)
+        ext_cmd = mocked_run.call_args_list[0][0][0]
+        enc_cmd = mocked_run.call_args_list[1][0][0]
+        self.assertIn("extract_flow_clips.py", ext_cmd[1])
+        self.assertIn("--append", ext_cmd)
+        self.assertIn("--child", ext_cmd)
+        self.assertIn("encode_subclips.py", enc_cmd[1])
+        self.assertIn("--child", enc_cmd)
+        st = res["updated_clips"][clip["id"]]
+        self.assertEqual(st["ready_state"], "ready")
+        self.assertEqual(st["subclip_flow_count"], 1)
+        self.assertTrue(st["vitb16_ready"])
+        self.assertTrue(st["siglip_ready"])
+
+        # Sakuga download with extract_subclips=True invokes index_subclips on newly added clips
+        fake_collect = {"folder": str(self.server.project.directory), "count": 1, "query": "rotation"}
+        fake_scan = {"folder": str(self.server.project.directory), "clips": [{"id": clip["id"], "name": "new.mp4"}], "issues": [], "skipped": 0}
+        with (patch("fetch_sakuga.collect", return_value=fake_collect),
+              patch.object(self.server.project, "scan", return_value=fake_scan),
+              patch.object(self.server.project, "index_subclips", return_value={"ok": True, "updated_clips": {clip["id"]: st}}) as mock_idx):
+            sres = self.request("/sakuga", json.dumps({"tags": "rotation", "count": 1, "extract_subclips": True}).encode())
+        mock_idx.assert_called_once_with({"ids": [clip["id"]]})
+        self.assertEqual(sres["clips"][0]["ready_state"], "ready")
+
+    def test_fonts_endpoint_lists_available_fonts(self):
+        data = self.request("/fonts")
+        self.assertIn("fonts", data)
+        self.assertIsInstance(data["fonts"], list)
+        self.assertGreater(len(data["fonts"]), 0)
+        for item in data["fonts"][:5]:
+            for key in ("id", "family", "path", "source", "vibe"):
+                self.assertIn(key, item)

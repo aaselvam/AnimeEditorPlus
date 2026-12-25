@@ -11,6 +11,8 @@ let pendingDelete = [];
 let lengthConfirmed = false, lockedDuration = 30, playhead = 0, playFrom = 0;
 let userCuts = [], marking = false, waveDrag = null, zoomed = false;
 let generatedEdits = [], interpCacheInfo = {count: 0, size_bytes: 0}, pendingEditDelete = null;
+let subclipCatalog = [], subclipSummary = {total: 0, unique_flow_pool: 0, vitb16_count: 0, siglip_count: 0};
+let activeSubclipRange = null;
 let activeView = "editor";
 const MARGIN = 2, MARGIN_STEP = 0.1;
 
@@ -47,19 +49,24 @@ $("themeToggle").onclick = () => {
   applyTheme(current === "dark" ? "light" : "dark");
 };
 
-/* ---------- View Switcher (Editor / Generated Edits) ---------- */
+/* ---------- View Switcher (Editor / Sub-clips / Generated Edits) ---------- */
 function setView(view) {
-  activeView = view === "edits" ? "edits" : "editor";
+  activeView = (view === "edits" || view === "subclips") ? view : "editor";
   $("editorView").hidden = activeView !== "editor";
+  $("subclipsView").hidden = activeView !== "subclips";
   $("editsView").hidden = activeView !== "edits";
   $("tabEditor").classList.toggle("active", activeView === "editor");
+  $("tabSubclips").classList.toggle("active", activeView === "subclips");
   $("tabEdits").classList.toggle("active", activeView === "edits");
   $("tabEditor").setAttribute("aria-selected", activeView === "editor" ? "true" : "false");
+  $("tabSubclips").setAttribute("aria-selected", activeView === "subclips" ? "true" : "false");
   $("tabEdits").setAttribute("aria-selected", activeView === "edits" ? "true" : "false");
   if (activeView === "edits") loadEdits();
+  else if (activeView === "subclips") loadSubclips();
   else draw();
 }
 $("tabEditor").onclick = () => setView("editor");
+$("tabSubclips").onclick = () => setView("subclips");
 $("tabEdits").onclick = () => setView("edits");
 
 /* ---------- API Helpers ---------- */
@@ -182,12 +189,12 @@ function updatePlayheadUI(now = null) {
 function update() {
   const selected = [...clips.values()].filter(c => c.selected);
   const frames = selected.reduce((sum, c) => sum + Math.floor(c.seconds * 24 + 1e-6), 0);
-  const embeddedCount = [...clips.values()].filter(c => c.embedded).length;
+  const readyCount = [...clips.values()].filter(c => c.ready_state === "ready" || c.embedded).length;
   $("count").textContent = selected.length;
   $("empty").hidden = clips.size > 0;
   $("clipTools").hidden = clips.size === 0;
   $("clipSummary").textContent = clips.size
-    ? `${selected.length} of ${clips.size} selected · ${embeddedCount}/${clips.size} CLIP`
+    ? `${selected.length} of ${clips.size} selected · ${readyCount}/${clips.size} ready (sub-clips)`
     : "";
   $("deleteSelected").disabled = selected.length === 0;
   $("embedSelected").disabled = selected.length === 0;
@@ -846,17 +853,40 @@ function element(type, text) {
 
 function preview(name, src) {
   stop();
+  activeSubclipRange = null;
   $("videoTitle").textContent = name;
   $("videoMessage").textContent = "";
   $("video").src = src;
   $("player").showModal();
 }
+function previewSubclip(sc) {
+  stop();
+  activeSubclipRange = {in_t: Number(sc.in_t) || 0, out_t: Number(sc.out_t) || 0};
+  $("videoTitle").textContent = `${sc.parent_name} (${sc.in_t.toFixed(2)}–${sc.out_t.toFixed(2)}s · ${sc.pattern_class})`;
+  $("videoMessage").textContent = "";
+  $("video").src = sc.video_url;
+  $("player").showModal();
+}
+$("video").onloadedmetadata = () => {
+  if (activeSubclipRange) {
+    try { $("video").currentTime = activeSubclipRange.in_t; } catch {}
+    try { $("video").play().catch(() => {}); } catch {}
+  }
+};
+$("video").ontimeupdate = () => {
+  if (activeSubclipRange && activeSubclipRange.out_t > activeSubclipRange.in_t) {
+    if ($("video").currentTime >= activeSubclipRange.out_t - 0.03) {
+      $("video").currentTime = activeSubclipRange.in_t;
+    }
+  }
+};
 $("video").onerror = () => {
   $("videoMessage").textContent = $("videoTitle").textContent === "Finished edit"
     ? "This edit could not be played. Open the file from the output folder."
     : "This preview is unavailable. Try a different clip.";
 };
 $("player").onclose = () => {
+  activeSubclipRange = null;
   $("video").removeAttribute("src");
   $("video").load();
 };
@@ -883,22 +913,60 @@ function groupedClips() {
   return [...groups.entries()].sort((a, b) => a[0].localeCompare(b[0]));
 }
 
-async function generateEmbeddings(ids, label, force = false) {
+function clipBadgeMeta(clip) {
+  const state = clip.ready_state || (clip.embedded ? "ready" : "unindexed");
+  const flowN = Number(clip.subclip_flow_count || 0);
+  if (state === "ready") {
+    return {
+      text: flowN > 0 ? `Ready · ${flowN} cut${flowN === 1 ? "" : "s"}` : "Ready",
+      cls: "ok",
+      title: `Indexed in flow pool (${flowN} unique flow sub-clips). ViT-B-16${clip.siglip_ready ? " + SigLIP" : ""} ready.`,
+    };
+  }
+  if (state === "needs_embed") {
+    return {
+      text: `${flowN} cut${flowN === 1 ? "" : "s"} · Needs embed`,
+      cls: "warn",
+      title: "Flow sub-clips extracted, but ViT-B-16 / SigLIP embeddings are missing. Click Extract cuts to embed.",
+    };
+  }
+  if (state === "no_flow") {
+    return {
+      text: "Static · 0 flow",
+      cls: "missing",
+      title: "Indexed, but no dynamic flow sub-clips were found in this clip.",
+    };
+  }
+  return {
+    text: "Needs sub-clips",
+    cls: "missing",
+    title: "Not yet indexed into subclips_index.json. Click Extract cuts to segment & embed.",
+  };
+}
+
+async function indexSubclips(ids, label) {
   const valid = ids.filter(id => clips.has(id));
   if (!valid.length) return;
   let result = null;
-  await task(`Generating CLIP embeddings for ${label}…`, async () => {
-    result = await api("/embeddings", {ids: valid, force});
-    for (const id of result.updated_ids || []) {
+  await task(`Extracting & embedding sub-clips for ${label}…`, async () => {
+    result = await api("/subclips/index", {ids: valid});
+    const upd = result.updated_clips || {};
+    for (const [id, st] of Object.entries(upd)) {
       const c = clips.get(id);
-      if (c) c.embedded = true;
+      if (c && st) Object.assign(c, st);
     }
-    if (Array.isArray(result.errors)) result.errors.forEach(issue);
     renderClips();
+    update();
+    await loadSubclips();
   });
   if (result) {
-    notice(`CLIP ready: ${result.encoded || 0} encoded, ${result.cached || 0} cached (${result.handles || 0} handle frames).`);
+    const ext = result.extract || {};
+    notice(`Sub-clips ready: +${ext.added_flow_pool ?? 0} flow cuts indexed (${ext.flow_pool_unique_count ?? "?"} unique total).`);
   }
+}
+
+async function generateEmbeddings(ids, label, _force = false) {
+  return indexSubclips(ids, label);
 }
 
 function clipRow(clip) {
@@ -918,11 +986,10 @@ function clipRow(clip) {
   const details = `${clip.seconds.toFixed(1)}s · ${clip.width}×${clip.height} · ${clip.fps} fps${clip.unavailable ? " · No preview" : ""}`;
   const metaRow = element("div");
   metaRow.className = "clip-meta-row";
-  const badge = element("span", clip.embedded ? "CLIP ✓" : "No CLIP");
-  badge.className = `clip-badge ${clip.embedded ? "ok" : "missing"}`;
-  badge.title = clip.embedded
-    ? "CLIP visual embeddings are cached for flow/match-cut scoring"
-    : "No CLIP embeddings yet — click CLIP to generate for better match cuts";
+  const bmeta = clipBadgeMeta(clip);
+  const badge = element("span", bmeta.text);
+  badge.className = `clip-badge ${bmeta.cls}`;
+  badge.title = bmeta.title;
   metaRow.append(element("p", details), badge);
   info.append(element("strong", clip.name), metaRow);
   if (clip.description) info.append(element("p", clip.description));
@@ -931,10 +998,11 @@ function clipRow(clip) {
 
   const actions = element("div");
   actions.className = "clip-actions";
-  const embedBtn = element("button", clip.embedded ? "Re-CLIP" : "CLIP");
-  embedBtn.className = clip.embedded ? "ghost" : "accent-outline";
-  embedBtn.title = clip.embedded ? "Regenerate CLIP embeddings for this clip" : "Generate CLIP embeddings for this clip";
-  embedBtn.onclick = () => generateEmbeddings([clip.id], `“${clip.name}”`, !!clip.embedded);
+  const isReady = (clip.ready_state || (clip.embedded ? "ready" : "unindexed")) === "ready";
+  const embedBtn = element("button", isReady ? "Re-index" : "Extract cuts");
+  embedBtn.className = isReady ? "ghost" : "accent-outline";
+  embedBtn.title = isReady ? "Re-extract and re-embed flow sub-clips for this clip" : "Extract 1-3.5s flow sub-clips and embed ViT-B-16 + SigLIP";
+  embedBtn.onclick = () => indexSubclips([clip.id], `“${clip.name}”`);
 
   const play = element("button", "Preview");
   play.disabled = !!clip.unavailable;
@@ -953,17 +1021,16 @@ function folderBlock(name, items) {
   const block = element("section"), head = element("div"), body = element("div");
   const label = element("label"), check = element("input"), title = element("strong", name);
   const count = element("small");
-  const embeddedInFolder = items.filter(c => c.embedded).length;
-  const clipBadge = element("span", `${embeddedInFolder}/${items.length} CLIP`);
-  clipBadge.className = `clip-badge ${embeddedInFolder === items.length && items.length > 0 ? "ok" : "missing"}`;
+  const readyInFolder = items.filter(c => (c.ready_state === "ready" || c.embedded)).length;
+  const clipBadge = element("span", `${readyInFolder}/${items.length} ready`);
+  clipBadge.className = `clip-badge ${readyInFolder === items.length && items.length > 0 ? "ok" : "missing"}`;
 
-  const embedFolder = element("button", embeddedInFolder === items.length ? "Re-CLIP folder" : "Generate CLIP");
-  embedFolder.className = embeddedInFolder === items.length ? "ghost" : "accent-outline";
-  embedFolder.title = `Generate CLIP visual embeddings for all ${items.length} clips in ${name}`;
-  embedFolder.onclick = () => generateEmbeddings(
+  const embedFolder = element("button", readyInFolder === items.length ? "Re-index folder" : "Extract sub-clips");
+  embedFolder.className = readyInFolder === items.length ? "ghost" : "accent-outline";
+  embedFolder.title = `Extract flow sub-clips and embed ViT-B-16 + SigLIP for all ${items.length} clips in ${name}`;
+  embedFolder.onclick = () => indexSubclips(
     items.map(c => c.id),
-    `folder “${name}” (${items.length} clips)`,
-    embeddedInFolder === items.length
+    `folder “${name}” (${items.length} clips)`
   );
 
   const toggle = element("button", collapsedFolders.has(name) ? "Show" : "Hide");
@@ -1029,6 +1096,130 @@ async function deletePending() {
   if (kept) notice(`Deleted ${deleted} clip${deleted === 1 ? "" : "s"}. ${kept} original file${kept === 1 ? " was" : "s were"} outside the project and left in place.`);
   else notice(`Deleted ${deleted} clip${deleted === 1 ? "" : "s"} and saved data.`);
 }
+
+/* ---------- Sub-clips Browser ---------- */
+function populateSubclipFilterOptions() {
+  const patSel = $("subclipPatternFilter");
+  const worldSel = $("subclipWorldFilter");
+  if (!patSel || !worldSel || typeof document.createElement !== "function") return;
+  const curPat = patSel.value || "";
+  const curWorld = worldSel.value || "";
+  patSel.replaceChildren();
+  const patAll = element("option", "All patterns");
+  patAll.value = "";
+  patSel.append(patAll);
+  for (const [pat, cnt] of Object.entries(subclipSummary.pattern_classes || {}).sort((a, b) => b[1] - a[1])) {
+    const opt = element("option", `${pat} (${cnt})`);
+    opt.value = pat;
+    patSel.append(opt);
+  }
+  patSel.value = curPat;
+
+  worldSel.replaceChildren();
+  const wAll = element("option", "All palette worlds");
+  wAll.value = "";
+  worldSel.append(wAll);
+  for (const [w, cnt] of Object.entries(subclipSummary.palette_worlds || {}).sort((a, b) => b[1] - a[1])) {
+    const opt = element("option", `${w} (${cnt})`);
+    opt.value = w;
+    worldSel.append(opt);
+  }
+  worldSel.value = curWorld;
+}
+
+function renderSubclips() {
+  const countPill = $("subclipsCount");
+  if (countPill) countPill.textContent = String(subclipSummary.unique_flow_pool || 0);
+  const stats = $("subclipsStats");
+  if (stats) {
+    stats.textContent = `${subclipSummary.unique_flow_pool || 0} unique flow cuts · ${subclipSummary.total || 0} total · ${subclipSummary.vitb16_count || 0} ViT-B-16 · ${subclipSummary.siglip_count || 0} SigLIP`;
+  }
+  const grid = $("subclipsGrid");
+  if (!grid || typeof grid.replaceChildren !== "function") return;
+  grid.replaceChildren();
+
+  const q = ($("subclipSearch")?.value || "").trim().toLowerCase();
+  const poolMode = $("subclipPoolFilter")?.value || "flow";
+  const patFilter = $("subclipPatternFilter")?.value || "";
+  const worldFilter = $("subclipWorldFilter")?.value || "";
+
+  const filtered = subclipCatalog.filter(sc => {
+    if (poolMode === "flow" && !(sc.is_flow_pool && !sc.is_dup)) return false;
+    if (poolMode === "curated" && !sc.curated) return false;
+    if (patFilter && sc.pattern_class !== patFilter) return false;
+    if (worldFilter && sc.palette_world_name !== worldFilter) return false;
+    if (q) {
+      const hay = `${sc.parent_name} ${sc.parent_folder} ${sc.pattern_class} ${sc.palette_world_name} ${sc.role}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+
+  $("subclipsEmpty").hidden = filtered.length > 0;
+  for (const sc of filtered.slice(0, 240)) {
+    const card = element("article");
+    card.className = "subclip-card";
+
+    const head = element("div");
+    head.className = "subclip-card-head";
+    const title = element("strong", sc.parent_name || sc.subclip_id);
+    title.title = `${sc.parent_folder}/${sc.parent_name}`;
+    const span = element("span", `${Number(sc.in_t).toFixed(2)}–${Number(sc.out_t).toFixed(2)}s`);
+    span.className = "subclip-span";
+    head.append(title, span);
+
+    const pills = element("div");
+    pills.className = "edit-pills";
+    const addPill = (txt, cls = "") => {
+      if (!txt) return;
+      const p = element("span", txt);
+      p.className = `edit-pill ${cls}`.trim();
+      pills.append(p);
+    };
+    if (sc.curated) addPill("curated", "score");
+    addPill(sc.pattern_class, "accent");
+    if (sc.palette_world_name) addPill(sc.palette_world_name);
+    if (sc.role) addPill(sc.role);
+    addPill(`${Number(sc.duration).toFixed(2)}s`);
+    if (sc.coolness_pct) addPill(`cool ${Math.round(sc.coolness_pct)}%`);
+
+    const embText = sc.vitb16_ready
+      ? `ViT-B-16 ✓${sc.siglip_ready ? " · SigLIP ✓" : ""}`
+      : (sc.is_flow_pool ? "Needs embedding" : "Non-flow segment");
+    const meta = element("div", `${sc.parent_folder || "footage"} · ${sc.width}×${sc.height} · ${embText}`);
+    meta.className = "subclip-meta";
+
+    const actions = element("div");
+    actions.className = "subclip-actions";
+    const playBtn = element("button", "Play segment");
+    playBtn.className = "soft-btn";
+    playBtn.disabled = !sc.exists;
+    playBtn.onclick = () => previewSubclip(sc);
+    actions.append(playBtn);
+
+    card.append(head, pills, meta, actions);
+    grid.append(card);
+  }
+}
+
+async function loadSubclips() {
+  if (typeof fetch !== "function") return;
+  try {
+    const data = await apiGet("/subclips");
+    subclipCatalog = Array.isArray(data.subclips) ? data.subclips : [];
+    subclipSummary = data.summary || {total: 0, unique_flow_pool: 0, vitb16_count: 0, siglip_count: 0};
+    populateSubclipFilterOptions();
+    renderSubclips();
+  } catch (error) {
+    if (activeView === "subclips") notice(error.message);
+  }
+}
+
+$("refreshSubclips").onclick = () => loadSubclips();
+$("subclipSearch").oninput = () => renderSubclips();
+$("subclipPoolFilter").onchange = () => renderSubclips();
+$("subclipPatternFilter").onchange = () => renderSubclips();
+$("subclipWorldFilter").onchange = () => renderSubclips();
 
 /* ---------- Generated Edits Gallery & Deep Cleanup ---------- */
 function renderEdits() {
@@ -1245,6 +1436,7 @@ async function addClip(clip, progress) {
 }
 
 async function importClips(items) {
+  const addedIds = [];
   await task("Preparing clips…", async () => {
     for (const [i, item] of items.entries()) {
       const progress = `${i + 1} of ${items.length}`;
@@ -1254,11 +1446,15 @@ async function importClips(items) {
         const clip = await api("/clip", item, {"X-Name": encodeURIComponent(item.name),
                                                "X-Low": $("lowRes").checked ? "1" : "0"});
         await addClip(clip, progress);
+        addedIds.push(clip.id);
       } catch (error) {
         issue(`${item.name}: ${error.message}`);
       }
     }
   });
+  if ($("autoExtractImport")?.checked && addedIds.length) {
+    await indexSubclips(addedIds, `${addedIds.length} imported clip${addedIds.length === 1 ? "" : "s"}`);
+  }
 }
 
 async function loadReady() {
@@ -1279,6 +1475,7 @@ async function loadReady() {
 
 async function chooseFolder() {
   let added = 0, skipped = 0;
+  const addedIds = [];
   await task("Choose a clip folder in the window that opened…", async () => {
     const result = await api("/pick", {low: $("lowRes").checked});
     if (!result.folder) return;
@@ -1288,9 +1485,12 @@ async function chooseFolder() {
     added = result.clips.length;
     for (const [i, clip] of result.clips.entries()) {
       await addClip(clip, `${i + 1} of ${result.clips.length}`);
+      addedIds.push(clip.id);
     }
   });
-  if (!added && skipped) notice(`${skipped} clips already added.`);
+  if ($("autoExtractImport")?.checked && addedIds.length) {
+    await indexSubclips(addedIds, `${addedIds.length} new clip${addedIds.length === 1 ? "" : "s"}`);
+  } else if (!added && skipped) notice(`${skipped} clips already added.`);
   else if (skipped) notice(`Added ${added} new clip${added === 1 ? "" : "s"}. ${skipped} already in the list.`);
 }
 
@@ -1329,26 +1529,30 @@ $("sakugaCancel").onclick = () => $("sakuga").close();
 $("sakugaGo").onclick = () => {
   const tags = $("sakugaTags").value.trim();
   const count = Math.min(20, Math.max(1, parseInt($("sakugaCount").value, 10) || 1));
+  const extractSubclips = $("sakugaExtractSubclips") ? !!$("sakugaExtractSubclips").checked : false;
   if (!tags) {
     notice("Enter at least one Sakugabooru tag.");
     return;
   }
   $("sakuga").close();
-  let added = 0, skipped = 0, got = 0;
-  task(`Downloading up to ${count} Sakugabooru clips…`, async () => {
-    const result = await api("/sakuga", {tags, count});
+  let added = 0, skipped = 0, got = 0, indexed = null;
+  task(extractSubclips ? `Downloading & indexing up to ${count} Sakugabooru clips…` : `Downloading up to ${count} Sakugabooru clips…`, async () => {
+    const result = await api("/sakuga", {tags, count, extract_subclips: extractSubclips});
     if (result.folder) $("folderPath").textContent = result.folder;
     result.issues.forEach(issue);
     skipped = result.skipped || 0;
     added = result.clips.length;
     got = result.downloaded ?? added;
+    indexed = result.subclip_index || null;
     for (const [i, clip] of result.clips.entries()) {
       await addClip(clip, `${i + 1} of ${result.clips.length}`);
     }
+    if (indexed) await loadSubclips();
   }).then(() => {
-    if (got && got < count) notice(`Saved ${got} of ${count} clips. The rest were too long, too short, or already here.`);
+    const cutNote = indexed?.extract ? ` · +${indexed.extract.added_flow_pool ?? 0} flow cuts` : "";
+    if (got && got < count) notice(`Saved ${got} of ${count} clips${cutNote}. The rest were too long, too short, or already here.`);
     else if (!added && skipped) notice(`${skipped} clips already added.`);
-    else if (added) notice(`Added ${added} Sakugabooru clip${added === 1 ? "" : "s"}.`);
+    else if (added) notice(`Added ${added} Sakugabooru clip${added === 1 ? "" : "s"}${cutNote}.`);
   });
 };
 
@@ -1414,6 +1618,19 @@ $("generate").onclick = () => {
                      fx_intensity: ($("fxIntensity") && $("fxIntensity").value) || "balanced",
                      interp: ($("interp") && $("interp").value) || "off",
                      sfx_mode: ($("sfxMode") && $("sfxMode").value) || "auto",
+                     lyrics_mode: ($("lyricsMode") && $("lyricsMode").value) || "off",
+                     lyric_font: ($("lyricFont") && $("lyricFont").value) || "auto",
+                     auto_reset_runtime_broker: $("featAutoResetBroker") ? !!$("featAutoResetBroker").checked : true,
+                     sfx_variety: $("featSfxVariety") ? !!$("featSfxVariety").checked : true,
+                     hero_breathing_shots: $("featHeroBreathing") ? !!$("featHeroBreathing").checked : true,
+                     lyric_beat_mapping: $("featLyricBeatMap") ? !!$("featLyricBeatMap").checked : true,
+                     resolve_baked_export: $("featResolveBaked") ? !!$("featResolveBaked").checked : true,
+                     flow_engine_v2: $("featFlowV2") ? !!$("featFlowV2").checked : true,
+                     motion_compositor: $("featMotionComp") ? !!$("featMotionComp").checked : true,
+                     bridged_transitions: $("featMotionComp") ? !!$("featMotionComp").checked : true,
+                     lut_3d: $("featLut3d") ? !!$("featLut3d").checked : true,
+                     upscale_sd: $("featUpscaleSd") ? !!$("featUpscaleSd").checked : true,
+                     non_indexed_output: $("featNonIndexed") ? !!$("featNonIndexed").checked : false,
                      direction: ($("direction") && $("direction").value || "").trim(), track: track.id,
                      markers: userCuts.slice(),
                      clips: Object.fromEntries(selected.map(c => [c.id, c.motion]))};
@@ -1443,5 +1660,40 @@ window.addEventListener("beforeunload", event => {
   }
 });
 
+async function loadFonts() {
+  const sel = $("lyricFont");
+  if (!sel || typeof fetch !== "function" || typeof document.createElement !== "function") return;
+  try {
+    const data = await apiGet("/fonts");
+    const list = Array.isArray(data.fonts) ? data.fonts : [];
+    const current = sel.value || "auto";
+    sel.replaceChildren();
+    const autoOpt = element("option", "Auto (pick by vibes)");
+    autoOpt.value = "auto";
+    sel.append(autoOpt);
+    const userFonts = list.filter(f => f.source === "user");
+    const sysFonts = list.filter(f => f.source !== "user");
+    const appendGroup = (label, items) => {
+      if (!items.length) return;
+      const group = document.createElement("optgroup");
+      group.label = label;
+      for (const f of items) {
+        const opt = element("option", `${f.label || f.family}${f.vibe && f.vibe !== "general" ? ` · ${f.vibe}` : ""}`);
+        opt.value = f.id || f.family;
+        group.append(opt);
+      }
+      sel.append(group);
+    };
+    appendGroup("Your installed fonts", userFonts);
+    appendGroup("System AMV fonts", sysFonts);
+    sel.value = current;
+    if (!sel.value) sel.value = "auto";
+  } catch {
+    // Keep default Auto option when /fonts is unavailable.
+  }
+}
+
 update();
+loadFonts();
 loadEdits();
+loadSubclips();

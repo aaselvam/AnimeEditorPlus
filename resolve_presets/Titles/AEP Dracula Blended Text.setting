@@ -1,0 +1,49 @@
+{
+	Tools = ordered() {
+		AEP_DraculaBlendedText = GroupOperator {
+			Inputs = ordered() {
+				MainInput1 = InstanceInput { SourceOp = "Plate", Source = "Input", },
+				Title = InstanceInput { SourceOp = "TitleText", Source = "StyledText", Name = "Title", },
+				TextSize = InstanceInput { SourceOp = "TitleText", Source = "Size", Name = "Size", Default = 0.132, },
+				Blend = InstanceInput { SourceOp = "BlendText", Source = "Blend", Name = "Blend", Default = 0.85, },
+			},
+			Outputs = { MainOutput1 = InstanceOutput { SourceOp = "BlendText", Source = "Output", } },
+			ViewInfo = GroupInfo { Pos = { 0, 0 } },
+			Tools = ordered() {
+				TextSettle = LUTLookup { Inputs = { Source = Input { Value = FuID { "Duration" }, }, Curve = Input { Value = FuID { "Easing" }, }, EaseIn = Input { Value = FuID { "Sine" }, }, EaseOut = Input { Value = FuID { "Expo" }, }, Scale = Input { Value = -0.06, }, Offset = Input { Value = 1.06, }, }, },
+				Plate = Transform { Inputs = {
+					Edges = Input { Value = 3, },
+				}, ViewInfo = OperatorInfo { Pos = { 0, 0 } }, },
+				TitleText = TextPlus { Inputs = {
+					StyledText = Input { Value = "lyric", },
+					Font = Input { Value = "Georgia", },
+					Style = Input { Value = "Regular", },
+					Size = Input { Value = 0.132, },
+					Red1 = Input { Value = 0.98, },
+					Green1 = Input { Value = 0.94, },
+					Blue1 = Input { Value = 0.86, },
+					Center = Input { Value = { 0.5, 0.48 }, },
+				}, ViewInfo = OperatorInfo { Pos = { 110, -40 } }, },
+				TextGlow = SoftGlow { Inputs = {
+					Input = Input { SourceOp = "TitleText", Source = "Output", },
+					Threshold = Input { Value = 0.35, },
+					Gain = Input { Value = 0.65, },
+					XGlowSize = Input { Value = 14.0, },
+				}, ViewInfo = OperatorInfo { Pos = { 220, -40 } }, },
+				TextMove = Transform { Inputs = {
+					Input = Input { SourceOp = "TextGlow", Source = "Output", },
+					Size = Input { SourceOp = "TextSettle", Source = "Value", },
+					Edges = Input { Value = 3, },
+				}, ViewInfo = OperatorInfo { Pos = { 330, -40 } }, },
+				BlendText = Merge { Inputs = {
+					Background = Input { SourceOp = "Plate", Source = "Output", },
+					Foreground = Input { SourceOp = "TextMove", Source = "Output", },
+					ApplyMode = Input { Value = FuID { "SoftLight" }, },
+					Blend = Input { Value = 0.85, },
+					PerformDepthMerge = Input { Value = 0, },
+				}, ViewInfo = OperatorInfo { Pos = { 440, 0 } }, },
+			},
+		}
+	},
+	ActiveTool = "AEP_DraculaBlendedText"
+}

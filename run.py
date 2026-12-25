@@ -17,7 +17,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
-from src.editor import audio, edits_store, embed, finishing, interpolate, library, limits, media, paths
+from src.editor import audio, edits_store, embed, features, finishing, fonts, interpolate, library, limits, media, paths, subclips_store
 from src.editor.director import direct, release_track_samples
 from src.editor.judge import review
 from src.editor.looks import STYLE_LOOK, STYLES
@@ -205,6 +205,12 @@ class Project:
             return paths.UPLOADS
         return master / "uploads"
 
+    def edits_root(self, active_features=None):
+        master = Path(self.master).resolve()
+        if master == paths.ROOT.resolve():
+            return features.resolve_edits_dir(active_features)
+        return master / "edits"
+
     def rebuild_known(self):
         self.idents = set()
         self.labels = set()
@@ -252,6 +258,8 @@ class Project:
         self.remember(name, clip, entry)
         self.entries[code] = entry
         source_path = entry.get("source") or clip.path
+        sc_status = subclips_store.parent_status(clip.path, source_path, self.library)
+        legacy_ok = embed.has_fresh_embedding(source_path, clip.path, self.library)
         row = {"id": code, "name": name, "width": clip.width, "height": clip.height,
                "seconds": clip.frames / clip.fps, "fps": round(clip.fps, 3),
                "description": entry.get("description", ""),
@@ -259,7 +267,13 @@ class Project:
                "thumb": f"/thumb/{code}" if code in self.thumbs else "",
                "library": entry.get("id") or "",
                "folder": library.group_label(entry, self.footage_root()) if entry else "Uploads",
-               "embedded": embed.has_fresh_embedding(source_path, clip.path, self.library)}
+               "ready_state": sc_status["ready_state"],
+               "subclip_total": sc_status["subclip_total"],
+               "subclip_flow_count": sc_status["subclip_flow_count"],
+               "vitb16_ready": sc_status["vitb16_ready"],
+               "siglip_ready": sc_status["siglip_ready"],
+               "legacy_embedded": legacy_ok,
+               "embedded": bool(sc_status["ready_state"] == "ready")}
         if entry.get("reused"):
             row["cached"] = True
         return row
@@ -409,6 +423,102 @@ class Project:
     def clear_interp_cache(self):
         return edits_store.clear_interp_cache(self.master)
 
+    def list_subclips(self):
+        return subclips_store.list_subclips(self.library)
+
+    def subclip_media_path(self, subclip_id):
+        return subclips_store.resolve_subclip_media(self.library, unquote(subclip_id))
+
+    def index_subclips(self, data):
+        ids = data.get("ids") or []
+        raw_files = data.get("files") or []
+        skip_siglip = bool(data.get("skip_siglip", False))
+        file_paths = []
+        requested_codes = []
+        seen = set()
+        for raw_id in ids:
+            code = str(raw_id)
+            clip = self.clips.get(code)
+            if clip is None:
+                continue
+            entry = self.entries.get(code) or {}
+            source = Path(entry.get("source") or clip.path)
+            if not source.is_file():
+                source = Path(clip.path)
+            if not source.is_file():
+                continue
+            rp = str(source.resolve())
+            if rp not in seen:
+                file_paths.append(rp)
+                seen.add(rp)
+            requested_codes.append(code)
+        for rf in raw_files:
+            p = Path(rf)
+            if p.is_file():
+                rp = str(p.resolve())
+                if rp not in seen:
+                    file_paths.append(rp)
+                    seen.add(rp)
+        if not file_paths:
+            raise ValueError("None of the selected clips are available on disk.")
+
+        venv_py = ROOT / ".venv" / "Scripts" / "python.exe"
+        py_exe = str(venv_py) if venv_py.is_file() else sys.executable
+        idx_path = self.library / "subclips_index.json"
+        idx_path.parent.mkdir(parents=True, exist_ok=True)
+        breakaway = getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0) if os.name == "nt" else 0
+
+        def _run_child(cmd, label):
+            try:
+                try:
+                    proc = subprocess.run(cmd, cwd=str(ROOT), capture_output=True, text=True, timeout=1800, creationflags=breakaway)
+                except PermissionError:
+                    proc = subprocess.run(cmd, cwd=str(ROOT), capture_output=True, text=True, timeout=1800)
+            except subprocess.TimeoutExpired as exc:
+                raise ValueError(f"{label} timed out.") from exc
+            except OSError as exc:
+                raise ValueError(f"Could not start {label}: {exc}") from exc
+            if proc.returncode != 0:
+                lines = (proc.stderr or proc.stdout or "").strip().splitlines()
+                raise ValueError(lines[-1] if lines else f"{label} failed.")
+            try:
+                return json.loads((proc.stdout or "").strip() or "{}")
+            except json.JSONDecodeError:
+                return {"ok": True, "raw": (proc.stdout or "")[-200:]}
+
+        ext_cmd = [
+            py_exe, str(ROOT / "extract_flow_clips.py"),
+            "--child", "--append", "--json",
+            "--out", str(idx_path),
+            "--files", *file_paths,
+        ]
+        extract_res = _run_child(ext_cmd, "sub-clip extractor")
+
+        enc_cmd = [
+            py_exe, str(ROOT / "encode_subclips.py"),
+            "--child", "--json",
+            "--index", str(idx_path),
+        ]
+        if skip_siglip:
+            enc_cmd.append("--skip-siglip")
+        encode_res = _run_child(enc_cmd, "sub-clip embedder")
+
+        catalog = subclips_store.load_subclip_catalog(self.library)
+        updated_clips = {}
+        for code in requested_codes:
+            clip = self.clips.get(code)
+            entry = self.entries.get(code) or {}
+            if clip:
+                updated_clips[code] = subclips_store.parent_status(
+                    clip.path, entry.get("source") or clip.path, self.library, catalog=catalog,
+                )
+        return {
+            "ok": True,
+            "extract": extract_res,
+            "encode": encode_res,
+            "updated_clips": updated_clips,
+        }
+
     def encode_embeddings(self, data):
         ids = data.get("ids")
         force = bool(data.get("force", False))
@@ -494,6 +604,8 @@ class Project:
             return self.clear_interp_cache()
         if route == "/embeddings":
             return self.encode_embeddings(data)
+        if route == "/subclips/index":
+            return self.index_subclips(data)
         if route == "/pick":
             folder = data.get("path") or pick_folder()
             if not folder:
@@ -527,6 +639,17 @@ class Project:
         scanned = self.scan(saved["folder"], True)
         scanned["downloaded"] = saved["count"]
         scanned["query"] = saved["query"]
+        if bool(data.get("extract_subclips", False)) and scanned.get("clips"):
+            try:
+                res = self.index_subclips({"ids": [c["id"] for c in scanned["clips"]]})
+                scanned["subclip_index"] = res
+                upd = res.get("updated_clips") or {}
+                for row in scanned["clips"]:
+                    st = upd.get(row["id"])
+                    if isinstance(st, dict):
+                        row.update(st)
+            except ValueError as exc:
+                scanned.setdefault("issues", []).append(f"Sub-clip extraction: {exc}")
         return scanned
 
     def generate(self, options, pcm):
@@ -566,6 +689,28 @@ class Project:
         raw_sfx = str(options.get("sfx_mode") or options.get("sfx") or "auto").strip().lower()
         sfx_mode = raw_sfx if raw_sfx in ("auto", "subtle", "bold", "off") else "auto"
         raw_interp = str(options.get("interp") or "off").strip().lower()
+        active_features = features.normalize_features(options)
+        raw_lyrics_mode = str(options.get("lyrics_mode") or "").strip().lower()
+        if raw_lyrics_mode == "every_line":
+            on_screen_lyrics = True
+            lyric_density = "scene_blended"
+            lyric_style = "dracula"
+        elif raw_lyrics_mode == "occasionally":
+            on_screen_lyrics = True
+            lyric_density = "occasionally"
+            lyric_style = "dracula"
+        elif raw_lyrics_mode == "off":
+            on_screen_lyrics = False
+            lyric_density = "occasionally"
+            lyric_style = "auto"
+        else:
+            on_screen_lyrics = bool(active_features.get("on_screen_lyrics"))
+            lyric_density = str(options.get("lyric_density") or "occasionally")
+            lyric_style = str(options.get("lyric_style") or "auto")
+            raw_lyrics_mode = "every_line" if (on_screen_lyrics and lyric_density in ("scene_blended", "every_line")) else ("occasionally" if on_screen_lyrics else "off")
+        active_features["on_screen_lyrics"] = bool(on_screen_lyrics)
+        lyric_font = str(options.get("lyric_font") or "auto").strip() or "auto"
+        lyric_composite = str(options.get("lyric_composite") or "auto").strip().lower() or "auto"
         if raw_interp == "4x":
             interp_mode, interp_max_factor = "auto", 4
         elif raw_interp in ("2x", "auto"):
@@ -584,36 +729,138 @@ class Project:
         with wave.open(str(music), "wb") as output:
             output.setparams((2, 2, 48000, 0, "NONE", "not compressed"))
             output.writeframes(pcm)
+        sentence_graph = None
+        if on_screen_lyrics or active_features.get("lyric_beat_mapping"):
+            try:
+                from src.editor import lyrics as lyrics_mod, sentences as sentences_mod
+                lyric_pack = lyrics_mod.load_lyrics_from_work(dest)
+                if not lyric_pack and self.song_path:
+                    for ext in (".json", ".lrc", ".srt"):
+                        cand = Path(self.song_path).with_suffix(ext)
+                        if cand.is_file():
+                            lyric_pack = lyrics_mod.parse_lyrics(cand)
+                            break
+                if not lyric_pack and on_screen_lyrics:
+                    try:
+                        import extract_lyrics as _el
+                        src_audio = str(self.song_path or music)
+                        try:
+                            lyric_pack = _el.run(audio=src_audio, out=str(dest), lrclib=True)
+                        except Exception:
+                            lyric_pack = _el.run(audio=src_audio, out=str(dest), faster_whisper=True)
+                    except Exception:
+                        lyric_pack = None
+                if lyric_pack:
+                    sentence_graph = sentences_mod.build_sentence_graph(
+                        lyric_pack, track, start=start, duration=seconds,
+                    )
+            except Exception:
+                sentence_graph = None
         plan, report = direct(media.ffmpeg(), clips, track["beats"], seconds, start, dest,
                               track.get("kicks"), track.get("downbeats"), track.get("bpm"),
                               style=style, note=note, drops=track.get("drops"),
                               snares=track.get("snares"), risers=track.get("risers"),
                               sub_beats=track.get("sub_beats"), look=look,
                               framing=framing, fx_intensity=fx_intensity, cuts=markers,
-                              interp_enabled=interp_enabled)
+                              interp_enabled=interp_enabled, features=active_features,
+                              sentence_graph=sentence_graph)
         resolved_look = report.get("adjustment_look") or finishing.resolve_look(
             look, style=style, brief=report.get("brief"), treatment=report.get("treatment"))
         resolved_framing = report.get("framing") or framing
         interp_report = {}
+        rb_resets = []
+        rb_pre_reset_mb, rb_pre_reset_pids = limits.runtime_broker_commit_mb()
+        if active_features.get("auto_reset_runtime_broker"):
+            pre_reset = limits.reset_bloated_runtime_broker(threshold_mb=4096.0)
+            rb_resets.append({"phase": "pre_render", **pre_reset})
+        rb_before_mb, rb_before_pids = limits.runtime_broker_commit_mb()
+        commit_mon = limits.CommitMonitor(interval_s=1.0).start()
+        verdict = None
+        active_plan = plan
+        active_interp = interp_mode
+        skip_interp_shots = set()
         try:
-            timeline, video, shots = render(dest, clips, plan, music, seconds,
-                                            f"AnimeEditor+ • {seconds}s • {dest.name}", resolved_look,
-                                            framing=resolved_framing, phrases=report.get("phrases"),
-                                            drops=track.get("drops"), climax=report.get("climax"),
-                                            fx_intensity=fx_intensity, tracks=report.get("tracks"),
-                                            start=start, interp_mode=interp_mode,
-                                            interp_max_factor=interp_max_factor,
-                                            interp_cache_dir=self.master / "work" / "_interp_cache",
-                                            interp_report=interp_report,
-                                            sfx_mode=sfx_mode, risers=track.get("risers"))
-            verdict = review(media.ffmpeg(), video, plan, clips, report.get("tracks") or [],
-                             seconds, dest, brief=report.get("brief"),
-                             phrases=report.get("phrases"), treatment=report.get("treatment"),
-                             climax=report.get("climax"))
+            from src.editor import director as _dir_mod
+            marks = _dir_mod.phrase_marks(
+                track["beats"], start, seconds,
+                track.get("kicks"), track.get("downbeats"), track.get("drops"),
+                snares=track.get("snares"), risers=track.get("risers"),
+            )
+            for attempt in range(3):
+                timeline, video, shots = render(dest, clips, active_plan, music, seconds,
+                                                f"AnimeEditor+ • {seconds}s • {dest.name}", resolved_look,
+                                                framing=resolved_framing, phrases=report.get("phrases"),
+                                                drops=track.get("drops"), climax=report.get("climax"),
+                                                fx_intensity=fx_intensity, tracks=report.get("tracks"),
+                                                start=start, interp_mode=active_interp,
+                                                interp_max_factor=interp_max_factor,
+                                                interp_cache_dir=self.master / "work" / "_interp_cache",
+                                                interp_report=interp_report,
+                                                sfx_mode=sfx_mode, risers=track.get("risers"),
+                                                skip_interp_shots=skip_interp_shots,
+                                                enable_upscale=active_features["upscale_sd"],
+                                                upscale_cache_dir=paths.UPSCALE_CACHE,
+                                                use_lut_3d=active_features["lut_3d"],
+                                                motion_compositor_enabled=active_features["motion_compositor"],
+                                                bridged_transitions=active_features["bridged_transitions"],
+                                                sentence_graph=sentence_graph,
+                                                on_screen_lyrics=on_screen_lyrics,
+                                                lyric_style=lyric_style,
+                                                lyric_density=lyric_density,
+                                                lyric_font=lyric_font,
+                                                lyric_composite=lyric_composite,
+                                                sfx_variety=active_features["sfx_variety"],
+                                                export_resolve_baked=active_features["resolve_baked_export"])
+                verdict = review(media.ffmpeg(), video, active_plan, clips, report.get("tracks") or [],
+                                 seconds, dest, brief=report.get("brief"), marks=marks,
+                                 phrases=report.get("phrases"), treatment=report.get("treatment"),
+                                 climax=report.get("climax"), look=resolved_look,
+                                 interp_report=interp_report, intro_s=0.75, outro_s=0.60)
+                if verdict.get("ok"):
+                    break
+                if attempt >= 2:
+                    break
+                pqa = verdict.get("pixel_qa") or {}
+                bad_shots = (pqa.get("interp_qa") or {}).get("bad_shots") or []
+                if bad_shots:
+                    for bs in bad_shots:
+                        if bs.get("shot") is not None:
+                            skip_interp_shots.add(int(bs["shot"]))
+                if verdict.get("plan") and verdict["plan"] is not active_plan:
+                    active_plan = verdict["plan"]
         finally:
+            commit_telemetry = commit_mon.stop()
+            rb_after_mb, rb_after_pids = limits.runtime_broker_commit_mb()
+            if active_features.get("auto_reset_runtime_broker"):
+                post_reset = limits.reset_bloated_runtime_broker(threshold_mb=4096.0)
+                rb_resets.append({"phase": "post_render", **post_reset})
+            commit_telemetry["runtime_broker_present"] = bool(rb_pre_reset_pids or rb_before_pids or rb_after_pids)
+            commit_telemetry["runtime_broker_pre_reset_mb"] = rb_pre_reset_mb
+            commit_telemetry["runtime_broker_before_mb"] = rb_before_mb
+            commit_telemetry["runtime_broker_after_mb"] = rb_after_mb
+            commit_telemetry["runtime_broker_delta_mb"] = (
+                round(rb_after_mb - rb_before_mb, 1)
+                if (rb_before_mb is not None and rb_after_mb is not None)
+                else None
+            )
+            commit_telemetry["runtime_broker_before_pids"] = rb_before_pids[:5]
+            commit_telemetry["runtime_broker_after_pids"] = rb_after_pids[:5]
+            commit_telemetry["runtime_broker_resets"] = rb_resets
             release_track_samples(report.get("tracks"))
-        finished = next_cut(self.master / "edits")
-        shutil.copy2(video, finished)
+        plan = active_plan
+        edits_dir = self.edits_root(active_features)
+        edits_dir.mkdir(parents=True, exist_ok=True)
+        base_out = next_cut(edits_dir)
+        if verdict and not verdict.get("ok"):
+            finished = base_out.with_name(f"{base_out.stem}_REJECTED.mp4")
+            shutil.copy2(video, finished)
+            (dest / "report.json").write_text(json.dumps({
+                "ok": False, "output": str(finished), "judge": verdict.get("issues", []),
+                "pixel_qa": verdict.get("pixel_qa"), "commit_telemetry": commit_telemetry,
+            }, indent=2), encoding="utf-8")
+        else:
+            finished = base_out
+            shutil.copy2(video, finished)
         scorecard = report.get("aesthetic_scorecard")
         set_pieces = report.get("set_pieces") or []
         aesthetic = None
@@ -638,6 +885,12 @@ class Project:
             "style": style, "look": resolved_look, "adjustment_look": resolved_look,
             "framing": resolved_framing, "fx_intensity": fx_intensity,
             "sfx_mode": sfx_mode,
+            "lyrics_mode": raw_lyrics_mode,
+            "lyric_density": lyric_density,
+            "lyric_font": lyric_font,
+            "lyric_composite": lyric_composite,
+            "features": active_features,
+            "flow_v2_meta": report.get("flow_v2_meta"),
             "interp": interp_report,
             "direction": note,
             "climax": report.get("climax"),
@@ -651,7 +904,9 @@ class Project:
             "stories": report.get("stories", []),
             "arc": report.get("arc", []),
             "judge": {"ok": verdict.get("ok"), "issues": verdict.get("issues", [])[:12],
-                      "source": verdict.get("source"), "repair": verdict.get("repair")},
+                      "source": verdict.get("source"), "repair": verdict.get("repair"),
+                      "pixel_qa": verdict.get("pixel_qa"), "aesthetic": verdict.get("aesthetic")},
+            "commit_telemetry": commit_telemetry,
             "output": str(finished),
         }, indent=2), encoding="utf-8")
         self.last_export = finished
@@ -700,6 +955,15 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(thumb.read_bytes(), "image/jpeg")
         if route == "/edits":
             return self.reply(self.server.project.list_edits())
+        if route == "/fonts":
+            return self.reply({"fonts": fonts.list_available_fonts()})
+        if route == "/subclips":
+            return self.reply(self.server.project.list_subclips())
+        if route.startswith("/subclip-media/"):
+            media_path = self.server.project.subclip_media_path(route[15:])
+            if media_path:
+                return self.stream(media_path)
+            return self.send_error(404)
         if route.startswith("/edit-media/"):
             media_path = self.server.project.edit_media_path(route[12:])
             if media_path:
