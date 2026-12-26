@@ -1,10 +1,14 @@
-"""Pure-stdlib SRT / LRC / JSON lyric parsing and shot/beat alignment.
+"""Pure-stdlib SRT / LRC / JSON lyric parsing, web lyrics search, and alignment.
 
 The companion app reads lyric files under ``python -B -S``. Whisper alignment
 lives only in the optional offline tool ``extract_lyrics.py``.
 """
+import difflib
 import json
 import re
+import urllib.error
+import urllib.parse
+import urllib.request
 from pathlib import Path
 
 _SRT_TIME = re.compile(
@@ -13,6 +17,28 @@ _SRT_TIME = re.compile(
 _LRC_LINE = re.compile(r"\[(\d{1,2}):(\d{2})(?:[.:](\d{1,3}))?\]")
 _LRC_WORD = re.compile(r"<(\d{1,2}):(\d{2})(?:[.:](\d{1,3}))?>")
 _WORD_SPLIT = re.compile(r"\S+")
+_AUDIO_EXTS = (".mp3", ".m4a", ".wav", ".flac", ".ogg", ".opus", ".aac", ".webm", ".mp4")
+_USER_AGENT = "AnimeEditorPlus/3.0"
+_TOKEN_NORM = re.compile(r"[^a-z0-9']+")
+_TAG_NOISE_RE = re.compile(
+    r"[\(\[]\s*(?:"
+    r"bass\s*boost(?:ed)?|hq|hd|4k|8d|lossless|"
+    r"official\s*(?:music\s*)?(?:video|audio|lyric(?:s)?(?:\s*video)?|visuali[sz]er|mv)?|"
+    r"music\s*video|lyric(?:s)?(?:\s*video)?|audio(?:\s*only)?|visuali[sz]er|"
+    r"from\s+[^\)\]]+|feat\.?\s+[^\)\]]+|ft\.?\s+[^\)\]]+|featuring\s+[^\)\]]+|"
+    r"explicit|clean|radio\s*edit|extended(?:\s*mix)?|original\s*mix|"
+    r"slowed(?:\s*(?:\+|&|and)\s*reverb)?|sped\s*up|nightcore|instrumental|karaoke|"
+    r"[^\)\]]*\b(?:remix|bootleg|flip|edit|rework|vip|cover|version|ver\.)\b[^\)\]]*"
+    r")\s*[\)\]]",
+    re.IGNORECASE,
+)
+_FEAT_INLINE_RE = re.compile(r"\s+(?:feat\.?|ft\.?|featuring)\s+.*$", re.IGNORECASE)
+_DOWNLOADER_NOISE_RE = re.compile(
+    r"(?:[\s_\-]+(?:soundloadmate\.com|klickaud|y2mate(?:\.com)?|spotdown(?:\.org)?|savetube(?:\.me)?|mp3juices?)|soundloadmate\.com|klickaud)",
+    re.IGNORECASE,
+)
+_LEADING_TRACK_RE = re.compile(r"^\s*\d{1,3}\s*(?:[\.\)\-_]+|\s+-\s+)\s*")
+_MULTI_ARTIST_SEP_RE = re.compile(r",\s*|\s+(?:&|x)\s+", re.IGNORECASE)
 
 
 def _frac_to_seconds(raw, width):
@@ -369,6 +395,438 @@ def write_lyric_sidecars(packed, dest_dir, stem="lyrics"):
         "lines": packed.get("lines") or [],
         "words": packed.get("words") or [],
     }
+    for meta_key in ("source", "artist_name", "track_name", "ground_truth_aligned"):
+        if packed.get(meta_key) is not None:
+            payload[meta_key] = packed.get(meta_key)
     json_path = folder / f"{stem}.json"
     json_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
     return json_path
+
+
+def _strip_audio_extension(raw: str) -> str:
+    text = str(raw or "").strip()
+    if "\\" in text or "/" in text:
+        text = text.replace("\\", "/").rsplit("/", 1)[-1]
+    low = text.lower()
+    for ext in _AUDIO_EXTS:
+        if low.endswith(ext):
+            return text[: -len(ext)]
+    return text
+
+
+def clean_song_query(filename_or_title: str) -> dict:
+    """Strip downloader/tag noise and split into ``{artist, title, query}``."""
+    raw = _strip_audio_extension(filename_or_title)
+    saw_soundloadmate = bool(re.search(r"soundloadmate\.com", raw, flags=re.IGNORECASE))
+
+    cleaned = _DOWNLOADER_NOISE_RE.sub("", raw)
+    # Strip trailing downloader numeric suffix like Power_4 before space normalization
+    cleaned = re.sub(r"_\d+$", "", cleaned)
+    cleaned = _TAG_NOISE_RE.sub("", cleaned)
+    # Remove any leftover empty parens/brackets
+    cleaned = re.sub(r"[\(\[]\s*[\)\]]", "", cleaned)
+    cleaned = cleaned.replace("_", " ")
+    cleaned = _LEADING_TRACK_RE.sub("", cleaned)
+    cleaned = re.sub(r"\s{2,}", " ", cleaned).strip(" -_\t")
+
+    artist = ""
+    title = cleaned
+    parts = [p.strip(" -_\t") for p in re.split(r"\s+-\s+", cleaned) if p.strip(" -_\t")]
+    if len(parts) >= 2:
+        left = _FEAT_INLINE_RE.sub("", parts[0]).strip()
+        right = _FEAT_INLINE_RE.sub("", " - ".join(parts[1:])).strip()
+        left_multi = bool(_MULTI_ARTIST_SEP_RE.search(left))
+        right_multi = bool(_MULTI_ARTIST_SEP_RE.search(right))
+        # SoundLoadMate filenames follow "Title - Artist1, Artist2 - SoundLoadMate.com"
+        if (right_multi and not left_multi) or (saw_soundloadmate and not left_multi):
+            title, artist = left, right
+        else:
+            artist, title = left, right
+    else:
+        title = _FEAT_INLINE_RE.sub("", cleaned).strip()
+        # Clean trailing standalone track numbers after downloader removal (e.g. "Power 4")
+        if re.search(r"_KLICKAUD", raw, flags=re.IGNORECASE):
+            title = re.sub(r"\s+\d+$", "", title).strip()
+
+    title = re.sub(r"\s{2,}", " ", title).strip(" -_\t")
+    artist = re.sub(r"\s{2,}", " ", artist).strip(" -_\t")
+    primary_artist = artist.split(",")[0].strip() if artist else ""
+    query = f"{primary_artist} {title}".strip() if primary_artist else title
+    return {
+        "artist": artist,
+        "title": title,
+        "query": query,
+    }
+
+
+def _http_get_json(url: str, timeout: float = 6.0):
+    req = urllib.request.Request(url, headers={"User-Agent": _USER_AGENT, "Accept": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=float(timeout)) as resp:
+            if getattr(resp, "status", 200) >= 400:
+                return None
+            return json.loads(resp.read().decode("utf-8", errors="replace"))
+    except (OSError, ValueError, urllib.error.URLError, urllib.error.HTTPError, json.JSONDecodeError):
+        return None
+
+
+def _token_set(text: str) -> set[str]:
+    return {tok for tok in _TOKEN_NORM.sub(" ", str(text or "").lower()).split() if tok}
+
+
+def _score_lrclib_candidate(item: dict, artist: str, title: str, duration_s: float | None = None) -> float:
+    synced = bool(str(item.get("syncedLyrics") or "").strip())
+    plain = bool(str(item.get("plainLyrics") or "").strip())
+    if not synced and not plain:
+        return -1e9
+    score = 100.0 if synced else 40.0
+    cand_title = _token_set(item.get("trackName") or item.get("name") or "")
+    cand_artist = _token_set(item.get("artistName") or "")
+    want_title = _token_set(title)
+    want_artist = _token_set(artist)
+    if want_title and cand_title:
+        overlap = len(want_title & cand_title) / float(len(want_title))
+        score += 35.0 * overlap
+        if want_title == cand_title:
+            score += 12.0
+    if want_artist and cand_artist:
+        overlap = len(want_artist & cand_artist) / float(len(want_artist))
+        score += 25.0 * overlap
+    if duration_s is not None and item.get("duration") is not None:
+        try:
+            diff = abs(float(item["duration"]) - float(duration_s))
+            if diff <= 3.0:
+                score += 25.0
+            elif diff <= 8.0:
+                score += 15.0
+            elif diff <= 15.0:
+                score += 5.0
+            elif diff > 45.0:
+                score -= 20.0
+        except (TypeError, ValueError):
+            pass
+    return score
+
+
+def _pack_lrclib_hit(item: dict) -> dict | None:
+    if not isinstance(item, dict):
+        return None
+    synced = str(item.get("syncedLyrics") or "").strip() or None
+    plain = str(item.get("plainLyrics") or "").strip() or None
+    if not synced and not plain:
+        return None
+    return {
+        "source": "lrclib_synced" if synced else "lrclib_plain",
+        "synced_lrc": synced,
+        "plain_lyrics": plain,
+        "track_name": str(item.get("trackName") or item.get("name") or "").strip(),
+        "artist_name": str(item.get("artistName") or "").strip(),
+    }
+
+
+def fetch_web_lyrics(
+    artist: str,
+    title: str,
+    duration_s: float | None = None,
+    timeout: float = 6.0,
+) -> dict | None:
+    """Fetch synced or plain ground-truth lyrics from LRCLIB, falling back to lyrics.ovh.
+
+    Gracefully returns ``None`` on HTTP errors, timeouts, or offline environments.
+    """
+    artist_clean = str(artist or "").strip()
+    title_clean = str(title or "").strip()
+    if not title_clean and not artist_clean:
+        return None
+
+    artist_variants = []
+    if artist_clean:
+        artist_variants.append(artist_clean)
+        primary = artist_clean.split(",")[0].strip()
+        if primary and primary != artist_clean:
+            artist_variants.append(primary)
+
+    # Step 1a: LRCLIB exact /api/get
+    if title_clean and artist_variants:
+        for art in artist_variants:
+            params = {"artist_name": art, "track_name": title_clean}
+            if duration_s is not None:
+                try:
+                    params["duration"] = str(int(round(float(duration_s))))
+                except (TypeError, ValueError):
+                    pass
+            url = "https://lrclib.net/api/get?" + urllib.parse.urlencode(params)
+            data = _http_get_json(url, timeout=timeout)
+            hit = _pack_lrclib_hit(data) if isinstance(data, dict) else None
+            if hit is not None:
+                return hit
+
+    # Step 1b: LRCLIB /api/search
+    queries = []
+    if artist_variants and title_clean:
+        queries.append(f"{artist_variants[-1]} {title_clean}")
+    if title_clean:
+        queries.append(title_clean)
+    best_item = None
+    best_score = -1e9
+    for q in queries:
+        url = "https://lrclib.net/api/search?" + urllib.parse.urlencode({"q": q})
+        items = _http_get_json(url, timeout=timeout)
+        if not isinstance(items, list):
+            continue
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            sc = _score_lrclib_candidate(item, artist_clean, title_clean, duration_s=duration_s)
+            if sc > best_score:
+                best_score = sc
+                best_item = item
+        if best_item is not None and str(best_item.get("syncedLyrics") or "").strip():
+            break
+    if best_item is not None and best_score >= 0.0:
+        hit = _pack_lrclib_hit(best_item)
+        if hit is not None:
+            return hit
+
+    # Step 2: lyrics.ovh fallback (plain ground-truth lyrics)
+    if title_clean and artist_variants:
+        for art in artist_variants:
+            q_art = urllib.parse.quote(art, safe="")
+            q_title = urllib.parse.quote(title_clean, safe="")
+            url = f"https://api.lyrics.ovh/v1/{q_art}/{q_title}"
+            data = _http_get_json(url, timeout=timeout)
+            if isinstance(data, dict):
+                text = str(data.get("lyrics") or "").strip()
+                if text:
+                    return {
+                        "source": "lyrics_ovh",
+                        "synced_lrc": None,
+                        "plain_lyrics": text,
+                        "track_name": title_clean,
+                        "artist_name": art,
+                    }
+    return None
+
+
+def _norm_tok(word: str) -> str:
+    return _TOKEN_NORM.sub("", str(word or "").lower()).strip("'")
+
+
+def _split_gt_tokens(ground_truth_text: str) -> list[str]:
+    out = []
+    for raw_line in str(ground_truth_text or "").replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        line = raw_line.strip()
+        if not line:
+            continue
+        # Skip section tags like [Chorus], [Verse 1]
+        if re.fullmatch(r"\[[^\]]+\]", line):
+            continue
+        for tok in _WORD_SPLIT.findall(line):
+            cleaned = tok.strip()
+            if cleaned and _norm_tok(cleaned):
+                out.append(cleaned)
+    return out
+
+
+def align_ground_truth_words(whisper_packed: dict, ground_truth_text: str) -> dict:
+    """Align Whisper word timestamps onto exact artist ground-truth words (pure stdlib).
+
+    Preserves Whisper's timing while fixing misheard tokens via SequenceMatcher alignment.
+    """
+    if not isinstance(whisper_packed, dict):
+        return whisper_packed
+    w_words = [w for w in (whisper_packed.get("words") or []) if isinstance(w, dict) and str(w.get("word") or "").strip()]
+    gt_words = _split_gt_tokens(ground_truth_text)
+    if not w_words or not gt_words:
+        return dict(whisper_packed)
+
+    w_norm = [_norm_tok(w["word"]) for w in w_words]
+    gt_norm = [_norm_tok(tok) for tok in gt_words]
+    matcher = difflib.SequenceMatcher(a=w_norm, b=gt_norm, autojunk=False)
+
+    aligned_words: list[dict] = []
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        if tag == "equal":
+            for wi, gi in zip(range(i1, i2), range(j1, j2)):
+                aligned_words.append({
+                    "start": round(float(w_words[wi]["start"]), 3),
+                    "end": round(max(float(w_words[wi]["end"]), float(w_words[wi]["start"]) + 0.04), 3),
+                    "word": gt_words[gi],
+                })
+        elif tag == "replace":
+            n_w = i2 - i1
+            n_g = j2 - j1
+            if n_w == n_g:
+                for wi, gi in zip(range(i1, i2), range(j1, j2)):
+                    aligned_words.append({
+                        "start": round(float(w_words[wi]["start"]), 3),
+                        "end": round(max(float(w_words[wi]["end"]), float(w_words[wi]["start"]) + 0.04), 3),
+                        "word": gt_words[gi],
+                    })
+            else:
+                t0 = float(w_words[i1]["start"])
+                t1 = max(t0 + 0.06 * n_g, float(w_words[i2 - 1]["end"]))
+                step = (t1 - t0) / float(max(1, n_g))
+                for k, gi in enumerate(range(j1, j2)):
+                    ws = t0 + k * step
+                    we = t0 + (k + 1) * step
+                    aligned_words.append({
+                        "start": round(ws, 3),
+                        "end": round(max(we, ws + 0.04), 3),
+                        "word": gt_words[gi],
+                    })
+        elif tag == "insert":
+            n_g = j2 - j1
+            if i1 > 0 and i1 < len(w_words):
+                t0 = float(w_words[i1 - 1]["end"])
+                t1 = float(w_words[i1]["start"])
+                if t1 <= t0 + 0.02:
+                    t1 = t0 + 0.08 * n_g
+            elif i1 == 0:
+                t1 = float(w_words[0]["start"])
+                t0 = max(0.0, t1 - 0.12 * n_g)
+                if t1 <= t0:
+                    t1 = t0 + 0.08 * n_g
+            else:
+                t0 = float(w_words[-1]["end"])
+                t1 = t0 + 0.12 * n_g
+            step = (t1 - t0) / float(max(1, n_g))
+            for k, gi in enumerate(range(j1, j2)):
+                ws = t0 + k * step
+                we = t0 + (k + 1) * step
+                aligned_words.append({
+                    "start": round(ws, 3),
+                    "end": round(max(we, ws + 0.04), 3),
+                    "word": gt_words[gi],
+                })
+        elif tag == "delete":
+            # Drop stray Whisper tokens inside matched spans when replacing with ground truth
+            continue
+
+    if not aligned_words:
+        return dict(whisper_packed)
+
+    # Ensure strictly non-decreasing starts
+    prev_s = 0.0
+    for item in aligned_words:
+        if item["start"] < prev_s:
+            item["start"] = round(prev_s, 3)
+        if item["end"] <= item["start"]:
+            item["end"] = round(item["start"] + 0.04, 3)
+        prev_s = item["start"]
+
+    packed = _pack(whisper_packed.get("format") or "whisper", _lines_from_words(aligned_words), words=aligned_words)
+    packed["ground_truth_aligned"] = True
+    if whisper_packed.get("language"):
+        packed["language"] = whisper_packed["language"]
+    if whisper_packed.get("source"):
+        packed["source"] = whisper_packed["source"]
+    return packed
+
+
+def _smooth_synced_lrc(packed: dict) -> dict:
+    """Clamp synced LRC line durations smoothly for clean word/line timing."""
+    lines = []
+    raw_lines = [ln for ln in (packed.get("lines") or []) if isinstance(ln, dict) and str(ln.get("text") or "").strip()]
+    for i, ln in enumerate(raw_lines):
+        start = float(ln.get("start") or 0.0)
+        end = float(ln.get("end") or (start + 2.4))
+        max_span = 5.5
+        if i + 1 < len(raw_lines):
+            next_start = float(raw_lines[i + 1].get("start") or end)
+            end = min(end, max(start + 0.25, next_start - 0.02))
+        end = min(end, start + max_span)
+        end = max(end, start + 0.25)
+        text = str(ln.get("text") or "").strip()
+        words = ln.get("words") or []
+        if not words or abs((float(words[-1].get("end") or end)) - end) > 0.25:
+            words = _words_from_text(text, start, end)
+        lines.append({
+            "start": round(start, 3),
+            "end": round(end, 3),
+            "text": text,
+            "words": words,
+        })
+    return _pack(packed.get("format") or "lrc", lines)
+
+
+def resolve_lyrics(
+    work=None,
+    explicit_path=None,
+    song_path=None,
+    duration_s: float | None = None,
+    allow_web: bool = True,
+    timeout: float = 6.0,
+    aligner=None,
+) -> dict | None:
+    """Resolve lyrics with strict priority: explicit file > work cache > song sidecar > web.
+
+    When web returns synced LRC, caches JSON sidecar in ``work``.
+    When web returns plain ground-truth lyrics, passes ``ground_truth_text`` to ``aligner``
+    (or returns a payload carrying ``ground_truth_text`` for offline Whisper alignment).
+    """
+    if explicit_path:
+        p = Path(explicit_path)
+        if p.is_file():
+            return parse_lyrics(p)
+
+    cached = load_lyrics_from_work(work)
+    if cached is not None:
+        return cached
+
+    if song_path:
+        sp = Path(song_path)
+        for ext in (".json", ".lrc", ".srt"):
+            cand = sp.with_suffix(ext)
+            if cand.is_file():
+                try:
+                    return parse_lyrics(cand)
+                except (OSError, ValueError, json.JSONDecodeError):
+                    continue
+
+    if not allow_web or not song_path:
+        return None
+
+    info = clean_song_query(str(song_path))
+    web = fetch_web_lyrics(info["artist"], info["title"], duration_s=duration_s, timeout=timeout)
+    if not web:
+        return None
+
+    if web.get("synced_lrc"):
+        packed = _smooth_synced_lrc(parse_lrc(web["synced_lrc"]))
+        packed["format"] = "lrclib_synced"
+        packed["source"] = web.get("source") or "lrclib_synced"
+        packed["artist_name"] = web.get("artist_name") or info["artist"]
+        packed["track_name"] = web.get("track_name") or info["title"]
+        if work:
+            write_lyric_sidecars(packed, work, stem="lyrics")
+        return packed
+
+    plain = str(web.get("plain_lyrics") or "").strip()
+    if plain:
+        gt_path = None
+        if work:
+            folder = Path(work)
+            folder.mkdir(parents=True, exist_ok=True)
+            gt_path = folder / "ground_truth.txt"
+            gt_path.write_text(plain + "\n", encoding="utf-8")
+        if aligner is not None:
+            aligned = aligner(song_path, plain, work)
+            if isinstance(aligned, dict):
+                aligned.setdefault("source", web.get("source") or "plain_ground_truth")
+                aligned.setdefault("artist_name", web.get("artist_name") or info["artist"])
+                aligned.setdefault("track_name", web.get("track_name") or info["title"])
+                if work and aligned.get("words"):
+                    write_lyric_sidecars(aligned, work, stem="lyrics")
+                return aligned
+        return {
+            "format": "plain_ground_truth",
+            "source": web.get("source") or "plain_ground_truth",
+            "ground_truth_text": plain,
+            "ground_truth_path": str(gt_path) if gt_path else None,
+            "artist_name": web.get("artist_name") or info["artist"],
+            "track_name": web.get("track_name") or info["title"],
+            "lines": [],
+            "words": [],
+        }
+    return None

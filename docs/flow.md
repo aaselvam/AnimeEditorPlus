@@ -64,6 +64,15 @@ Previously this search took 9.3 seconds on the warm yutapon preview; after index
 
 `_fit` converts the chosen excerpts into timeline shots whose starts and ends land on frames. The last shot is stretched or trimmed so the cut ends on the requested duration.
 
+## Flow V3 (`src/editor/flow_v3.py`, `src/editor/choreographer.py`, `src/editor/shot_schema.py`)
+
+When `library/shots_v3/` is present, `director.direct()` uses **Hierarchical Choreography + Dynamic 8 fps Frame-Stream Hunting** instead of rigid pre-cut sub-clips:
+
+- **Cut-only `ShotGraph V3` (`index_shots_v3.py`):** 172 indexed clips -> `5,616` shots, `29,229` frames, `3,175` `impact_bridges`, `90.4%` active duration recovered (`3,654.9s` vs `3.35%` old).
+- **Act Blueprint (`choreographer.py`):** exact 24 fps quantized pacing waves (`SETUP_TENSION`, `RISER_ACCEL`, `BREATH_GATE`, `DROP_FLURRY`, `HERO_RIDEOUT`, single finale `MOTIF_CALLBACK`), distinct-parent Motif-Chain mining, and Gumbel+DPP portfolio diversity.
+- **3-Stage Dynamic `[t_in, t_out]` Hunter (`flow_v3.py`):** stride-4 inverted bucket recall (`identity` + `hflip` only; `vflip`/`rot180` hard-banned), `±3` `0.125s` fine boundary sliding clamped to `[in_t, out_t]`, analytical micro-reframe (`1.0–1.22×`), white-paper genga & empty-bg filtering, luma/world stickiness, and drop/impact-only `impact_portal` typing.
+- **Unified Physics:** full `velocity.py` splines coupled across `dry_flow` `"cut"` joins (`target=2.6`), pre-decimation 48 fps `format=gbrp,tmix` shutter blur, `BORDER_REFLECT_101` cubic-bezier bridges (`motion_compositor.py`), and `judge.verify_join_strips()`.
+
 ## CLIP switch
 
 `USE_CLIP` defaults to `"auto"` (loads cached CLIP vectors when available). `preview_flow.py` can override it from the chosen mode.

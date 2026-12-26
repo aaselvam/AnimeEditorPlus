@@ -17,7 +17,7 @@ from . import limits, media, paths
 
 DEFAULT_MODEL = "realesr-animevideov3"
 DEFAULT_CACHE_MAX_BYTES = 2 * 1024 ** 3  # 2 GB bounded LRU cache
-MAX_SOURCE_SECONDS = 5.0
+MAX_SOURCE_SECONDS = 6.5
 MIN_FREE_DISK_BYTES = 1536 * 1024 ** 2
 _STDERR_CAP = 64 * 1024
 

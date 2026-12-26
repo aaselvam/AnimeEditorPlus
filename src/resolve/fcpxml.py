@@ -56,6 +56,9 @@ def export_fcpxml(
     risers=None,
     sfx_transitions: Path | str | None = None,
     sfx_impacts: Path | str | None = None,
+    sfx_voicelines: Path | str | None = None,
+    voicelines_wav: Path | str | None = None,
+    sfx_stems: dict | None = None,
     titles: list[dict] | None = None,
     width: int = 1920,
     height: int = 1080,
@@ -115,8 +118,10 @@ def export_fcpxml(
     )
     ET.SubElement(m_asset, "media-rep", kind="original-media", src=_file_uri(music_p))
 
+    stems = sfx_stems if isinstance(sfx_stems, dict) else {}
     trans_aid = None
-    trans_p = Path(sfx_transitions) if sfx_transitions else None
+    trans_src = sfx_transitions or stems.get("transitions")
+    trans_p = Path(trans_src) if trans_src else None
     if trans_p is not None and trans_p.is_file():
         trans_aid = f"r{next_id}"
         next_id += 1
@@ -129,7 +134,8 @@ def export_fcpxml(
         ET.SubElement(t_asset, "media-rep", kind="original-media", src=_file_uri(trans_p))
 
     impacts_aid = None
-    imp_p = Path(sfx_impacts) if sfx_impacts else None
+    imp_src = sfx_impacts or stems.get("impacts")
+    imp_p = Path(imp_src) if imp_src else None
     if imp_p is not None and imp_p.is_file():
         impacts_aid = f"r{next_id}"
         next_id += 1
@@ -140,6 +146,20 @@ def export_fcpxml(
             audioSources="1", audioChannels="2", audioRate="48000",
         )
         ET.SubElement(i_asset, "media-rep", kind="original-media", src=_file_uri(imp_p))
+
+    voice_aid = None
+    voice_src = sfx_voicelines or voicelines_wav or stems.get("voicelines")
+    voice_p = Path(voice_src) if voice_src else None
+    if voice_p is not None and voice_p.is_file():
+        voice_aid = f"r{next_id}"
+        next_id += 1
+        v_asset = ET.SubElement(
+            resources, "asset",
+            id=voice_aid, name=voice_p.name, src=_file_uri(voice_p),
+            start="0s", duration=total_str, hasVideo="0", hasAudio="1",
+            audioSources="1", audioChannels="2", audioRate="48000",
+        )
+        ET.SubElement(v_asset, "media-rep", kind="original-media", src=_file_uri(voice_p))
 
     library = ET.SubElement(root, "library")
     event = ET.SubElement(library, "event", name=str(name or "AnimeEditorPlus"))
@@ -201,6 +221,12 @@ def export_fcpxml(
                     clip_el, "asset-clip",
                     ref=impacts_aid, lane="-3", offset="0s", name=imp_p.stem,
                     start="0s", duration=total_str, audioRole="effects",
+                )
+            if voice_aid is not None and voice_p is not None:
+                ET.SubElement(
+                    clip_el, "asset-clip",
+                    ref=voice_aid, lane="-4", offset="0s", name=voice_p.stem,
+                    start="0s", duration=total_str, audioRole="dialogue",
                 )
         cursor += s_frames
 

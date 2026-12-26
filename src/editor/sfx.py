@@ -87,6 +87,22 @@ _MODE_MIX_DB = {
 _CUE_CACHE = OrderedDict()
 _CUE_CACHE_MAX = 32
 _TAIL_FADE_S = 0.010
+_ROUND_ROBIN_STATE = {}
+_KIND_TO_BANK_CATEGORY = {
+    "whoosh_left": "air_whoosh_bright",
+    "whoosh_right": "air_whoosh_bright",
+    "whoosh_up": "air_whoosh_bright",
+    "whoosh_down": "air_whoosh_bright",
+    "whoosh_zoom": "air_whoosh_bright",
+    "impact_sub": "sub_drop",
+    "impact_punch": "body_hit",
+    "riser_sweep": "riser",
+    "sfx_glitch": "glitch",
+    "sword_clang": "blade_clang",
+    "fist_impact": "body_hit",
+    "fire_whoosh": "weapon_whip_dark",
+    "energy_charge": "shimmer_spark",
+}
 
 
 def normalize_sfx_mode(value):
@@ -657,7 +673,31 @@ def _pack_candidates(sfx_dir, kind):
         matched = [p for p in ufiles if any(kw in p.stem.lower() for kw in kws)]
         if matched:
             return matched
+    # Fall back to the indexed local SFX bank when no explicit custom pack folder overrides it.
+    if sfx_dir is None:
+        try:
+            from . import foley_graph
+            bank = foley_graph.load_sfx_bank()
+            cat = _KIND_TO_BANK_CATEGORY.get(kind)
+            if bank.get("available") and cat:
+                entries = bank.get("categories", {}).get(cat) or []
+                paths_out = [Path(e["path"]) for e in entries if e.get("path") and Path(e["path"]).is_file()]
+                if paths_out:
+                    return paths_out
+        except Exception:
+            pass
     return []
+
+
+def _pick_round_robin(candidates, key):
+    """Rotate deterministically through candidate WAV paths without sticking on [0]."""
+    if not candidates:
+        return None
+    if len(candidates) == 1:
+        return candidates[0]
+    idx = _ROUND_ROBIN_STATE.get(key, 0) % len(candidates)
+    _ROUND_ROBIN_STATE[key] = (idx + 1) % len(candidates)
+    return candidates[idx]
 
 
 def _max_cue_seconds(kind):
@@ -710,11 +750,11 @@ def _user_max_seconds(kind, duration=None):
 
 
 def load_or_synth(kind, sfx_dir=None, duration=None, seed=1, pitch_ratio=1.0):
-    """Prefer a user pack WAV when present; otherwise synthesize the cue (optional pitch_ratio)."""
+    """Prefer a user pack or indexed bank WAV (round-robin); otherwise synthesize the cue."""
     dur_key = None if duration is None else round(float(duration), 3)
     pitch_key = round(_clamp(float(pitch_ratio or 1.0), 0.75, 1.35), 3)
     candidates = _pack_candidates(sfx_dir, kind)
-    user_path = candidates[0] if candidates else None
+    user_path = _pick_round_robin(candidates, (str(sfx_dir or ""), str(kind)))
     if user_path is not None:
         cache_key = ("user", str(kind), str(user_path), _pack_mtime_ns(user_path), dur_key, pitch_key)
     else:
@@ -1190,32 +1230,45 @@ def render_audio_stems(events, dest_dir, duration, sfx_dir=None):
         idx += 1
         _mix_cue(i_l, i_r, cue_l, cue_r, ev.get("t") or 0.0, ev.get("gain") or 1.0)
 
-    _write_wav(trans_path, t_l, t_r)
-    _write_wav(impact_path, i_l, i_r)
+    _write_stem_soft_limited(trans_path, t_l, t_r)
+    _write_stem_soft_limited(impact_path, i_l, i_r)
     return {"transitions": trans_path, "impacts": impact_path, "mode": mode}
 
 
 def _eq_volume_expr(windows, wet):
-    """Build a frame-eval volume expression for dry (wet=False) or muffled (wet=True)."""
+    """Build a smooth click-free volume expression for dry (wet=False) or muffled (wet=True).
+
+    Uses an 80 ms fade-in into the muffled band and a 65 ms linear crossfade release
+    across ``[drop - 0.015 .. drop + 0.050]`` so dry + wet always sum to 1.0 with
+    zero step discontinuities.
+    """
     if not windows:
         return "1" if not wet else "0"
-    fade = 0.08
+    fade_in = 0.08
+    rel_pre = 0.015
+    rel_post = 0.050
     parts = []
     for win in windows:
         start = float(win["start"])
         drop = float(win.get("drop", win.get("end", start)))
-        fade_end = min(drop, start + fade)
+        fade_end = min(max(start + 0.005, drop - rel_pre), start + fade_in)
+        rel_start = max(fade_end, drop - rel_pre)
+        rel_end = drop + rel_post
+        rel_span = max(0.001, rel_end - rel_start)
+        in_span = max(0.001, fade_end - start)
         if wet:
             parts.append(
                 f"if(lt(t,{start:.4f}),0,"
-                f"if(lt(t,{fade_end:.4f}),(t-{start:.4f})/{max(0.001, fade_end - start):.4f},"
-                f"if(lt(t,{drop:.4f}),1,0)))"
+                f"if(lt(t,{fade_end:.4f}),(t-{start:.4f})/{in_span:.4f},"
+                f"if(lt(t,{rel_start:.4f}),1,"
+                f"if(lt(t,{rel_end:.4f}),({rel_end:.4f}-t)/{rel_span:.4f},0))))"
             )
         else:
             parts.append(
                 f"if(lt(t,{start:.4f}),1,"
-                f"if(lt(t,{fade_end:.4f}),({fade_end:.4f}-t)/{max(0.001, fade_end - start):.4f},"
-                f"if(lt(t,{drop:.4f}),0,1)))"
+                f"if(lt(t,{fade_end:.4f}),({fade_end:.4f}-t)/{in_span:.4f},"
+                f"if(lt(t,{rel_start:.4f}),0,"
+                f"if(lt(t,{rel_end:.4f}),(t-{rel_start:.4f})/{rel_span:.4f},1))))"
             )
     expr = parts[0]
     for extra in parts[1:]:
@@ -1226,11 +1279,354 @@ def _eq_volume_expr(windows, wet):
     return expr
 
 
-def build_music_eq_filter(eq_windows, duration=None):
+def _soft_limit_stereo(left, right, knee=0.82, ceiling=0.94):
+    """Smooth zero-click tanh soft-knee limiter preventing hard PCM clipping."""
+    head = max(1e-4, float(ceiling) - float(knee))
+    for buf in (left, right):
+        for i in range(len(buf)):
+            x = buf[i]
+            ax = abs(x)
+            if ax > knee:
+                mag = knee + head * math.tanh((ax - knee) / head)
+                buf[i] = mag if x >= 0.0 else -mag
+
+
+def _write_stem_soft_limited(path, left, right):
+    _soft_limit_stereo(left, right, knee=0.82, ceiling=0.94)
+    _write_wav(path, left, right)
+
+
+def _apply_hpf_channel(samples, cutoff_hz):
+    cutoff = _clamp(float(cutoff_hz), 20.0, SAMPLE_RATE * 0.45)
+    alpha = 1.0 - math.exp(-2.0 * math.pi * cutoff / SAMPLE_RATE)
+    lp = 0.0
+    out = [0.0] * len(samples)
+    for i, x in enumerate(samples):
+        lp += alpha * (x - lp)
+        out[i] = x - lp
+    return out
+
+
+def _apply_lpf_channel(samples, cutoff_hz):
+    cutoff = _clamp(float(cutoff_hz), 20.0, SAMPLE_RATE * 0.45)
+    alpha = 1.0 - math.exp(-2.0 * math.pi * cutoff / SAMPLE_RATE)
+    lp = 0.0
+    out = [0.0] * len(samples)
+    for i, x in enumerate(samples):
+        lp += alpha * (x - lp)
+        out[i] = lp
+    return out
+
+
+def _fade_head(left, right, fade_s=0.010):
+    n = min(len(left), len(right))
+    if n <= 1:
+        return left, right
+    fade_n = min(n, max(1, int(round(float(fade_s) * SAMPLE_RATE))))
+    for i in range(fade_n):
+        gain = i / max(1, fade_n - 1)
+        left[i] *= gain
+        right[i] *= gain
+    return left, right
+
+
+def _apply_constant_pan(left, right, pan=0.0):
+    p = _clamp(float(pan or 0.0), -1.0, 1.0)
+    if abs(p) < 0.01:
+        return left, right
+    lg, rg = _pan_gains(p)
+    scale = 1.414
+    n = min(len(left), len(right))
+    return [left[i] * lg * scale for i in range(n)], [right[i] * rg * scale for i in range(n)]
+
+
+def _load_bank_wav_cached(path):
+    p = Path(path)
+    key = ("bank_raw", str(p), _pack_mtime_ns(p))
+    cached = _cache_get(key)
+    if cached is not None:
+        return list(cached[0]), list(cached[1])
+    cue = load_wav_stereo(p)
+    _cache_put(key, cue)
+    return list(cue[0]), list(cue[1])
+
+
+def render_foley_stems(foley_graph, duration, out_dir, start=0.0):
+    """Render FoleyGraph multi-layer stems to 48 kHz stereo PCM WAVs.
+
+    Writes ``sfx_transitions.wav`` (A2), ``sfx_impacts.wav`` (A3), and optional
+    ``sfx_voicelines.wav`` (A4, only when voicelines are present).
+    """
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    fg = foley_graph or {}
+    mode = normalize_sfx_mode(fg.get("mode"))
+    duration = max(0.0, float(duration or (fg.get("stats") or {}).get("duration") or 0.0))
+    start_s = float(start or 0.0)
+    trans_path = out_dir / "sfx_transitions.wav"
+    impact_path = out_dir / "sfx_impacts.wav"
+    voice_path = out_dir / "sfx_voicelines.wav"
+    if mode == "off" or duration <= 0.0:
+        trans_path.unlink(missing_ok=True)
+        impact_path.unlink(missing_ok=True)
+        voice_path.unlink(missing_ok=True)
+        return {"transitions": None, "impacts": None, "voicelines": None, "mode": mode}
+
+    n = _n_samples(duration)
+    t_l = [0.0] * n
+    t_r = [0.0] * n
+    i_l = [0.0] * n
+    i_r = [0.0] * n
+
+    for idx, layer in enumerate(fg.get("layers") or ()):
+        if not isinstance(layer, dict):
+            continue
+        stem = str(layer.get("stem") or "A3").upper()
+        buf_l, buf_r = (t_l, t_r) if stem == "A2" else (i_l, i_r)
+        wav_path = layer.get("path")
+        cue = None
+        if wav_path and Path(wav_path).is_file():
+            try:
+                cue = _load_bank_wav_cached(wav_path)
+            except Exception:
+                cue = None
+        if cue is None:
+            fb_kind = str(layer.get("fallback_kind") or "whoosh_zoom")
+            cue_l, cue_r = load_or_synth(fb_kind, sfx_dir=Path("__synth_only__"), seed=17 + (idx % 7))
+            cue = (list(cue_l), list(cue_r))
+
+        cue_l, cue_r = cue
+        pitch = float(layer.get("pitch_ratio") or 1.0)
+        if abs(pitch - 1.0) >= 0.005:
+            cue_l, cue_r = _pitch_shift_stereo(cue_l, cue_r, pitch)
+
+        # Peak-onset alignment: timeline_t = anchor_t + (offset_ms - transient_peak_ms) / 1000.0
+        if "timeline_t" in layer and layer["timeline_t"] is not None:
+            tl_t = float(layer["timeline_t"])
+        else:
+            anchor_t = float(layer.get("anchor_t") or 0.0)
+            offset_ms = float(layer.get("offset_ms") or 0.0)
+            peak_ms = float(layer.get("transient_peak_ms") or 0.0)
+            tl_t = anchor_t + (offset_ms - peak_ms) / 1000.0
+        rel_t = (tl_t - start_s) if (start_s > 0.0 and tl_t >= start_s - 0.5) else tl_t
+
+        # Trim pre-peak head if placement begins before window start, with 10ms fade-in
+        if rel_t < 0.0:
+            skip_n = int(round(-rel_t * SAMPLE_RATE))
+            if skip_n >= len(cue_l) - 8:
+                continue
+            cue_l = cue_l[skip_n:]
+            cue_r = cue_r[skip_n:]
+            _fade_head(cue_l, cue_r, fade_s=0.010)
+            rel_t = 0.0
+        if rel_t >= duration:
+            continue
+
+        # Optional hard cutoff (e.g. riser cut -12ms before breath gate)
+        cutoff_at = layer.get("cutoff_at")
+        fade_out_s = max(0.004, float(layer.get("fade_out_ms") or 10.0) / 1000.0)
+        if cutoff_at is not None:
+            cut_val = float(cutoff_at)
+            cut_rel = (cut_val - start_s) if (start_s > 0.0 and cut_val >= start_s - 0.5) else cut_val
+            max_by_cut = cut_rel - rel_t
+            if max_by_cut <= 0.004:
+                continue
+            keep_n = min(len(cue_l), max(4, int(round(max_by_cut * SAMPLE_RATE))))
+            if keep_n < len(cue_l):
+                cue_l = cue_l[:keep_n]
+                cue_r = cue_r[:keep_n]
+                _fade_tail(cue_l, cue_r, SAMPLE_RATE, fade_s=fade_out_s)
+
+        # Optional max duration trim (e.g. 140ms body trim during flurry barrages)
+        max_dur_ms = layer.get("max_dur_ms")
+        if max_dur_ms is not None and float(max_dur_ms) > 0.0:
+            keep_n = min(len(cue_l), max(8, int(round(float(max_dur_ms) / 1000.0 * SAMPLE_RATE))))
+            if keep_n < len(cue_l):
+                cue_l = cue_l[:keep_n]
+                cue_r = cue_r[:keep_n]
+                _fade_tail(cue_l, cue_r, SAMPLE_RATE, fade_s=min(0.010, fade_out_s))
+
+        # Per-layer EQ (HPF / LPF)
+        hpf_hz = layer.get("hpf_hz")
+        if hpf_hz is not None and float(hpf_hz) > 20.0:
+            cue_l = _apply_hpf_channel(cue_l, float(hpf_hz))
+            cue_r = _apply_hpf_channel(cue_r, float(hpf_hz))
+        lpf_hz = layer.get("lpf_hz")
+        if lpf_hz is not None and float(lpf_hz) > 20.0:
+            cue_l = _apply_lpf_channel(cue_l, float(lpf_hz))
+            cue_r = _apply_lpf_channel(cue_r, float(lpf_hz))
+
+        cue_l, cue_r = _apply_constant_pan(cue_l, cue_r, float(layer.get("pan") or 0.0))
+        gain = _db_to_lin(float(layer.get("gain_db") if layer.get("gain_db") is not None else 0.0))
+        _mix_cue(buf_l, buf_r, cue_l, cue_r, rel_t, gain)
+
+    _write_stem_soft_limited(trans_path, t_l, t_r)
+    _write_stem_soft_limited(impact_path, i_l, i_r)
+
+    # Optional A4 voicelines stem
+    voicelines = [v for v in (fg.get("voicelines") or ()) if isinstance(v, dict) and v.get("path") and Path(v["path"]).is_file()]
+    voice_out = None
+    if voicelines:
+        v_l = [0.0] * n
+        v_r = [0.0] * n
+        for vl in voicelines:
+            try:
+                vl_l, vl_r = _load_bank_wav_cached(vl["path"])
+            except Exception:
+                continue
+            trim_s = max(0.0, float(vl.get("trim_start_s") or 0.0))
+            if trim_s > 0.0:
+                skip_n = int(round(trim_s * SAMPLE_RATE))
+                vl_l, vl_r = vl_l[skip_n:], vl_r[skip_n:]
+                _fade_head(vl_l, vl_r, fade_s=0.008)
+            max_dur_ms = vl.get("max_dur_ms")
+            if max_dur_ms is not None and float(max_dur_ms) > 0.0:
+                keep_n = min(len(vl_l), max(8, int(round(float(max_dur_ms) / 1000.0 * SAMPLE_RATE))))
+                if keep_n < len(vl_l):
+                    vl_l, vl_r = vl_l[:keep_n], vl_r[:keep_n]
+                    _fade_tail(vl_l, vl_r, SAMPLE_RATE, fade_s=0.012)
+            rel_t = float(vl.get("t") or 0.0) - start_s
+            if rel_t < 0.0:
+                skip_n = int(round(-rel_t * SAMPLE_RATE))
+                if skip_n >= len(vl_l) - 8:
+                    continue
+                vl_l, vl_r = vl_l[skip_n:], vl_r[skip_n:]
+                _fade_head(vl_l, vl_r, fade_s=0.008)
+                rel_t = 0.0
+            if rel_t >= duration:
+                continue
+            vl_l, vl_r = _apply_constant_pan(vl_l, vl_r, float(vl.get("pan") or 0.0))
+            v_gain = _db_to_lin(float(vl.get("gain_db") if vl.get("gain_db") is not None else -1.5))
+            _mix_cue(v_l, v_r, vl_l, vl_r, rel_t, v_gain)
+        _write_wav(voice_path, v_l, v_r)
+        voice_out = voice_path
+    else:
+        voice_path.unlink(missing_ok=True)
+
+    return {
+        "transitions": trans_path,
+        "impacts": impact_path,
+        "voicelines": voice_out,
+        "mode": mode,
+        "stats": dict(fg.get("stats") or {}),
+    }
+
+
+def build_sfx_stems(plan, duration, out_dir, drops=None, risers=None, phrases=None,
+                    beats=None, sfx_mode="auto", sfx_dir=None, start=0.0,
+                    sfx_variety=True, voicelines=None, bank=None):
+    """Build and render SFX stems using FoleyGraph when ``_bank/index.json`` exists,
+    falling back cleanly to procedural synthesis if the bank is missing.
+    """
+    mode = normalize_sfx_mode(sfx_mode)
+    if mode == "off" or float(duration or 0.0) <= 0.0:
+        stems = render_audio_stems({"mode": "off", "duration": duration}, out_dir, duration, sfx_dir=sfx_dir)
+        return {
+            **stems,
+            "voicelines": None,
+            "eq_windows": [],
+            "music_dips": [],
+            "foley_graph": None,
+            "source": "off",
+        }
+
+    use_bank = None
+    if sfx_dir is None:
+        try:
+            from . import foley_graph
+            loaded = bank if bank is not None else foley_graph.load_sfx_bank()
+            if loaded.get("available"):
+                use_bank = loaded
+        except Exception:
+            use_bank = None
+    elif bank is not None and bank.get("available"):
+        use_bank = bank
+
+    if use_bank is not None:
+        from . import foley_graph
+        eff_risers = list(risers or ()) or _phrase_risers(phrases)
+        fg = foley_graph.build_foley_graph(
+            plan, beats=beats, drops=drops, risers=eff_risers,
+            mode=mode, bank=use_bank, voicelines=voicelines,
+        )
+        stems = render_foley_stems(fg, duration, out_dir, start=start)
+        return {
+            **stems,
+            "eq_windows": fg.get("eq_windows") or [],
+            "music_dips": fg.get("music_dips") or [],
+            "foley_graph": fg,
+            "source": "foley_graph",
+        }
+
+    events = plan_sfx_events(
+        plan, duration, drops=drops, risers=risers, phrases=phrases,
+        sfx_mode=mode, start=start, sfx_variety=sfx_variety,
+    )
+    stems = render_audio_stems(events, out_dir, duration, sfx_dir=sfx_dir)
+    return {
+        **stems,
+        "voicelines": None,
+        "eq_windows": events.get("eq_windows") or [],
+        "music_dips": [],
+        "foley_graph": None,
+        "source": "procedural",
+    }
+
+
+def _normalize_music_dips(music_dips):
+    """Normalize hit-stop pocket dips to ``(t0, t1, db)`` tuples."""
+    out = []
+    for item in music_dips or ():
+        try:
+            if isinstance(item, dict):
+                t0 = float(item.get("t0", item.get("start")))
+                t1 = float(item.get("t1", item.get("end")))
+                db = float(item.get("db", -12.0))
+            elif isinstance(item, (list, tuple)) and len(item) >= 2:
+                t0 = float(item[0])
+                t1 = float(item[1])
+                db = float(item[2]) if len(item) >= 3 else -12.0
+            else:
+                continue
+        except (TypeError, ValueError):
+            continue
+        if t1 > t0 + 0.005:
+            out.append((t0, t1, db))
+    out.sort(key=lambda d: d[0])
+    return out
+
+
+def _dip_volume_expr(dips):
+    """Build smooth ramped dip expression (40 ms fade-in, 50 ms fade-out; zero clicks)."""
+    if not dips:
+        return None
+    fi = 0.040
+    fo = 0.050
+    parts = []
+    for t0, t1, db in dips:
+        lin = _db_to_lin(min(0.0, float(db)))
+        drop_amt = 1.0 - lin
+        a0 = max(0.0, t0 - fi)
+        a1 = max(a0 + 0.001, t0)
+        b0 = max(a1, t1)
+        b1 = max(b0 + 0.001, t1 + fo)
+        parts.append(
+            f"if(lt(t,{a0:.4f}),1,"
+            f"if(lt(t,{a1:.4f}),1-{drop_amt:.5f}*(t-{a0:.4f})/{a1 - a0:.4f},"
+            f"if(lt(t,{b0:.4f}),{lin:.5f},"
+            f"if(lt(t,{b1:.4f}),{lin:.5f}+{drop_amt:.5f}*(t-{b0:.4f})/{b1 - b0:.4f},1))))"
+        )
+    expr = parts[0]
+    for extra in parts[1:]:
+        expr = f"min({expr},{extra})"
+    return expr
+
+
+def build_music_eq_filter(eq_windows, duration=None, cutoff_hz=650, music_dips=None):
     """Return an FFmpeg filtergraph that muffles music before drops, then snaps open.
 
-    The graph consumes ``[0:a]`` and produces ``[aeq]``. With no windows it is a
-    stereo 48 kHz passthrough.
+    The graph consumes ``[0:a]`` and produces ``[aeq]``. Optional ``music_dips``
+    apply brief hit-stop pocket dips (e.g. 42-85 ms at -12 dB).
     """
     windows = []
     for win in eq_windows or ():
@@ -1243,18 +1639,103 @@ def build_music_eq_filter(eq_windows, duration=None):
             continue
         if drop - start >= 0.45:
             windows.append({"start": start, "end": drop, "drop": drop})
+    dips = _normalize_music_dips(music_dips)
+    dip_expr = _dip_volume_expr(dips)
     fmt = "aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo"
+    hz = int(round(_clamp(float(cutoff_hz or 650), 120.0, 4000.0)))
+    # Sub-millisecond frame chunking (asetnsamples=n=32 -> 0.67 ms at 48 kHz) eliminates
+    # FFmpeg volume:eval=frame 21.3 ms staircase click discontinuities on gain ramps.
+    sub_chunk = "asetnsamples=n=32:p=0"
     if not windows:
+        if dip_expr:
+            return f"[0:a]{fmt},{sub_chunk},volume='{dip_expr}':eval=frame,asetnsamples=n=1024:p=0[aeq]"
         return f"[0:a]{fmt}[aeq]"
     dry_expr = _eq_volume_expr(windows, wet=False)
     wet_expr = _eq_volume_expr(windows, wet=True)
-    return (
-        f"[0:a]{fmt},asplit=2[eqdry][eqsrc];"
-        f"[eqsrc]lowpass=f=650:poles=2[eqwet];"
-        f"[eqdry]volume='{dry_expr}':eval=frame[eqd];"
-        f"[eqwet]volume='{wet_expr}':eval=frame[eqw];"
-        f"[eqd][eqw]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[aeq]"
+    tail = (
+        f",{sub_chunk},volume='{dip_expr}':eval=frame,asetnsamples=n=1024:p=0[aeq]"
+        if dip_expr else "[aeq]"
     )
+    return (
+        f"[0:a]{fmt},{sub_chunk},asplit=2[eqdry][eqsrc];"
+        f"[eqsrc]lowpass=f={hz}:poles=2[eqwet];"
+        f"[eqdry]volume='{dry_expr}':eval=frame,asetnsamples=n=1024:p=0[eqd];"
+        f"[eqwet]volume='{wet_expr}':eval=frame,asetnsamples=n=1024:p=0[eqw];"
+        f"[eqd][eqw]amix=inputs=2:duration=first:dropout_transition=0:normalize=0{tail}"
+    )
+
+
+def _compute_music_norm_gain(music_path, target_rms_db=-11.5, default_gain=0.81283):
+    """Compute gentle per-track RMS gain toward target_rms_db (clamped [0.40, 1.85])."""
+    try:
+        p = Path(music_path)
+        if not p.is_file() or p.suffix.lower() != ".wav":
+            return default_gain
+        left, right = load_wav_stereo(p)
+        n = min(len(left), len(right))
+        if n < 240:
+            return default_gain
+        # Strided RMS across the whole track (pure stdlib, fast)
+        step = max(1, n // 48000)
+        acc = 0.0
+        cnt = 0
+        for i in range(0, n, step):
+            m = 0.5 * (left[i] + right[i])
+            acc += m * m
+            cnt += 1
+        rms = math.sqrt(acc / max(1, cnt))
+        if rms <= 1e-4:
+            return default_gain
+        target_lin = 10.0 ** (float(target_rms_db) / 20.0)
+        return _clamp(target_lin / rms, 0.40, 1.85)
+    except (OSError, ValueError):
+        return default_gain
+
+
+def build_master_mix_filter(eq_windows=None, sfx_mode="auto", duration=None,
+                            has_voicelines=False, music_dips=None, music_gain=None):
+    """Build the spectral dynamic sidechain mix bus FFmpeg filtergraph."""
+    mode = normalize_sfx_mode(sfx_mode)
+    a2_db, a3_db = _MODE_MIX_DB.get(mode, _MODE_MIX_DB["auto"])
+    eq = build_music_eq_filter(eq_windows, duration=duration, cutoff_hz=450, music_dips=music_dips)
+    pad_prefix = "apad=pad_dur=1.0," if (duration is not None and float(duration) > 0) else ""
+    if pad_prefix:
+        eq = eq.replace("[0:a]", f"[0:a]{pad_prefix}", 1)
+    m_gain = float(music_gain) if music_gain is not None else 0.81283
+    fade_chain = ""
+    if duration is not None and float(duration) >= 1.0:
+        d_f = float(duration)
+        fade_chain = f",afade=t=in:st=0:d=0.02,afade=t=out:st={max(0.0, d_f - 0.25):.4f}:d=0.25:curve=qsin"
+    limiter_chain = (
+        f"aresample=192000,alimiter=limit=0.81:attack=1.5:release=50:level=disabled,"
+        f"aresample=48000{fade_chain}[outa]"
+    )
+    parts = [
+        eq,
+        f"[aeq]volume={m_gain:.5f},equalizer=f=2500:width_type=h:width=1200:g=-2.0[mus]",
+        (
+            f"[1:a]{pad_prefix}aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,"
+            f"highpass=f=180,volume={_db_to_lin(a2_db):.5f}[a2]"
+        ),
+        (
+            f"[2:a]{pad_prefix}aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,"
+            f"lowpass=f=6800:poles=1,"
+            f"volume={_db_to_lin(a3_db):.5f},asplit=2[a3][sc]"
+        ),
+        "[mus][sc]sidechaincompress=threshold=0.38:ratio=1.5:attack=22:release=260:makeup=1[m_duck]",
+    ]
+    if has_voicelines:
+        parts.append(f"[3:a]{pad_prefix}aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo[a4]")
+        parts.append(
+            "[m_duck][a2][a3][a4]amix=inputs=4:duration=first:dropout_transition=0:normalize=0,"
+            + limiter_chain
+        )
+    else:
+        parts.append(
+            "[m_duck][a2][a3]amix=inputs=3:duration=first:dropout_transition=0:normalize=0,"
+            + limiter_chain
+        )
+    return ";".join(parts)
 
 
 def _ffmpeg_audio(args, timeout=180):
@@ -1268,14 +1749,16 @@ def _ffmpeg_audio(args, timeout=180):
 
 
 def mix_master_audio(music, dest, transitions=None, impacts=None, eq_windows=None,
-                     sfx_mode="auto", duration=None):
-    """Mix A1 music (+ optional LPF) with A2/A3 stems through amix + alimiter."""
+                     sfx_mode="auto", duration=None, voicelines=None, music_dips=None):
+    """Mix A1 music (+ 450 Hz pre-drop LPF, hit-stop dips, sidechain duck) with A2/A3 (+ optional A4)."""
     music = Path(music)
     dest = Path(dest)
     dest.parent.mkdir(parents=True, exist_ok=True)
     mode = normalize_sfx_mode(sfx_mode)
     trans = Path(transitions) if transitions else None
     hits = Path(impacts) if impacts else None
+    voice = Path(voicelines) if voicelines else None
+    has_voice = bool(voice and voice.is_file())
     use_sfx = mode != "off" and trans and trans.is_file() and hits and hits.is_file()
     duration_args = []
     if duration is not None and float(duration) > 0:
@@ -1288,19 +1771,20 @@ def mix_master_audio(music, dest, transitions=None, impacts=None, eq_windows=Non
         ])
         return dest
 
-    a2_db, a3_db = _MODE_MIX_DB.get(mode, _MODE_MIX_DB["auto"])
-    eq = build_music_eq_filter(eq_windows, duration=duration)
-    graph = (
-        f"{eq};"
-        f"[1:a]aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,"
-        f"volume={_db_to_lin(a2_db):.5f}[a2];"
-        f"[2:a]aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,"
-        f"volume={_db_to_lin(a3_db):.5f}[a3];"
-        f"[aeq][a2][a3]amix=inputs=3:duration=first:dropout_transition=0:normalize=0,"
-        f"alimiter=limit=0.92:attack=5:release=40:level=disabled[outa]"
+    music_gain = _compute_music_norm_gain(music, target_rms_db=-11.5)
+    graph = build_master_mix_filter(
+        eq_windows=eq_windows,
+        sfx_mode=mode,
+        duration=duration,
+        has_voicelines=has_voice,
+        music_dips=music_dips,
+        music_gain=music_gain,
     )
+    inputs = ["-i", str(music), "-i", str(trans), "-i", str(hits)]
+    if has_voice:
+        inputs.extend(["-i", str(voice)])
     _ffmpeg_audio([
-        "-i", str(music), "-i", str(trans), "-i", str(hits),
+        *inputs,
         "-filter_complex", graph, "-map", "[outa]", *duration_args,
         "-ac", "2", "-ar", "48000", "-c:a", "pcm_s16le", str(dest),
     ])

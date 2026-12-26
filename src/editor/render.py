@@ -1,4 +1,5 @@
 """Render a directed plan to a 1080p24 MP4 plus XML, OTIO, and Resolve manifest."""
+import os
 import subprocess
 from pathlib import Path
 
@@ -201,8 +202,8 @@ def _shot_source_window(clip, item, preroll=0, handle=0):
 
 
 def _crop_rect_of(item, clip=None, tracks=None):
-    if isinstance(item, dict) and item.get("crop_rect"):
-        return item.get("crop_rect")
+    if isinstance(item, dict) and (item.get("crop_rect") or item.get("crop_box")):
+        return item.get("crop_rect") or item.get("crop_box")
     if clip is not None:
         card = getattr(clip, "card", None)
         if isinstance(card, dict) and card.get("crop_rect"):
@@ -276,6 +277,7 @@ def render_shot(clips, item, dest, preroll=0, handle=0, blur_in=None, blur_out=N
              *(_INTER_ENC_ARGS if Path(dest).suffix.lower() == paths.INTERMEDIATE_EXT else _ENC_ARGS), str(dest)])
         return clip, slot, lead, spd, source_body
 
+    src_fps_for_filter = float((interp_proxy.get("fps") if use_proxy else None) or getattr(clip, "fps", None) or FPS)
     try:
         vf = shot_filter(
             item.get("effect", "none"), total, blur_in, blur_out, tint_in, tint_out,
@@ -284,6 +286,7 @@ def render_shot(clips, item, dest, preroll=0, handle=0, blur_in=None, blur_out=N
             edge_in=edge_in, edge_out=edge_out,
             normalize=norm_filter, slowmo_blend=not use_proxy, skip_setpts=is_spline,
             slot_frames=slot, preroll_frames=lead, transform=tx, crop_rect=crop_rect,
+            source_fps=src_fps_for_filter,
         )
     except TypeError:
         vf = shot_filter(
@@ -308,10 +311,9 @@ def render_shot(clips, item, dest, preroll=0, handle=0, blur_in=None, blur_out=N
     if not vf.startswith(matrix_filt):
         vf = f"{matrix_filt},{vf}"
 
-    # Only pad with a cloned tail when the slot or outgoing transition handle needs extra frames.
-    if (not active_speed and slot > visible) or handle > 0 or (tx and tx.get("reverse")):
-        pad = max(0.4, (max(0, slot - visible) + handle) / FPS + 0.5)
-        vf += f",tpad=stop_mode=clone:stop_duration={pad:.3f}"
+    # Unconditional safety tail clone so -frames:v total never starves on spline ramps or near-EOF clips.
+    pad = max(0.5, (max(0, slot - visible) + handle) / FPS + 0.5)
+    vf += f",tpad=stop_mode=clone:stop_duration={pad:.3f}"
 
     decode_len = min(2.5, source_len) if (tx and tx.get("reverse")) else source_len
     run(["-ss", f"{input_start:.3f}", "-t", f"{decode_len:.3f}", "-i", str(input_path), "-an",
@@ -683,6 +685,106 @@ def _stitch_timeline(shot_files, cuts, lengths, leads, totals, folder):
     return segments, temps, frame_counts
 
 
+def _hollywood_slot_meta(item, idx, local_drops=()):
+    """Build flow_presets.select_preset metadata dict from a render plan item."""
+    if not isinstance(item, dict):
+        return {}
+    st = float(item.get("start") or 0.0)
+    is_drop = bool(item.get("is_drop")) or any(abs(st - float(d)) <= 0.12 for d in (local_drops or ()))
+    meta = {
+        "idx": idx,
+        "role": str(item.get("role") or ""),
+        "action_class": str(item.get("action_class") or ""),
+        "fb_mag": float(item.get("fb_mag") if item.get("fb_mag") is not None else item.get("motion", 0.014)),
+        "orbit_dir": str(item.get("orbit_dir") or "R2L"),
+        "is_drop": is_drop,
+        "static_reframe_x": float(item.get("static_reframe_x") or 0.0),
+        "static_reframe_y": float(item.get("static_reframe_y") or 0.0),
+        "pose_aligned": bool(item.get("pose_aligned", False)),
+        "manga_invert_first": bool(item.get("manga_invert_first", False)),
+        "cross_dissolve_in_frames": int(item.get("cross_dissolve_in_frames") or 0),
+    }
+    if item.get("preset"):
+        meta["preset"] = str(item["preset"])
+    for key in ("bridge_out", "speed_graph", "shake", "breath"):
+        if item.get(key):
+            meta[key] = item[key]
+    return meta
+
+
+def _apply_hollywood_preset_to_shot(
+    shot_path,
+    expected_frames,
+    preset_cfg,
+    fp_mod,
+    *,
+    in_bridge=None,
+    out_bridge=None,
+    in_is_drop=False,
+    w=1920,
+    h=1080,
+):
+    """Opt-in post-process: strip letterbox + apply flow_presets to a rendered shot clip."""
+    try:
+        import cv2  # noqa: F401
+        import numpy as np
+    except ImportError:
+        return  # Gracefully skip OpenCV/NumPy preset post-processing under pure-stdlib python -B -S.
+
+    tool = ffmpeg()
+    if not tool:
+        raise ValueError("FFmpeg was not found. Put ffmpeg.exe in tools/ or on PATH.")
+    raw = subprocess.check_output(
+        [
+            str(tool), "-nostdin", "-v", "error",
+            "-i", str(shot_path), "-an",
+            "-vf", f"scale={w}:{h},format=bgr24",
+            "-f", "rawvideo", "-pix_fmt", "bgr24", "-",
+        ],
+        timeout=120,
+    )
+    fb = w * h * 3
+    n = len(raw) // fb
+    if n == 0:
+        return
+    src_frames = [
+        np.frombuffer(raw, dtype=np.uint8, count=fb, offset=j * fb).reshape((h, w, 3)).copy()
+        for j in range(n)
+    ]
+    src_frames, _ = fp_mod.auto_crop_letterbox(src_frames, w, h)
+    n_out = max(1, int(expected_frames or n))
+    out_frames = fp_mod.apply_slot_preset(
+        src_frames,
+        n_out,
+        preset_cfg,
+        in_bridge=in_bridge,
+        out_bridge=out_bridge,
+        in_is_drop=in_is_drop,
+    )
+    tmp = Path(shot_path).with_name(f"{Path(shot_path).stem}._hw{paths.INTERMEDIATE_EXT}")
+    enc_args = _INTER_ENC_ARGS if str(shot_path).endswith(paths.INTERMEDIATE_EXT) else _ENC_ARGS
+    cmd = [
+        str(tool), "-nostdin", "-y", "-v", "error",
+        "-f", "rawvideo", "-pix_fmt", "bgr24", "-s", f"{w}x{h}", "-r", str(FPS), "-i", "-",
+        *enc_args,
+        str(tmp),
+    ]
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
+    assert proc.stdin is not None
+    try:
+        for f in out_frames:
+            proc.stdin.write(np.ascontiguousarray(f).tobytes())
+        proc.stdin.close()
+        err = proc.stderr.read() if proc.stderr else b""
+        rc = proc.wait(timeout=180)
+        if rc != 0:
+            raise RuntimeError(f"Hollywood preset re-encode failed rc={rc}: {err.decode('utf-8', 'replace')[:400]}")
+    finally:
+        if proc.stderr:
+            proc.stderr.close()
+    tmp.replace(shot_path)
+
+
 def render(dest, clips, plan, music, duration, title, look=None, keep_shots=False,
            framing="full", phrases=None, drops=None, climax=None,
            fx_intensity="balanced", tracks=None, start=0.0,
@@ -694,7 +796,7 @@ def render(dest, clips, plan, music, duration, title, look=None, keep_shots=Fals
            use_lut_3d=False, motion_compositor_enabled=False, bridged_transitions=True,
            sentence_graph=None, on_screen_lyrics=False, lyric_style="auto",
            lyric_density="drop_only", lyric_font="auto", lyric_composite="auto",
-           sfx_variety=True, export_resolve_baked=True):
+           sfx_variety=True, export_resolve_baked=True, hollywood_presets=True):
     limits.ensure_headroom(starting=True)
     dest = Path(dest)
     parts = dest / "shots"
@@ -758,6 +860,20 @@ def render(dest, clips, plan, music, duration, title, look=None, keep_shots=Fals
     up_cache = Path(upscale_cache_dir) if upscale_cache_dir else (dest.parent / "_upscale_cache")
     framing_key = str(framing or "full").strip().lower() or "full"
     local_drops = finishing.window_drops(drops, start, duration) if drops else []
+    hollywood_cfgs = None
+    _hollywood_fp = None
+    if hollywood_presets:
+        from . import flow_presets as _hollywood_fp  # lazy import: keep render.py stdlib-safe
+
+        hollywood_cfgs = []
+        recent_presets = []
+        for idx_p, item_p in enumerate(plan):
+            nxt_p = plan[idx_p + 1] if idx_p + 1 < len(plan) else None
+            meta_p = _hollywood_slot_meta(item_p, idx_p, local_drops)
+            nxt_meta_p = _hollywood_slot_meta(nxt_p, idx_p + 1, local_drops) if nxt_p else None
+            cfg_p = _hollywood_fp.select_preset(meta_p, next_slot_meta=nxt_meta_p, recent_presets=recent_presets)
+            hollywood_cfgs.append(cfg_p)
+            recent_presets.append(cfg_p["name"])
     intro_on = intro_s is not None and float(intro_s or 0.0) > 0.0
     outro_on = outro_s is not None and float(outro_s or 0.0) > 0.0
     use_adjustment = (
@@ -826,17 +942,25 @@ def render(dest, clips, plan, music, duration, title, look=None, keep_shots=Fals
                 win_start, win_len, _s, _l, _isp, _act, _spd, _sb, _vis = _shot_source_window(
                     raw_clip, item, preroll=preroll[i], handle=tail[i]
                 )
+                subspan = cand.get("subspan")
+                if subspan and len(subspan) == 2:
+                    rife_start, rife_dur = float(subspan[0]), float(subspan[1])
+                else:
+                    rife_start, rife_dur = win_start, win_len
+                intra_cuts = tuple(cuts_map.get(item["excerpt"]["clip"], ())) + tuple(item.get("intra_impacts") or ())
                 clip_s = raw_clip.frames / raw_clip.fps if raw_clip.fps else 0.0
                 up_res = upscale_results.get(i)
                 if up_res and up_res.get("path"):
                     up_clip = up_res["clip"]
                     up_s = up_clip.frames / up_clip.fps if up_clip.fps else win_len
+                    up_rel_start = max(0.0, rife_start - win_start)
                     rife_jobs.append({
                         "shot_idx": i, "clip_path": up_res["path"], "clip_seconds": up_s,
-                        "src_start": 0.0, "src_dur": min(win_len, up_s),
+                        "src_start": up_rel_start, "src_dur": min(rife_dur, max(0.05, up_s - up_rel_start)),
                         "dest_mp4": interp_dir / f"shot-{i:03d}-{cand['factor']}x{paths.INTERMEDIATE_EXT}",
                         "src_fps": raw_clip.fps or FPS, "factor": cand["factor"],
-                        "max_factor": interp_max_factor, "cut_times": (),
+                        "max_factor": interp_max_factor,
+                        "cut_times": tuple(float(t) - win_start for t in (item.get("intra_impacts") or ()) if float(t) >= win_start),
                         "src_height": up_clip.height,
                         "tta": (cand.get("reason") == "apex_slowmo"),
                         "source_id": (f"upscale:{up_res['cache_key']}" if up_res.get("cache_key") else None),
@@ -844,11 +968,11 @@ def render(dest, clips, plan, music, duration, title, look=None, keep_shots=Fals
                 else:
                     rife_jobs.append({
                         "shot_idx": i, "clip_path": raw_clip.path, "clip_seconds": clip_s,
-                        "src_start": win_start, "src_dur": win_len,
+                        "src_start": rife_start, "src_dur": rife_dur,
                         "dest_mp4": interp_dir / f"shot-{i:03d}-{cand['factor']}x{paths.INTERMEDIATE_EXT}",
                         "src_fps": raw_clip.fps or FPS, "factor": cand["factor"],
                         "max_factor": interp_max_factor,
-                        "cut_times": cuts_map.get(item["excerpt"]["clip"], ()),
+                        "cut_times": intra_cuts,
                         "src_height": getattr(raw_clip, "height", None),
                         "tta": (cand.get("reason") == "apex_slowmo"),
                         "source_id": None,
@@ -937,31 +1061,40 @@ def render(dest, clips, plan, music, duration, title, look=None, keep_shots=Fals
                         # Adjust both trim bounds back into parent clip coordinates for render_shot offset math.
                         interp_proxy["trim_start"] = win_start + float(interp_proxy.get("trim_start", 0.0))
                         interp_proxy["trim_end"] = win_start + float(interp_proxy.get("trim_end", 0.0))
-                    interp_stats["shots_interpolated"] += 1
-                    interp_stats["total_source_s"] = round(
-                        interp_stats["total_source_s"] + interp_dur_s, 3
-                    )
-                    interp_stats["peak_temp_mb"] = max(interp_stats["peak_temp_mb"], interp_proxy["peak_temp_mb"])
-                    interp_stats["proxy_total_mb"] = round(
-                        interp_stats["proxy_total_mb"] + interp_proxy["proxy_mb"], 2
-                    )
-                    interp_stats["elapsed_s"] = round(
-                        interp_stats["elapsed_s"] + interp_proxy["elapsed_s"], 2
-                    )
-                    interp_stats["model"] = interp_proxy["model"]
-                    interp_stats["shots"].append({
-                        "shot": i, "factor": interp_proxy["factor"], "fps": interp_proxy["fps"],
-                        "reason": cand["reason"], "min_speed": cand["min_speed"],
-                        "proxy_mb": interp_proxy["proxy_mb"], "cached": interp_proxy["cached"],
-                        "proxy": str(interp_proxy["path"]),
-                        "cache_file": str(interp_proxy.get("cache_file") or ""),
-                        "synthetic_indices": interp_proxy.get("synthetic_indices"),
-                        "cut_or_flash_out_indices": interp_proxy.get("cut_or_flash_out_indices", []),
-                    })
-                    item["interp"] = {
-                        "factor": interp_proxy["factor"], "fps": interp_proxy["fps"],
-                        "model": interp_proxy["model"], "reason": cand["reason"],
-                    }
+                    if interp_proxy and "trim_end" in interp_proxy:
+                        p_t0 = float(interp_proxy.get("trim_start", 0.0))
+                        p_t1 = float(interp_proxy.get("trim_end", 0.0))
+                        if p_t0 > win_start + 0.15 or p_t1 < win_start + win_len - 0.25:
+                            interp_stats["fallbacks"].append(
+                                f"shot {i}: partial subspan proxy [{p_t0:.2f}..{p_t1:.2f}] < window [{win_start:.2f}..{win_start + win_len:.2f}]; using full source"
+                            )
+                            interp_proxy = None
+                    if interp_proxy is not None:
+                        interp_stats["shots_interpolated"] += 1
+                        interp_stats["total_source_s"] = round(
+                            interp_stats["total_source_s"] + interp_dur_s, 3
+                        )
+                        interp_stats["peak_temp_mb"] = max(interp_stats["peak_temp_mb"], interp_proxy["peak_temp_mb"])
+                        interp_stats["proxy_total_mb"] = round(
+                            interp_stats["proxy_total_mb"] + interp_proxy["proxy_mb"], 2
+                        )
+                        interp_stats["elapsed_s"] = round(
+                            interp_stats["elapsed_s"] + interp_proxy["elapsed_s"], 2
+                        )
+                        interp_stats["model"] = interp_proxy["model"]
+                        interp_stats["shots"].append({
+                            "shot": i, "factor": interp_proxy["factor"], "fps": interp_proxy["fps"],
+                            "reason": cand["reason"], "min_speed": cand["min_speed"],
+                            "proxy_mb": interp_proxy["proxy_mb"], "cached": interp_proxy["cached"],
+                            "proxy": str(interp_proxy["path"]),
+                            "cache_file": str(interp_proxy.get("cache_file") or ""),
+                            "synthetic_indices": interp_proxy.get("synthetic_indices"),
+                            "cut_or_flash_out_indices": interp_proxy.get("cut_or_flash_out_indices", []),
+                        })
+                        item["interp"] = {
+                            "factor": interp_proxy["factor"], "fps": interp_proxy["fps"],
+                            "model": interp_proxy["model"], "reason": cand["reason"],
+                        }
                 except ValueError as exc:
                     if mode_key == "on":
                         raise
@@ -975,6 +1108,30 @@ def render(dest, clips, plan, music, duration, title, look=None, keep_shots=Fals
                 interp_proxy=interp_proxy,
                 tracks=tracks,
             )
+            if hollywood_cfgs is not None and _hollywood_fp is not None:
+                cfg_i = hollywood_cfgs[i]
+                in_b = None
+                out_b = None
+                if cfg_i["name"] == _hollywood_fp.PRESET_FUSION_CARRY:
+                    if i + 1 < len(hollywood_cfgs):
+                        nxt_name = hollywood_cfgs[i + 1]["name"]
+                        if nxt_name in (_hollywood_fp.PRESET_FUSION_CARRY, _hollywood_fp.PRESET_IMPACT_SHAKE):
+                            out_b = cfg_i["bridge"]
+                    if i > 0:
+                        prev_c = hollywood_cfgs[i - 1]
+                        if prev_c["name"] == _hollywood_fp.PRESET_FUSION_CARRY:
+                            in_b = prev_c["bridge"]
+                        elif prev_c["name"] == _hollywood_fp.PRESET_CINEMATIC_BREATH and bool(cfg_i.get("is_drop", False)):
+                            in_b = cfg_i["bridge"]
+                _apply_hollywood_preset_to_shot(
+                    shot,
+                    lead + frames + tail[i],
+                    cfg_i,
+                    _hollywood_fp,
+                    in_bridge=in_b,
+                    out_bridge=out_b,
+                    in_is_drop=bool(cfg_i.get("is_drop", False)),
+                )
             files.append(shot)
             leads.append(lead)
             totals.append(lead + frames + tail[i])
@@ -1090,38 +1247,121 @@ def render(dest, clips, plan, music, duration, title, look=None, keep_shots=Fals
         if on_screen_lyrics and sentence_graph and sentence_graph.get("clauses"):
             from . import fonts as _fonts, kinetic_text as _ktext
             picked_font = _fonts.pick_font_for_vibe(lyric_font, look=look_key)
+            mattes_dir_use = dest / "mattes"
+            if (
+                not (mattes_dir_use / "index.json").is_file()
+                and (dest / "cuts.json").is_file()
+                and getattr(_ktext, "VENV_PYTHON", None)
+                and Path(_ktext.VENV_PYTHON).is_file()
+            ):
+                try:
+                    import subprocess as _sp
+                    import sys as _sys
+                    _mattes_script = Path(__file__).resolve().parents[2] / "extract_mattes.py"
+                    if _mattes_script.is_file():
+                        _child_env = {
+                            k: v for k, v in os.environ.items()
+                            if k not in ("CUDA_VISIBLE_DEVICES", "GPU_DEVICE_ORDINAL", "HIP_VISIBLE_DEVICES")
+                        }
+                        _cmd = [
+                            str(_ktext.VENV_PYTHON), str(_mattes_script), str(dest),
+                            "--model", "isnet", "--limit", "5", "--child", "--json",
+                        ]
+                        _base_flags = getattr(_sp, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+                        _brk_flag = getattr(_sp, "CREATE_BREAKAWAY_FROM_JOB", 0x01000000) if os.name == "nt" else 0
+                        try:
+                            _res = _sp.run(
+                                _cmd, cwd=str(_mattes_script.parent), env=_child_env,
+                                capture_output=True, text=True, timeout=180,
+                                creationflags=_base_flags | _brk_flag,
+                            )
+                        except OSError:
+                            _res = _sp.run(
+                                _cmd, cwd=str(_mattes_script.parent), env=_child_env,
+                                capture_output=True, text=True, timeout=180,
+                                creationflags=_base_flags,
+                            )
+                        if _res.returncode != 0:
+                            print(
+                                f"[mattes] skipped ({_res.returncode}): {(_res.stderr or '')[-200:].strip()}",
+                                file=_sys.stderr,
+                            )
+                except Exception as _exc:
+                    import sys as _sys
+                    print(f"[mattes] skipped (exc): {_exc}", file=_sys.stderr)
             text_silent = dest / f"picture_lyrics{paths.INTERMEDIATE_EXT}"
             try:
-                if _ktext.apply_kinetic_lyrics(
-                    silent, text_silent, sentence_graph,
-                    enabled=True, lyric_style=lyric_style,
-                    lyric_density=lyric_density, drops=local_drops, climax=climax,
-                    font_path=picked_font.get("path") or None,
-                    font_choice=lyric_font,
-                    look=look_key,
-                    composite_mode=lyric_composite,
-                    fps=FPS,
-                ) and text_silent.is_file() and text_silent.stat().st_size > 1024:
+                kt_kwargs = {
+                    "enabled": True, "lyric_style": lyric_style,
+                    "lyric_density": lyric_density, "drops": local_drops, "climax": climax,
+                    "font_path": picked_font.get("path") or None,
+                    "font_choice": lyric_font,
+                    "look": look_key,
+                    "composite_mode": lyric_composite,
+                    "cut_times": [
+                        max(
+                            0.0,
+                            float(item.get("start") or 0.0)
+                            - (
+                                0.25 if str(item.get("transition") or "cut") == "slow_dissolve"
+                                else (0.125 if str(item.get("transition") or "cut") == "dissolve" else 0.0)
+                            ),
+                        )
+                        for idx_p, item in enumerate(plan)
+                        if idx_p > 0
+                    ],
+                    "fps": FPS,
+                }
+                if (mattes_dir_use / "index.json").is_file():
+                    kt_kwargs["mattes_dir"] = str(mattes_dir_use)
+                if _ktext.apply_kinetic_lyrics(silent, text_silent, sentence_graph, **kt_kwargs) and text_silent.is_file() and text_silent.stat().st_size > 1024:
                     text_silent.replace(silent)
             finally:
                 text_silent.unlink(missing_ok=True)
 
         sfx_key = sfx.normalize_sfx_mode(sfx_mode)
-        sfx_events = sfx.plan_sfx_events(
-            plan, duration, drops=drops, risers=risers, phrases=phrases,
-            sfx_mode=sfx_key, start=start, sfx_variety=bool(sfx_variety),
+        custom_sfx_pack = (
+            sfx_dir is not None
+            and not (Path(sfx_dir) / "_bank" / "index.json").is_file()
         )
-        stems = sfx.render_audio_stems(sfx_events, dest, duration, sfx_dir=sfx_dir)
+        if custom_sfx_pack:
+            sfx_events = sfx.plan_sfx_events(
+                plan, duration, drops=drops, risers=risers, phrases=phrases,
+                sfx_mode=sfx_key, start=start, sfx_variety=bool(sfx_variety),
+            )
+            stems = sfx.render_audio_stems(sfx_events, dest, duration, sfx_dir=sfx_dir)
+            eq_windows = sfx_events.get("eq_windows")
+            music_dips = None
+        else:
+            stems = sfx.build_sfx_stems(
+                plan, duration, dest, drops=drops, risers=risers, phrases=phrases,
+                sfx_mode=sfx_key, sfx_dir=sfx_dir, start=start,
+                sfx_variety=bool(sfx_variety),
+            )
+            eq_windows = stems.get("eq_windows")
+            music_dips = stems.get("music_dips")
         mixed_audio = dest / "master_mix.wav"
         if sfx_key != "off" and stems.get("transitions") and stems.get("impacts"):
-            sfx.mix_master_audio(
-                music, mixed_audio,
-                transitions=stems.get("transitions"),
-                impacts=stems.get("impacts"),
-                eq_windows=sfx_events.get("eq_windows"),
-                sfx_mode=sfx_key,
-                duration=duration,
-            )
+            try:
+                sfx.mix_master_audio(
+                    music, mixed_audio,
+                    transitions=stems.get("transitions"),
+                    impacts=stems.get("impacts"),
+                    eq_windows=eq_windows,
+                    sfx_mode=sfx_key,
+                    duration=duration,
+                    voicelines=stems.get("voicelines"),
+                    music_dips=music_dips,
+                )
+            except TypeError:
+                sfx.mix_master_audio(
+                    music, mixed_audio,
+                    transitions=stems.get("transitions"),
+                    impacts=stems.get("impacts"),
+                    eq_windows=eq_windows,
+                    sfx_mode=sfx_key,
+                    duration=duration,
+                )
             mux_audio = mixed_audio
         else:
             mux_audio = music
@@ -1293,6 +1533,7 @@ def render(dest, clips, plan, music, duration, title, look=None, keep_shots=Fals
                 drops=local_drops, risers=risers,
                 sfx_transitions=export_kwargs.get("sfx_transitions"),
                 sfx_impacts=export_kwargs.get("sfx_impacts"),
+                sfx_voicelines=(dest / "sfx_voicelines.wav") if (dest / "sfx_voicelines.wav").is_file() else None,
                 titles=resolve_titles, fps=FPS,
             )
         except Exception:

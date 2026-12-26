@@ -31,29 +31,63 @@ def _load_json(path: Path):
 
 
 def load_subclip_catalog(library_dir: Path | str) -> dict:
-    """Load sub-clip metadata and embedding ID sets from ``library_dir``."""
+    """Load sub-clip metadata and embedding ID sets from ``library_dir``.
+
+    Prefers ``shots_v3/shots_v3_meta.json`` (virtual sub-clips view) when present
+    in ``library_dir``; falls back to legacy ``subclips_index.json`` otherwise so
+    synthetic test temp dirs continue working unchanged.
+    """
     lib = Path(library_dir)
-    idx_data = _load_json(lib / "subclips_index.json") or {}
+    v3_meta = lib / "shots_v3" / "shots_v3_meta.json"
+    idx_data = None
+    v3_vit_ids: set[str] = set()
+    v3_sig_ids: set[str] = set()
+    if v3_meta.is_file():
+        try:
+            from . import shot_schema
+            slib = shot_schema.ShotLibraryV3.load(lib / "shots_v3")
+            idx_data = slib.export_virtual_subclips_view()
+            all_ids = [str(s.get("subclip_id") or "") for s in (idx_data.get("subclips") or ()) if s.get("subclip_id")]
+            if (lib / "shots_v3" / "shots_v3_emb.bin").is_file():
+                v3_vit_ids = set(all_ids)
+            sig_sidecar = _load_json(lib / "shots_v3" / "shots_v3_siglip_ids.json")
+            if (lib / "shots_v3" / "shots_v3_siglip.fp16.npy").is_file():
+                if isinstance(sig_sidecar, list) and sig_sidecar:
+                    v3_sig_ids = {str(x) for x in sig_sidecar if x}
+                elif isinstance(sig_sidecar, dict):
+                    s_list = sig_sidecar.get("shot_ids") or sig_sidecar.get("ids") or []
+                    v3_sig_ids = {str(x) for x in s_list if x} if s_list else set(all_ids)
+                else:
+                    v3_sig_ids = set(all_ids)
+        except Exception:
+            idx_data = None
+
+    if idx_data is None:
+        idx_data = _load_json(lib / "subclips_index.json") or {}
     subclips = [s for s in (idx_data.get("subclips") or ()) if isinstance(s, dict)]
 
-    meta = _load_json(lib / "subclips_embeddings_meta.json") or {}
-    meta_ids = {str(x) for x in (meta.get("subclip_ids") or ()) if x}
-
-    vitb16_npy = lib / "subclips_clip_vitb16.fp16.npy"
-    vitb16_ids = meta_ids if vitb16_npy.is_file() else set()
-
-    siglip_npy = lib / "subclips_siglip256.fp16.npy"
-    siglip_sidecar = _load_json(lib / "subclips_siglip256_ids.json")
-    if isinstance(siglip_sidecar, list):
-        siglip_list = siglip_sidecar
-    elif isinstance(siglip_sidecar, dict):
-        siglip_list = siglip_sidecar.get("subclip_ids") or siglip_sidecar.get("ids") or []
+    if v3_vit_ids or v3_sig_ids:
+        vitb16_ids = v3_vit_ids
+        siglip_ids = v3_sig_ids
     else:
-        siglip_list = []
-    if siglip_npy.is_file():
-        siglip_ids = {str(x) for x in siglip_list if x} if siglip_list else set(meta_ids)
-    else:
-        siglip_ids = set()
+        meta = _load_json(lib / "subclips_embeddings_meta.json") or {}
+        meta_ids = {str(x) for x in (meta.get("subclip_ids") or ()) if x}
+
+        vitb16_npy = lib / "subclips_clip_vitb16.fp16.npy"
+        vitb16_ids = meta_ids if vitb16_npy.is_file() else set()
+
+        siglip_npy = lib / "subclips_siglip256.fp16.npy"
+        siglip_sidecar = _load_json(lib / "subclips_siglip256_ids.json")
+        if isinstance(siglip_sidecar, list):
+            siglip_list = siglip_sidecar
+        elif isinstance(siglip_sidecar, dict):
+            siglip_list = siglip_sidecar.get("subclip_ids") or siglip_sidecar.get("ids") or []
+        else:
+            siglip_list = []
+        if siglip_npy.is_file():
+            siglip_ids = {str(x) for x in siglip_list if x} if siglip_list else set(meta_ids)
+        else:
+            siglip_ids = set()
 
     by_path: dict[str, list[dict]] = {}
     by_name: dict[str, list[dict]] = {}

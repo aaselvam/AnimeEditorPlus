@@ -104,24 +104,47 @@ def _build_affine(width: int, height: int, dx_frac: float, dy_frac: float, zoom:
     return mat
 
 
+def _cubic_bezier_ease(u: float, x1: float = 0.85, y1: float = 0.0, x2: float = 0.15, y2: float = 1.0) -> float:
+    """Evaluate cubic-bezier(x1, y1, x2, y2) y(u) via fast Newton/bisection solve."""
+    t_target = _clamp(u, 0.0, 1.0)
+    if t_target <= 0.0:
+        return 0.0
+    if t_target >= 1.0:
+        return 1.0
+    lo, hi = 0.0, 1.0
+    s = t_target
+    for _ in range(10):
+        inv = 1.0 - s
+        bx = 3.0 * inv * inv * s * x1 + 3.0 * inv * s * s * x2 + s * s * s
+        if abs(bx - t_target) < 1e-5:
+            break
+        if bx < t_target:
+            lo = s
+        else:
+            hi = s
+        s = 0.5 * (lo + hi)
+    inv = 1.0 - s
+    return _clamp(3.0 * inv * inv * s * y1 + 3.0 * inv * s * s * y2 + s * s * s, 0.0, 1.0)
+
+
 def _sample_state(side: str, u: float, spec: dict) -> tuple[float, float, float, float]:
     """Return ``(dx_frac, dy_frac, zoom, rot_deg)`` at normalized position ``u`` in [0, 1].
 
-    Outgoing side A accelerates into the cut: p(u) = u^2.
-    Incoming side B decelerates out of the cut: q(u) = (1 - u)^2, arriving from the
-    opposite transform offset so screen-space momentum carries seamlessly across the cut.
+    Uses ``cubic-bezier(0.85, 0, 0.15, 1)`` easing clamped to ``max_shift <= 0.18``
+    so outgoing side A accelerates cleanly into the cut and incoming side B
+    decelerates smoothly to zero residual offset.
     """
     u_c = _clamp(u, 0.0, 1.0)
-    dx = _clamp(float(spec.get("dx") or 0.0), -0.35, 0.35)
-    dy = _clamp(float(spec.get("dy") or 0.0), -0.35, 0.35)
-    zoom_peak = _clamp(float(spec.get("zoom_peak") or 1.0), 0.78, 1.32)
+    dx = _clamp(float(spec.get("dx") or 0.0), -0.18, 0.18)
+    dy = _clamp(float(spec.get("dy") or 0.0), -0.18, 0.18)
+    zoom_peak = _clamp(float(spec.get("zoom_peak") or 1.0), 0.82, 1.24)
     rot_deg = _clamp(float(spec.get("rot_deg") or 0.0), -18.0, 18.0)
 
     if side == "a":
-        w = u_c * u_c
+        w = _cubic_bezier_ease(u_c, 0.85, 0.0, 0.15, 1.0)
         return (dx * w, dy * w, 1.0 + (zoom_peak - 1.0) * w, rot_deg * w)
     # Incoming B settles from (-dx, -dy, 1/zoom_peak, -rot_deg) to identity
-    w = (1.0 - u_c) * (1.0 - u_c)
+    w = 1.0 - _cubic_bezier_ease(u_c, 0.85, 0.0, 0.15, 1.0)
     inv_z = 1.0 / max(0.5, zoom_peak)
     return (-dx * w, -dy * w, 1.0 + (inv_z - 1.0) * w, -rot_deg * w)
 
@@ -156,12 +179,12 @@ def _polar_motion_blur(img, dr_frac: float, d_rot_deg: float):
     )
     if k_rad > 1:
         kr = np.ones((1, k_rad), dtype=np.float32) / float(k_rad)
-        polar = cv2.filter2D(polar, -1, kr, borderType=cv2.BORDER_REPLICATE)
+        polar = cv2.filter2D(polar, -1, kr, borderType=cv2.BORDER_REFLECT_101)
     if k_ang > 1:
         pad = k_ang // 2
         polar_wrap = cv2.copyMakeBorder(polar, pad, pad, 0, 0, cv2.BORDER_WRAP)
         ka = np.ones((k_ang, 1), dtype=np.float32) / float(k_ang)
-        polar_wrap = cv2.filter2D(polar_wrap, -1, ka, borderType=cv2.BORDER_REPLICATE)
+        polar_wrap = cv2.filter2D(polar_wrap, -1, ka, borderType=cv2.BORDER_REFLECT_101)
         polar = polar_wrap[pad:-pad, :]
     out = cv2.warpPolar(
         polar, (w, h), (cx, cy), max_r,
@@ -224,9 +247,9 @@ def _render_bridge_inproc(
     bf = max(1, int(b_frames))
     out_frames = af + bf
     spec = dict(bridge_spec or {})
-    dx_amp = _clamp(float(spec.get("dx") or 0.0), -0.35, 0.35)
-    dy_amp = _clamp(float(spec.get("dy") or 0.0), -0.35, 0.35)
-    zoom_peak = _clamp(float(spec.get("zoom_peak") or 1.0), 0.78, 1.32)
+    dx_amp = _clamp(float(spec.get("dx") or 0.0), -0.18, 0.18)
+    dy_amp = _clamp(float(spec.get("dy") or 0.0), -0.18, 0.18)
+    zoom_peak = _clamp(float(spec.get("zoom_peak") or 1.0), 0.82, 1.24)
     rot_deg = _clamp(float(spec.get("rot_deg") or 0.0), -18.0, 18.0)
     shutter = _clamp(float(spec.get("shutter") or DEFAULT_SHUTTER), 0.0, 1.2)
     flash_gain = _clamp(float(spec.get("flash_gain") or 0.0), 0.0, 0.25) if spec.get("impact_flash") else 0.0
@@ -285,25 +308,27 @@ def _render_bridge_inproc(
                     proc.stdin.write(src.tobytes())
                     continue
                 u_center = (k + 0.5) / float(denom)
-                # Analytical derivative of p(u)=u^2 (A) and q(u)=(1-u)^2 (B) scaled over shutter
-                du_slope = (2.0 * u_center) if side == "a" else (-2.0 * (1.0 - u_center))
-                step_scale = shutter / float(denom)
-                vx_px = dx_amp * du_slope * step_scale * width
-                vy_px = dy_amp * du_slope * step_scale * height
+                u_prev = k / float(denom)
+                u_next = (k + 1.0) / float(denom)
+                dx_c, dy_c, z_c, r_c = _sample_state(side, u_center, spec)
+                dx_p, dy_p, z_p, r_p = _sample_state(side, u_prev, spec)
+                dx_n, dy_n, z_n, r_n = _sample_state(side, u_next, spec)
+                # Instantaneous frame-to-frame displacement (0 blur when settled!).
+                vx_px = (dx_n - dx_p) * shutter * width
+                vy_px = (dy_n - dy_p) * shutter * height
                 vel_px = math.hypot(vx_px, vy_px)
 
-                if trans_dominant and vel_px >= 4.0:
-                    dx_c, dy_c, z_c, r_c = _sample_state(side, u_center, spec)
+                if trans_dominant and vel_px >= 2.5:
                     mat_c = _build_affine(width, height, dx_c, dy_c, z_c * DEFAULT_OVERSCAN_ZOOM, r_c)
                     cv2.warpAffine(
                         src, mat_c, (width, height), dst=warped,
                         flags=cv2.INTER_CUBIC,
-                        borderMode=cv2.BORDER_REPLICATE,
+                        borderMode=cv2.BORDER_REFLECT_101,
                     )
                     kernel = _directional_motion_kernel(vx_px, vy_px)
                     cv2.filter2D(
                         warped, -1, kernel, dst=out_u8,
-                        borderType=cv2.BORDER_REPLICATE,
+                        borderType=cv2.BORDER_REFLECT_101,
                     )
                     if side == "b" and k == 0 and flash_gain > 1e-4:
                         np.copyto(acc, out_u8, casting="unsafe")
@@ -314,22 +339,21 @@ def _render_bridge_inproc(
                     proc.stdin.write(out_u8.tobytes())
                     continue
 
-                # Radial zoom / rotation path: 1.08x overscan + BORDER_REPLICATE + polar directional blur
-                dx_c, dy_c, z_c, r_c = _sample_state(side, u_center, spec)
+                # Radial zoom / rotation path: 1.08x overscan + BORDER_REFLECT_101 + polar directional blur
                 mat_c = _build_affine(width, height, dx_c, dy_c, z_c * DEFAULT_OVERSCAN_ZOOM, r_c)
                 cv2.warpAffine(
                     src, mat_c, (width, height), dst=warped,
                     flags=cv2.INTER_CUBIC,
-                    borderMode=cv2.BORDER_REPLICATE,
+                    borderMode=cv2.BORDER_REFLECT_101,
                 )
-                d_rot_deg = abs(rot_deg) * abs(du_slope) * step_scale
-                d_zoom = abs(zoom_peak - 1.0) * abs(du_slope) * step_scale
+                d_rot_deg = abs(r_n - r_p) * shutter
+                d_zoom = abs(z_n - z_p) * shutter
                 blurred = _polar_motion_blur(warped, d_zoom, d_rot_deg)
-                if vel_px >= 4.0:
+                if vel_px >= 2.5:
                     kernel = _directional_motion_kernel(vx_px, vy_px)
                     cv2.filter2D(
                         blurred, -1, kernel, dst=out_u8,
-                        borderType=cv2.BORDER_REPLICATE,
+                        borderType=cv2.BORDER_REFLECT_101,
                     )
                 else:
                     np.copyto(out_u8, blurred)

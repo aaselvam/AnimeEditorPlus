@@ -43,6 +43,16 @@ Documents/animeeditorplus_projects/
 
 A build writes `cuts.json`, join stills, shot MP4s, `song.wav`, XML, and `edit.mp4` under `work/<name>/`. Scratch is safe to delete. Finished cuts are copied to `edits/`. Browser uploads live in `uploads/`. If an upload matches a file under `footage/<set>/`, the library keeps the footage original and groups the clip with that set.
 
+## V3 Binary ShotGraph & Local SFX Bank (`feat/shotgraph-flow-v3`)
+
+- `library/shots_v3/` — continuous cut-only 8 fps shot-stream index (`SHOTS_V3_SCHEMA = 1`):
+  - `shots_v3_meta.json` — cut-only shot records (`in_t`, `out_t`, `crop_box`, `has_audio`, `frame_offset`, `frame_count`, `impact_indices`, `action_tags`, `tag_scores`, `sakuga_score`, `empty_scenery_prob`, `unique_cadence`, `palette_world`) + `impact_bridges`.
+  - `shots_v3_frames.bin` — fixed 64-byte (`<12f4B4BQ`) record per 8 fps timestamp (`bg_*`, `fg_*`, `dom_angle`, `line_aniso`, Lab, `symmetry_u8`, `sakuga_u8`, `impact_u8`, `unique_cadence_u8`, `flags_u8`, bitpacked 8×8 `fg_mask_u64`).
+  - `shots_v3_emb.bin` + `shots_v3_pca.npz` — 64-dim L2-normalized int8 DINOv2-Small + SigLIP PCA vectors.
+  - `shots_v3_siglip.fp16.npy` + `shots_v3_siglip_ids.json` — shot-level SigLIP vectors for lyric-clause retrieval.
+- `sfx/_bank/` — local non-Git unpacked SFX bank (466 `weapons.zip` WAVs + 32 CC0 `wyzowl/sfx-kit` WAVs) with FFT-profiled `index.json` storing exact `transient_peak_ms`, `dur_ms`, `rms_db`, and spectral band ratios.
+- `audio/voicelines/` — optional user diegetic voiceline folder (`A4` stem).
+
 ## Secrets
 
 `grok_api_key` and `sakugabooru_api_key` stay in the repo `.env`. CLIP weights stay in the local PyTorch cache. Neither belongs in git.

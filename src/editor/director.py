@@ -3555,6 +3555,158 @@ def direct(ffmpeg, clips, beats, duration=60, start=0, work=None, kicks=None, do
     limits.ensure_headroom()
     work = Path(work or Path(clips[0].path).parent / "work")
     active_features = features_mod.normalize_features(features) if features is not None else None
+
+    # --- Flow V3 hierarchical choreographer + dynamic 8 fps frame-stream hunter ---
+    try:
+        from . import choreographer as choreo_mod, flow_v3 as flow_v3_mod, judge as judge_mod, shot_schema as shot_schema_mod, velocity as velocity_mod
+        v3_ready = bool(shot_schema_mod.is_available())
+    except (ImportError, AttributeError, OSError):
+        v3_ready = False
+    if v3_ready:
+        try:
+            import zlib as _zlib
+            shot_lib = shot_schema_mod.ShotLibraryV3.load()
+            cooldown = dict(choreo_mod.load_recent_parent_counts(paths_mod.EDITS if hasattr(paths_mod, "EDITS") else work.parent, last_n=5) or {})
+            try:
+                _work_cd = choreo_mod.load_recent_parent_counts(work.parent, last_n=5) or {}
+                for _k, _v in _work_cd.items():
+                    cooldown[_k] = max(int(cooldown.get(_k, 0)), int(_v))
+            except Exception:
+                pass
+            _v3_seed = _zlib.crc32(f"{work.name}:{float(start):.2f}:{float(duration):.2f}".encode("utf-8")) & 0x7FFFFFFF
+            plan, v3_meta = flow_v3_mod.build_flow_v3_plan(
+                shot_lib, beats, duration, start=start,
+                kicks=kicks, downbeats=downbeats, drops=drops,
+                snares=snares, risers=risers,
+                sentence_graph=sentence_graph, clause_matches=clause_matches,
+                style=style, note=note, seed=_v3_seed, recent_cooldown=cooldown, clips=clips,
+            )
+            # Apply regime-aware C1 velocity curves (never skipped on Flow V3!).
+            def _t_of(ev):
+                if isinstance(ev, (list, tuple)):
+                    return float(ev[0])
+                if isinstance(ev, dict):
+                    return float(ev.get("t", ev.get("time", 0.0)))
+                return float(ev)
+            local_beats = sorted(_t_of(b) - float(start) for b in (beats or ()) if float(start) <= _t_of(b) <= float(start) + float(duration))
+            local_snares = sorted(_t_of(s) - float(start) for s in (snares or ()) if float(start) <= _t_of(s) <= float(start) + float(duration))
+            for item in plan:
+                slot_dur = max(0.10, float(item.get("dur") or (item["end"] - item["start"])))
+                src_dur = max(0.10, float(item.get("source_dur") or slot_dur))
+                target_avg = max(0.42, min(2.80, src_dur / slot_dur))
+                regime = str(item.get("regime") or "DROP_FLURRY")
+                cadence = float(item.get("unique_cadence", 1.0))
+                if regime == "DROP_FLURRY":
+                    min_r = 0.34 if cadence >= 0.70 else 0.58
+                    curve = velocity_mod.whip_u_curve(
+                        slot_dur, target_avg=max(min_r, min(3.2, target_avg)),
+                        depth=0.55 if cadence >= 0.70 else 0.32,
+                        min_rate=min_r, max_rate=3.40,
+                    )
+                elif regime == "HERO_RIDEOUT":
+                    impacts = list(item.get("intra_impacts") or ())
+                    src_in = float(item.get("in") or 0.0)
+                    if impacts:
+                        src_apex = max(0.05, min(src_dur - 0.05, float(impacts[0]) - src_in))
+                    else:
+                        src_apex = 0.45 * src_dur
+                    abs_mid = float(item["start"]) + 0.45 * slot_dur
+                    anchor_pool = local_snares or local_beats
+                    tl_candidates = [t - float(item["start"]) for t in anchor_pool if float(item["start"]) + 0.15 < t < float(item["end"]) - 0.15]
+                    tl_apex = min(tl_candidates, key=lambda dt_t: abs(dt_t - (abs_mid - float(item["start"])))) if tl_candidates else 0.45 * slot_dur
+                    curve = velocity_mod.apex_lock_ramp(
+                        slot_dur, src_dur=src_dur, src_apex=src_apex, tl_apex=tl_apex,
+                        hold_speed=0.45 if cadence >= 0.70 else 0.62,
+                        min_rate=0.40 if cadence >= 0.70 else 0.58, max_rate=3.40,
+                    )
+                    item["planned_apex"] = round(tl_apex, 4)
+                elif regime == "RISER_ACCEL":
+                    curve = velocity_mod.riser_accel(slot_dur, target_avg=max(0.58, min(3.1, target_avg)), min_rate=0.55, max_rate=3.30)
+                else:
+                    # SETUP_TENSION / BREATH_GATE / MOTIF_CALLBACK
+                    curve = velocity_mod.dramatic_slowmo_drop(
+                        slot_dur, target_avg=max(0.78, min(1.15, target_avg)),
+                        min_rate=0.68 if cadence < 0.70 else 0.48, max_rate=2.20,
+                    )
+                item["speed"] = curve
+                item["velocity_curve"] = curve
+                item["planned_speed"] = round(float(curve.get("rate", target_avg)), 4)
+                # Attach compact 8 fps frame slice for intra-shot FoleyGraph event detection.
+                try:
+                    s_idx_raw = item.get("shot_idx")
+                    if s_idx_raw is None and item.get("candidates"):
+                        # Lookup shot by parent + in_t overlap when shot_idx absent
+                        s_matches = [
+                            s for s in shot_lib.shots
+                            if str(s.get("parent_path") or "") == str(item.get("path") or "")
+                            and float(s.get("in_t") or 0.0) <= float(item.get("in") or 0.0) + 0.25
+                            and float(s.get("out_t") or 0.0) >= float(item.get("in") or 0.0)
+                        ]
+                        s_rec = s_matches[0] if s_matches else None
+                    elif s_idx_raw is not None:
+                        s_rec = shot_lib.shots[int(s_idx_raw)]
+                    else:
+                        s_rec = None
+                    if s_rec is not None:
+                        f_off = int(s_rec.get("frame_offset") or 0)
+                        f_cnt = int(s_rec.get("frame_count") or 0)
+                        b_in = float(s_rec.get("in_t") or 0.0)
+                        r0 = max(0, int(round((float(item.get("in") or b_in) - b_in) * 8.0)))
+                        r1 = min(f_cnt, max(r0 + 1, int(round((float(item.get("out") or b_in) - b_in) * 8.0))))
+                        item["shot_frames"] = [
+                            tuple(fr) for fr in shot_lib.frames[f_off + r0 : f_off + r1]
+                        ]
+                except Exception:
+                    pass
+
+            velocity_mod.couple_plan_velocity(plan, target=2.6)
+            plan, judge_report = judge_mod.verify_join_strips(
+                ffmpeg, clips, plan, work, max_joins=6, use_model=bool(use_model and api_key()),
+            )
+            phrases = segment_phrases(beats, start, duration, kicks, downbeats, drops, risers=risers, snares=snares, cuts=cuts)
+            climax = _detect_climax(phrases, beats, start, duration, drops=drops)
+            resolved_look = finishing_mod.resolve_look(look, style=style)
+            resolved_framing = "full" if (not framing or framing == "auto") else framing
+            work.mkdir(parents=True, exist_ok=True)
+            (work / "cuts.json").write_text(json.dumps({
+                "planner": "flow_v3",
+                "style": style,
+                "look": resolved_look,
+                "framing": resolved_framing,
+                "fx_intensity": fx_intensity,
+                "features": active_features,
+                "phrases": phrases,
+                "blueprint": v3_meta.get("blueprint", []),
+                "v3_meta": v3_meta,
+                "judge_report": judge_report,
+                "cuts": [{k: v for k, v in p.items() if k != "shot_frames"} for p in plan],
+            }, indent=2), encoding="utf-8")
+            return plan, {
+                "source": "flow_v3", "error": "", "raw": "", "usage": {},
+                "excerpts": v3_meta.get("pool_size", 0),
+                "pairs": [], "joins": v3_meta.get("joins", []), "arc": [], "flow": [],
+                "phrases": phrases, "climax": climax, "brief": None,
+                "treatment": {"look": resolved_look, "framing": resolved_framing},
+                "set_pieces": [],
+                "adjustment_look": resolved_look,
+                "framing": resolved_framing,
+                "fx_intensity": fx_intensity,
+                "aesthetic_scorecard": None,
+                "style": style, "look": resolved_look,
+                "embeddings": v3_meta.get("pool_size", 0),
+                "stories": [],
+                "tracks": [],
+                "planner": "flow_v3",
+                "features": active_features,
+                "blueprint": v3_meta.get("blueprint", []),
+                "v3_meta": v3_meta,
+                "judge_report": judge_report,
+                "cuts": plan,
+            }
+        except (ValueError, OSError, json.JSONDecodeError, KeyError, ImportError):
+            # Clean fallback to flow_v2 / legacy beam search if shots_v3 cannot load or has no match.
+            pass
+
     subclips_idx = paths_mod.LIBRARY / "subclips_index.json"
     if (active_features and active_features.get("flow_engine_v2")
             and subclips_idx.is_file() and not note):

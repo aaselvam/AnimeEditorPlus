@@ -150,6 +150,10 @@ def main():
                         help="Write finished MP4s to %%LOCALAPPDATA%%\\AnimeEditorPlus\\edits to avoid RuntimeBroker leaks.")
     parser.add_argument("--auto-reset-broker", dest="auto_reset_runtime_broker", action=argparse.BooleanOptionalAction, default=True,
                         help="Restart bloated RuntimeBroker.exe (>= 4096 MB) before and after rendering (default: on; pass --no-auto-reset-broker to opt out).")
+    parser.add_argument("--hollywood-presets", dest="hollywood_presets", action="store_true", default=True,
+                        help="Hollywood V7–V10 context-aware flow presets + letterbox auto-crop (default: on).")
+    parser.add_argument("--no-hollywood-presets", dest="hollywood_presets", action="store_false",
+                        help="Disable Hollywood context-aware flow presets.")
     args = parser.parse_args()
     active_features = features.normalize_features({
         "flow_engine_v2": args.flow_engine_v2,
@@ -181,38 +185,66 @@ def main():
     work.mkdir(parents=True, exist_ok=True)
     clips, skipped, seen = [], [], set()
     if str(args.clips).strip().lower() == "flow_pool":
-        idx_path = paths.LIBRARY / "subclips_index.json"
-        if not idx_path.is_file():
-            raise SystemExit(f"flow_pool requires {idx_path}")
-        idx_data = json.loads(idx_path.read_text(encoding="utf-8"))
-        # Build Clip objects directly from subclips_index.json (avoid library.take() probing/writing
-        # caches inside Documents\ which inflates RuntimeBroker commit on large footage folders).
-        by_parent = {}
-        for s in (idx_data.get("subclips") or ()):
-            if not s.get("is_flow_pool") or s.get("is_dup") or not s.get("parent_path"):
-                continue
-            pp = str(s["parent_path"])
-            rec = by_parent.get(pp)
-            out_t = float(s.get("out_t") or 0.0)
-            fps_val = float(s.get("fps") or 24.0)
-            if rec is None:
-                by_parent[pp] = {
-                    "path": Path(pp),
-                    "width": int(s.get("width") or 1920),
-                    "height": int(s.get("height") or 1080),
-                    "fps": fps_val if fps_val > 1.0 else 24.0,
-                    "max_out_t": out_t,
-                }
-            elif out_t > rec["max_out_t"]:
-                rec["max_out_t"] = out_t
-        for pp in sorted(by_parent.keys(), key=lambda k: Path(k).name.lower()):
-            rec = by_parent[pp]
-            p = rec["path"]
-            if not p.is_file():
-                skipped.append(f"{p.name}: missing file")
-                continue
-            frames = max(24, int(round(rec["max_out_t"] * rec["fps"])) + 48)
-            clips.append(Clip(path=p, width=rec["width"], height=rec["height"], frames=frames, fps=rec["fps"]))
+        v3_meta_path = paths.LIBRARY / "shots_v3" / "shots_v3_meta.json"
+        if v3_meta_path.is_file():
+            v3_data = json.loads(v3_meta_path.read_text(encoding="utf-8"))
+            by_parent = {}
+            for s in (v3_data.get("shots") or ()):
+                pp = str(s.get("parent_path") or "")
+                if not pp or s.get("is_empty_bg"):
+                    continue
+                rec = by_parent.get(pp)
+                out_t = float(s.get("out_t") or 0.0)
+                fps_val = float(s.get("fps") or 24.0)
+                if rec is None:
+                    by_parent[pp] = {
+                        "path": Path(pp),
+                        "width": int(s.get("width") or 1920),
+                        "height": int(s.get("height") or 1080),
+                        "fps": fps_val if fps_val > 1.0 else 24.0,
+                        "max_out_t": out_t,
+                    }
+                elif out_t > rec["max_out_t"]:
+                    rec["max_out_t"] = out_t
+            for pp in sorted(by_parent.keys(), key=lambda k: Path(k).name.lower()):
+                rec = by_parent[pp]
+                p = rec["path"]
+                if not p.is_file():
+                    skipped.append(f"{p.name}: missing file")
+                    continue
+                frames = max(24, int(round(rec["max_out_t"] * rec["fps"])) + 48)
+                clips.append(Clip(path=p, width=rec["width"], height=rec["height"], frames=frames, fps=rec["fps"]))
+        else:
+            idx_path = paths.LIBRARY / "subclips_index.json"
+            if not idx_path.is_file():
+                raise SystemExit(f"flow_pool requires {idx_path}")
+            idx_data = json.loads(idx_path.read_text(encoding="utf-8"))
+            by_parent = {}
+            for s in (idx_data.get("subclips") or ()):
+                if not s.get("is_flow_pool") or s.get("is_dup") or not s.get("parent_path"):
+                    continue
+                pp = str(s["parent_path"])
+                rec = by_parent.get(pp)
+                out_t = float(s.get("out_t") or 0.0)
+                fps_val = float(s.get("fps") or 24.0)
+                if rec is None:
+                    by_parent[pp] = {
+                        "path": Path(pp),
+                        "width": int(s.get("width") or 1920),
+                        "height": int(s.get("height") or 1080),
+                        "fps": fps_val if fps_val > 1.0 else 24.0,
+                        "max_out_t": out_t,
+                    }
+                elif out_t > rec["max_out_t"]:
+                    rec["max_out_t"] = out_t
+            for pp in sorted(by_parent.keys(), key=lambda k: Path(k).name.lower()):
+                rec = by_parent[pp]
+                p = rec["path"]
+                if not p.is_file():
+                    skipped.append(f"{p.name}: missing file")
+                    continue
+                frames = max(24, int(round(rec["max_out_t"] * rec["fps"])) + 48)
+                clips.append(Clip(path=p, width=rec["width"], height=rec["height"], frames=frames, fps=rec["fps"]))
     else:
         clip_dir = resolve_clips(args.clips)
         for path in sorted(clip_dir.iterdir()):
@@ -267,13 +299,23 @@ def main():
         lyrics_mod.write_lyric_sidecars(lyric_pack, work, stem="lyrics")
     elif args.auto_lyrics:
         try:
-            import extract_lyrics as _el
-            try:
-                lyric_pack = _el.run(audio=str(song), out=str(work), lrclib=True)
-            except Exception:
-                lyric_pack = _el.run(audio=str(song), out=str(work), faster_whisper=True)
+            lyric_pack = lyrics_mod.resolve_lyrics(
+                work=work, song_path=song, duration_s=length, allow_web=True,
+            )
         except Exception as exc:
-            print(f"Note: auto-lyrics unavailable ({exc}); continuing without lyrics.", flush=True)
+            print(f"Note: web lyric lookup skipped ({exc}).", flush=True)
+            lyric_pack = None
+        if not lyric_pack or not lyric_pack.get("lines"):
+            try:
+                import extract_lyrics as _el
+                gt_file = work / "ground_truth.txt"
+                gt_text = gt_file.read_text(encoding="utf-8") if gt_file.is_file() else None
+                try:
+                    lyric_pack = _el.run(audio=str(song), out=str(work), faster_whisper=True, ground_truth_text=gt_text)
+                except TypeError:
+                    lyric_pack = _el.run(audio=str(song), out=str(work), faster_whisper=True)
+            except Exception as exc:
+                print(f"Note: auto-lyrics unavailable ({exc}); continuing without lyrics.", flush=True)
     else:
         lyric_pack = lyrics_mod.load_lyrics_from_work(work)
     sentence_graph = sentences_mod.build_sentence_graph(lyric_pack, heard, start=start, duration=args.seconds) if lyric_pack else None
@@ -352,7 +394,8 @@ def main():
                                         lyric_font=args.lyric_font,
                                         lyric_composite=args.lyric_composite,
                                         sfx_variety=active_features["sfx_variety"],
-                                        export_resolve_baked=active_features["resolve_baked_export"])
+                                        export_resolve_baked=active_features["resolve_baked_export"],
+                                        hollywood_presets=args.hollywood_presets)
             verdict = review(tool, video, active_plan, clips, report.get("tracks") or [], args.seconds, work,
                              brief=report.get("brief"), marks=marks, phrases=report.get("phrases"),
                              treatment=report.get("treatment"), climax=report.get("climax"),

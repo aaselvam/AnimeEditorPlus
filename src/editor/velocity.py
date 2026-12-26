@@ -815,6 +815,42 @@ def bounce_tail_curve(slot_dur, src_dur, bounce_s=0.35, fps=24.0):
 # Evaluation, Inversion, Diagnostics & Export Helpers
 # ---------------------------------------------------------------------------
 
+def source_to_timeline_time(curve, src_offset_s, slot_dur=None):
+    """Invert ``eval_src(curve, t_tl) == src_offset_s`` to exact timeline seconds (<0.1 ms)."""
+    s_target = max(0.0, float(src_offset_s or 0.0))
+    if not isinstance(curve, dict):
+        return float(s_target if slot_dur is None else min(max(0.0, float(slot_dur)), s_target))
+    pts = _curve_points(curve)
+    if not pts:
+        rate = max(0.05, float(curve.get("rate", 1.0)))
+        val = s_target / rate
+        return val if slot_dur is None else _clamp(val, 0.0, max(0.0, float(slot_dur)))
+    t_end = float(curve.get("slot_dur", pts[-1][0]))
+    s_end = float(curve.get("src_dur", pts[-1][1]))
+    if s_end <= 1e-9 or t_end <= 1e-9:
+        return 0.0
+    if curve.get("kind") == "constant" or len(pts) == 2:
+        t_val = (s_target / s_end) * t_end
+        if slot_dur is not None and float(slot_dur) > 0:
+            t_val = _clamp(t_val, 0.0, float(slot_dur))
+        return _clamp(t_val, 0.0, t_end)
+    if s_target <= 0.0:
+        return 0.0
+    if s_target >= s_end:
+        return float(slot_dur) if (slot_dur is not None and float(slot_dur) > 0) else t_end
+    lo, hi = 0.0, t_end
+    for _ in range(24):
+        mid = 0.5 * (lo + hi)
+        if eval_src(curve, mid) < s_target:
+            lo = mid
+        else:
+            hi = mid
+    res = 0.5 * (lo + hi)
+    if slot_dur is not None and float(slot_dur) > 0:
+        res = _clamp(res, 0.0, float(slot_dur))
+    return res
+
+
 def eval_src(curve, t_tl):
     """Evaluate monotonic C1 spline (or bounce_tail) source timestamp S(t_tl)."""
     if curve.get("kind") == "bounce_tail":
@@ -1291,10 +1327,23 @@ def lock_boundary_speed(curve, head_speed=None, tail_speed=None):
     return rebuilt
 
 
-def couple_join_velocity(out_curve, in_curve, transition, target=COUPLE_EDGE_SPEED):
-    """Match outgoing tail speed to incoming head speed across a kinetic cut."""
+def _should_couple_join(transition, join_type=None):
     name = str(transition or "")
-    if name not in _KINETIC_COUPLE_TRANSITIONS:
+    jt = str(join_type or "")
+    if name in _KINETIC_COUPLE_TRANSITIONS:
+        return True
+    if jt == "dry_flow" and name in ("", "cut", "match"):
+        return True
+    return False
+
+
+def couple_join_velocity(out_curve, in_curve, transition, target=COUPLE_EDGE_SPEED, join_type=None):
+    """Match outgoing tail speed to incoming head speed across a kinetic cut.
+
+    Couples both explicit kinetic transitions and ``dry_flow`` hard cuts
+    (``transition`` in ``{"cut", "match"}`` when ``join_type == "dry_flow"``).
+    """
+    if not _should_couple_join(transition, join_type=join_type):
         return out_curve, in_curve
     tgt = float(target)
     out2 = lock_boundary_speed(out_curve, tail_speed=tgt) if _is_spline_curve(out_curve) else out_curve
@@ -1303,20 +1352,23 @@ def couple_join_velocity(out_curve, in_curve, transition, target=COUPLE_EDGE_SPE
 
 
 def couple_plan_velocity(plan, target=COUPLE_EDGE_SPEED):
-    """Walk a dressed plan and couple whip-u tails/heads across kinetic joins."""
+    """Walk a dressed plan and couple whip-u tails/heads across kinetic & dry_flow joins."""
     if not plan or len(plan) < 2:
         return plan
     for i in range(1, len(plan)):
         prev, cur = plan[i - 1], plan[i]
         tr = str(cur.get("transition") or "")
-        out_c, in_c = couple_join_velocity(prev.get("speed"), cur.get("speed"), tr, target=target)
+        jt = cur.get("join_type")
+        out_c, in_c = couple_join_velocity(
+            prev.get("speed"), cur.get("speed"), tr, target=target, join_type=jt,
+        )
         if out_c is not prev.get("speed"):
             prev["speed"] = out_c
             prev["velocity_curve"] = out_c
         if in_c is not cur.get("speed"):
             cur["speed"] = in_c
             cur["velocity_curve"] = in_c
-        if tr in _KINETIC_COUPLE_TRANSITIONS:
+        if _should_couple_join(tr, join_type=jt):
             peak = 32.0
             if isinstance(out_c, dict) and out_c.get("peak_blur"):
                 peak = float(out_c["peak_blur"])

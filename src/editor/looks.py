@@ -141,7 +141,7 @@ STYLE_NOTES = {
 }
 STYLE_BUDGETS = {
     "flow": {
-        "dissolve": 6, "fast_dissolve": 6, "blur_dissolve": 4,
+        "dissolve": 6, "slow_dissolve": 6, "fast_dissolve": 6, "blur_dissolve": 4,
         "whip_left": 5, "whip_right": 5, "whip_up": 3, "whip_down": 3,
         "slide_left": 3, "slide_right": 3, "slide_up": 2, "slide_down": 2,
         "whip_zoom_in": 3, "whip_zoom_out": 3, "zoom": 2, "zoom_through": 3,
@@ -151,7 +151,7 @@ STYLE_BUDGETS = {
         "glitch": 2, "rgb_split": 2, "glitch_tear": 2,
         "leak": 2, "warm_leak": 2, "neon_leak": 2, "dip_black": 1, "dip_white": 1,
         "fisheye_punch": 2, "lens_zoom": 2, "displace_warp": 2,
-        "impact_frame_bw": 3, "impact_invert": 2, "breath_blackout": 2,
+        "impact_frame_bw": 5, "impact_invert": 3, "breath_blackout": 2,
     },
     "ink": {
         "flash": 6, "exposure_flash": 4, "impact": 5, "optical_flash": 5,
@@ -197,7 +197,7 @@ STYLE_BUDGETS = {
 }
 # Per 30 seconds.
 LIMITS = {
-    "dissolve": 6, "fast_dissolve": 6, "blur_dissolve": 4, "flash": 3, "exposure_flash": 2,
+    "dissolve": 6, "slow_dissolve": 6, "fast_dissolve": 6, "blur_dissolve": 4, "flash": 3, "exposure_flash": 2,
     "optical_flash": 3, "glow_match": 3, "dip_black": 2, "dip_white": 2, "zoom": 3, "zoom_through": 3,
     "whip_zoom_in": 3, "whip_zoom_out": 3, "spin_cw": 2, "spin_ccw": 2,
     "glitch": 2, "rgb_split": 2, "glitch_tear": 2,
@@ -207,7 +207,7 @@ LIMITS = {
     "slide_left": 3, "slide_right": 3, "slide_up": 2, "slide_down": 2,
     "swoosh_left": 2, "swoosh_right": 2, "swoosh_up": 1, "swoosh_down": 1,
     "fisheye_punch": 2, "lens_zoom": 2, "displace_warp": 2,
-    "impact_frame_bw": 3, "impact_invert": 2, "breath_blackout": 2,
+    "impact_frame_bw": 5, "impact_invert": 3, "breath_blackout": 2,
     "punch_in": 4, "punch_out": 3, "zoom_settle": 5, "zoom_punch": 4,
     "impact_shake": 4, "exposure_pop": 4, "slow_push": 3, "slow_pull": 3,
     "handheld_drift": 6, "beat_breathe": 6, "push": 4, "contrast": 3,
@@ -218,6 +218,7 @@ FUSION = {
     "cut": "Hard Cut",
     "match": "Hard Cut",
     "dissolve": "AEP Smooth Dissolve",
+    "slow_dissolve": "AEP Smooth Dissolve",
     "fast_dissolve": "AEP Fast Dissolve",
     "blur_dissolve": "AEP Blur Dissolve",
     "whip_left": "AEP Whip Left",
@@ -637,11 +638,20 @@ def bounce_tail_filtergraph(pre_vf, post_vf, slot_frames, lead_frames=0, handle_
     )
 
 
+def _pre_decim_shutter_filter(spd_spec, span, lead, source_fps, target_fps=24):
+    """Disabled: FFmpeg 7.0.1 ``tmix:enable=`` causes ring-buffer subtraction artifacts.
+
+    RIFE 48 fps proxies decimate cleanly via ``fps=24`` without neon difference corruption.
+    """
+    _ = spd_spec, span, lead, source_fps, target_fps
+    return ""
+
+
 def shot_filter(effect, frames, blur_in=None, blur_out=None, tint_in=False, tint_out=False, blur_sigma=28,
                 correct=None, look=None, speed=None, slot_seconds=None, lead_seconds=0.0,
                 edge_in=None, edge_out=None, normalize=None, slowmo_blend=True, motion_blur=True,
                 focus_xy=None, skip_setpts=False, slot_frames=None, preroll_frames=0, transform=None,
-                crop_rect=None):
+                crop_rect=None, source_fps=24.0):
     parts = []
     tx = transform if isinstance(transform, dict) else {}
     if tx.get("reverse"):
@@ -656,17 +666,34 @@ def shot_filter(effect, frames, blur_in=None, blur_out=None, tint_in=False, tint
                 parts.append(pts)
         if slowmo_blend:
             if _is_spline_spec(spd_spec):
-                need_slowmo_blend = velocity.has_slowmo(spd_spec)
+                # Avoid ugly double-exposure blend ghosts on short (<0.95s) or shallow anime flurry cuts
+                if slot_s >= 0.95 and float(spd_spec.get("min_rate") or 1.0) < 0.55:
+                    need_slowmo_blend = velocity.has_slowmo(spd_spec)
             elif spd_spec["kind"] == "constant" and spd_spec["rate"] < 0.82:
                 need_slowmo_blend = True
         if need_slowmo_blend:
             parts.append("minterpolate=fps=24:mi_mode=blend")
+
+    span = int(slot_frames) if slot_frames else (int(frames) if frames else 0)
+    lead = max(0, int(preroll_frames or 0))
+    pre_tmix = ""
+    if motion_blur and spd_spec is not None and _is_spline_spec(spd_spec) and float(source_fps or 24.0) > 24.5:
+        pre_tmix = _pre_decim_shutter_filter(spd_spec, span, lead, source_fps, target_fps=24)
+
     if need_slowmo_blend:
         rect = _norm_crop_rect(crop_rect)
         if rect:
             x, y, w, h = rect
             parts.append(f"crop=iw*{w:.4f}:ih*{h:.4f}:iw*{x:.4f}:ih*{y:.4f}")
         parts.append("scale=1920:1080:force_original_aspect_ratio=increase,crop=1920:1080,setsar=1")
+    elif pre_tmix:
+        rect = _norm_crop_rect(crop_rect)
+        if rect:
+            x, y, w, h = rect
+            parts.append(f"crop=iw*{w:.4f}:ih*{h:.4f}:iw*{x:.4f}:ih*{y:.4f}")
+        parts.append("scale=1920:1080:force_original_aspect_ratio=increase,crop=1920:1080,setsar=1")
+        parts.append(pre_tmix)
+        parts.append("fps=24")
     else:
         parts.append(base(crop_rect))
     parts.extend(shot_transform_spatial_filters(
@@ -674,25 +701,8 @@ def shot_filter(effect, frames, blur_in=None, blur_out=None, tint_in=False, tint
     ))
     if normalize:
         parts.append(normalize)
-    if motion_blur and slowmo_blend and spd_spec is not None and _is_spline_spec(spd_spec):
-        # Rate-aware shutter-blur speed-ups (ceil(rate) frames, capped at 6) on non-RIFE spans.
-        span = int(slot_frames) if slot_frames else (int(frames) if frames else 0)
-        if span > 0:
-            lead = max(0, int(preroll_frames or 0))
-            fast_ranges = _merge_frame_ranges(
-                [(a + lead, b + lead) for a, b in velocity.fast_frame_ranges(spd_spec, span, fps=24)],
-                cap=4,
-            )
-            if fast_ranges:
-                import math as _math
-                peak_r = max(
-                    (velocity.eval_speed(spd_spec, (a + b) * 0.5 / 24.0) for a, b in fast_ranges),
-                    default=2.0,
-                )
-                k_shutter = max(3, min(6, int(_math.ceil(peak_r))))
-                weights = " ".join(["1"] * k_shutter)
-                enable_expr = "+".join(f"between(n,{a},{b})" for a, b in fast_ranges)
-                parts.append(f"tmix=frames={k_shutter}:weights='{weights}':enable='{enable_expr}'")
+    # Note: FFmpeg 7.0.1 tmix with enable= causes modulo-256 ring-buffer subtraction artifacts
+    # (neon difference/exclusion frames). Never emit tmix:enable= on shot chains.
     if correct:
         parts.append(
             "colorbalance=rs={r}:gs={g}:bs={b}:rm={r}:gm={g}:bm={b}".format(

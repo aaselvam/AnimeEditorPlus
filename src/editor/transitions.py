@@ -65,6 +65,7 @@ BRIDGE_SPECS = {
     "glitch": _spec(6, "glitch", "butt", "Cross Dissolve", "glitch"),
     # Smooth dissolves, dips, slides & swooshes
     "dissolve": _spec(6, "dissolve", "overlap", "Cross Dissolve", None),
+    "slow_dissolve": _spec(12, "dissolve", "overlap", "Cross Dissolve", None),
     "fast_dissolve": _spec(4, "dissolve", "overlap", "Cross Dissolve", None),
     "blur_dissolve": _spec(5, "dissolve", "overlap", "Cross Dissolve", None),
     "dip_black": _spec(5, "dip", "overlap", "Dip to Color Dissolve", None),
@@ -81,7 +82,7 @@ BRIDGE_SPECS = {
     "fisheye_punch": _spec(6, "lens", "overlap", "Cross Dissolve", None),
     "lens_zoom": _spec(6, "lens", "overlap", "Cross Dissolve", None),
     "displace_warp": _spec(6, "displace", "overlap", "Cross Dissolve", None),
-    "impact_frame_bw": _spec(2, "impact_frame", "butt", "Cross Dissolve", "bright"),
+    "impact_frame_bw": _spec(3, "impact_frame", "overlap", "Cross Dissolve", "bright"),
     "impact_invert": _spec(2, "impact_frame", "butt", "Cross Dissolve", "bright"),
     "breath_blackout": _spec(4, "blackout", "butt", "Dip to Color Dissolve", None),
 }
@@ -1058,6 +1059,31 @@ def _impact_vf(name):
 
 
 def _build_impact_frame(name, a_frames, b_frames, fps, w, h):
+    if name == "impact_frame_bw" and a_frames == b_frames and a_frames >= 3:
+        # 3-frame manga impact cross-overlay (Maka scythe -> inverted 50/50 A+B -> lightning sword):
+        # f0 = B&W high-contrast A, f1 = 50/50 inverted B&W overlay of A & B, f2 = B&W high-contrast B.
+        # Pure per-frame blend (zero trim/concat PTS drift!).
+        bw_vf = _impact_vf(name)
+        inv_vf = (
+            "hue=s=0,"
+            "lutrgb=r='max(12,negval)':g='max(12,negval)':b='max(12,negval)',"
+            "eq=contrast=1.45:brightness=0.03"
+        )
+        mid_n = a_frames // 2
+        chains = [
+            _norm_chain("0:v", "an", a_frames, fps, w, h),
+            _norm_chain("1:v", "bn", b_frames, fps, w, h),
+            "[an]split=2[a_bw_s][a_inv_s]",
+            "[bn]split=2[b_bw_s][b_inv_s]",
+            f"[a_bw_s]{bw_vf},format=yuv420p[ab]",
+            f"[b_bw_s]{bw_vf},format=yuv420p[bb]",
+            f"[a_inv_s]{inv_vf},format=yuv420p[ai]",
+            f"[b_inv_s]{inv_vf},format=yuv420p[bi]",
+            f"[ab][bb]blend=all_expr='if(lt(N,{mid_n}),A,B)',format=yuv420p[bw_edge]",
+            "[ai][bi]blend=all_expr='(A+B)/2',format=yuv420p[mid_ov]",
+            f"[bw_edge][mid_ov]blend=all_expr='if(eq(N,{mid_n}),B,A)',format=yuv420p[out]",
+        ]
+        return ";".join(chains)
     vf = _impact_vf(name)
     chains = [
         _norm_chain("0:v", "an", a_frames, fps, w, h),

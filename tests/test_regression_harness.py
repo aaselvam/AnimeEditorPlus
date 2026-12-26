@@ -154,7 +154,7 @@ class GoldenRegressionHarnessTests(unittest.TestCase):
             self.assertGreaterEqual(min(info["black_out"]), min_floor, cube.name)
         # Verify motion compositor overscan / polar blur markers exist
         src_mc = Path(motion_compositor.__file__).read_text(encoding="utf-8")
-        self.assertIn("BORDER_REPLICATE", src_mc)
+        self.assertIn("BORDER_REFLECT_101", src_mc)
         self.assertIn("warpPolar", src_mc)
 
     # --- P3 invariants ---

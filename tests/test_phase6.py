@@ -391,7 +391,7 @@ class SandwichCompositeTest(unittest.TestCase):
         self.assertIn("5", proc.stdout)
 
         missing = extract_mattes.MISSING_DEPS
-        self.assertIn("rembg", missing)
+        self.assertIn("PyTorch CUDA", missing)
         self.assertIn("onnxruntime", missing)
 
     def test_join_strip_png_and_vision_audit_fallback(self):

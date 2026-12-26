@@ -30,8 +30,9 @@ from pathlib import Path
 from . import eye, limits, media, paths, velocity
 
 # Hard per-shot guardrails (prevent file-size / scratch-disk / RAM explosion).
-MAX_SOURCE_SECONDS = {2: 3.5, 4: 1.5}
-MAX_OUTPUT_FRAMES = 220
+# 2x cap raised to 4.2s (100 * 2 = 200 <= MAX_OUTPUT_FRAMES=220) so HERO_RIDEOUT shots interpolate cleanly.
+MAX_SOURCE_SECONDS = {2: 6.2, 4: 1.5}
+MAX_OUTPUT_FRAMES = 320
 MIN_FREE_DISK_BYTES = 1536 * 1024 ** 2  # 1.5 GB minimum free disk before extracting frames
 DEFAULT_CACHE_MAX_BYTES = 500 * 1024 ** 2  # 500 MB LRU cap on persisted proxy cache
 MAX_INTERP_HEIGHT = 1080
@@ -1594,6 +1595,25 @@ def select_candidates(
             factor=fac,
             max_factor=max_factor,
         )
+        subspan = None
+        if not win["ok"] and isinstance(spd, dict) and spd.get("kind") == "spline":
+            # Fallback for >4.2s hero shots: interpolate strictly the longest slow-mo sub-span.
+            spans = velocity.slowmo_source_spans(spd)
+            if spans:
+                s0, s1 = max(spans, key=lambda pair: pair[1] - pair[0])
+                sub_dur = min(MAX_SOURCE_SECONDS[2], max(0.10, s1 - s0))
+                sub_start = float(excerpt.get("start") or 0.0) + float(s0)
+                sub_win = plan_window(
+                    clip_seconds=clip_s,
+                    src_start=sub_start,
+                    src_dur=sub_dur,
+                    src_fps=clip.fps or 24.0,
+                    factor=2,
+                    max_factor=2,
+                )
+                if sub_win["ok"]:
+                    win = sub_win
+                    subspan = (round(sub_start, 4), round(sub_dur, 4))
         if not win["ok"]:
             continue
         # Priority score: apex lock > beat stretch > deeper slow-mo trough > anchor.
@@ -1607,11 +1627,13 @@ def select_candidates(
             or item.get("anchor")
             or item.get("is_drop_cut")
             or str(item.get("phrase_mode") or "") in {"flurry", "ride", "drop"}
+            or str(item.get("regime") or "") == "HERO_RIDEOUT"
         )
         true_hero = bool(
             item.get("planned_apex")
             or item.get("anchor")
             or item.get("is_drop_cut")
+            or str(item.get("regime") or "") == "HERO_RIDEOUT"
         )
         if ranked_hero:
             prio += 8.0
@@ -1619,36 +1641,42 @@ def select_candidates(
             prio += 5.0
             if not reason:
                 reason = "speedramp_slowmo"
-        ranked.append((prio, idx, win["factor"], low, reason, win["trim_dur"], true_hero))
+        ranked.append((prio, idx, win["factor"], low, reason, win["trim_dur"], true_hero, subspan))
 
     ranked.sort(key=lambda row: (-row[0], row[1]))
     chosen = {}
     used_s = 0.0
     deferred_heroes = []
-    for _prio, idx, fac, low, reason, trim_dur, hero in ranked:
+    for _prio, idx, fac, low, reason, trim_dur, hero, subspan in ranked:
         over_shots = len(chosen) >= shot_cap
         over_secs = used_s + trim_dur > sec_cap + 1e-6 and chosen
         if over_shots or over_secs:
             if hero and low <= 0.80:
-                deferred_heroes.append((idx, fac, low, reason, trim_dur))
+                deferred_heroes.append((idx, fac, low, reason, trim_dur, subspan))
             continue
-        chosen[idx] = {
+        entry = {
             "factor": fac,
             "min_speed": round(low, 4),
             "reason": reason,
             "source_s": round(trim_dur, 4),
         }
+        if subspan is not None:
+            entry["subspan"] = subspan
+        chosen[idx] = entry
         used_s += trim_dur
     # Default budget: guarantee hero/drop U-curve troughs <= 0.80 still get 48 fps.
     # Explicit caller caps (tests / tight jobs) stay hard.
     if max_shots is None and max_total_source_s is None:
-        for idx, fac, low, reason, trim_dur in deferred_heroes:
+        for idx, fac, low, reason, trim_dur, subspan in deferred_heroes:
             if idx in chosen:
                 continue
-            chosen[idx] = {
+            entry = {
                 "factor": fac,
                 "min_speed": round(low, 4),
                 "reason": reason or "hero_slowmo",
                 "source_s": round(trim_dur, 4),
             }
+            if subspan is not None:
+                entry["subspan"] = subspan
+            chosen[idx] = entry
     return chosen

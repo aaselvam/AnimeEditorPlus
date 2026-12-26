@@ -5,11 +5,14 @@ If BOTH `sakugabooru_login` and `sakugabooru_api_key` are set in `.env`, sends t
 and ALWAYS redacts secrets from every log line and exception message.
 
 Politeness guardrails:
-  - Sequential requests only, >= 2.5s delay between every API call and download.
+  - Sequential requests only, >= 2.8s delay between every API call and download.
   - Descriptive User-Agent + exponential backoff on 429/5xx.
   - MD5 deduplication against ALL existing videos under footage/.
-  - Strictly skips `mob_psycho_100` (DMCA).
+  - Strictly skips ``mob_psycho`` (substring match, DMCA) and ``genga``,
+    ``production_materials``, ``storyboard`` client-side (keeping query URLs <= 4 tags
+    to avoid Moebooru HTTP 500s).
   - Tags saved as JSON sidecar ONLY (weak file-level priors, never ground truth).
+  - Optional ``--index-v3`` hook invokes ``index_shots_v3.py --files ... --append --child``.
 """
 from __future__ import annotations
 
@@ -18,6 +21,8 @@ import hashlib
 import json
 import os
 import re
+import subprocess
+import sys
 import time
 import urllib.error
 import urllib.parse
@@ -28,19 +33,26 @@ ROOT = Path(__file__).resolve().parent
 from src.editor import paths
 
 API_URL = "https://www.sakugabooru.com/post.json"
-USER_AGENT = "AnimeEditorPlus/1.7 (research AMV flow dataset; polite sequential fetch)"
-BLOCKED_SHOWS = frozenset({"mob_psycho_100"})
+USER_AGENT = "AnimeEditorPlus/3.0 (research AMV ShotGraph V3 dataset; polite sequential fetch)"
+BLOCKED_SUBSTRINGS = ("mob_psycho",)
+BLOCKED_TAGS = frozenset({"genga", "production_materials", "storyboard"})
 MAX_FILE_BYTES = 25 * 1024 * 1024  # 25 MB cap per clip
-DEFAULT_DELAY_S = 2.5
+DEFAULT_DELAY_S = 2.8
+MIN_DELAY_S = 2.8
 
-# (series_tag, list of (motion_tag, quota))
+# Verified live Moebooru queries (<= 4 tags per request URL to avoid HTTP 500).
+# Tuple: (bucket_folder, query_tags, quota)
 DEFAULT_PLAN = [
-    ("jujutsu_kaisen", [("rotation", 2), ("background_animation", 2)]),
-    ("boku_no_hero_academia", [("rotation", 2), ("camera_work", 2)]),
-    ("sousou_no_frieren", [("rotation", 2), ("background_animation", 2)]),
-    ("solo_leveling", [("rotation", 2), ("camera_work", 2)]),
-    ("kimetsu_no_yaiba", [("rotation", 2), ("camera_work", 1)]),
-    ("shingeki_no_kyojin", [("rotation", 2), ("itano_circus", 2)]),
+    ("impact_bw", "impact_frames black_and_white fighting", 2),
+    ("impact_chansard", "impact_frames vincent_chansard", 2),
+    ("fighting_sparks", "fighting sparks rotation", 2),
+    ("kimetsu_no_yaiba", "kimetsu_no_yaiba_series fighting sparks", 2),
+    ("jujutsu_kaisen", "jujutsu_kaisen_season_2 fighting smears", 2),
+    ("chainsaw_man", "chainsaw_man_series fighting smears", 2),
+    ("kutsuna_lightning", "kutsuna_lightning fighting", 2),
+    ("sousou_no_frieren", "sousou_no_frieren_series beams effects", 2),
+    ("3d_background", "3d_background fighting running", 2),
+    ("kanada_flare", "kanada_light_flare impact_frames", 2),
 ]
 
 _SECRET_RE = re.compile(r"(api_key|password_hash|login)=[^&\s]+", re.IGNORECASE)
@@ -158,18 +170,55 @@ def _http_get(url: str, timeout: int = 30, dest: Path | None = None, max_retries
 
 
 def query_posts(tags: str, limit: int = 100, delay_s: float = DEFAULT_DELAY_S) -> list[dict]:
-    params = {"tags": f"{tags} order:score", "limit": str(int(limit))}
+    tag_list = [t for t in str(tags or "").split() if t]
+    if len(tag_list) > 5:
+        raise ValueError(f"Refusing Moebooru query with {len(tag_list)} tags (max 5 to avoid HTTP 500): {tags}")
+    params = {"tags": f"{' '.join(tag_list)} order:score", "limit": str(int(limit))}
     params.update(_auth_params())
     url = f"{API_URL}?{urllib.parse.urlencode(params)}"
     raw = _http_get(url, timeout=30)
-    time.sleep(max(1.0, float(delay_s)))
+    time.sleep(max(MIN_DELAY_S, float(delay_s)))
     data = json.loads(raw.decode("utf-8", errors="replace"))
     return data if isinstance(data, list) else []
 
 
-def fetch_batch(max_total: int = 22, delay_s: float = DEFAULT_DELAY_S, dry_run: bool = False) -> dict:
-    out_root = paths.FOOTAGE / "sakugabooru"
+def _is_blocked_post(tags_str: str) -> bool:
+    low = str(tags_str or "").lower()
+    if any(sub in low for sub in BLOCKED_SUBSTRINGS):
+        return True
+    toks = set(low.split())
+    return bool(toks & BLOCKED_TAGS)
+
+
+def _run_index_v3(paths_list: list[str]) -> dict:
+    if not paths_list:
+        return {"ok": True, "skipped": True}
+    script = ROOT / "index_shots_v3.py"
+    if not script.is_file():
+        return {"ok": False, "error": f"Missing {script}"}
+    cmd = [sys.executable, str(script), "--files", *paths_list, "--append", "--child", "--json"]
+    done = subprocess.run(cmd, capture_output=True, text=True)
+    if done.returncode != 0:
+        return {"ok": False, "returncode": done.returncode, "stderr": (done.stderr or "")[-600:]}
+    try:
+        return json.loads((done.stdout or "").strip().splitlines()[-1])
+    except Exception:
+        return {"ok": True, "raw": (done.stdout or "")[-400:]}
+
+
+def fetch_batch(
+    max_total: int = 20,
+    delay_s: float = DEFAULT_DELAY_S,
+    dry_run: bool = False,
+    index_v3: bool = False,
+    dest_dir: str | Path | None = None,
+    plan: list[tuple[str, str, int]] | None = None,
+    flat_dest: bool = False,
+) -> dict:
+    delay_s = max(MIN_DELAY_S, float(delay_s))
+    out_root = Path(dest_dir) if dest_dir else (paths.FOOTAGE / "sakugabooru")
     out_root.mkdir(parents=True, exist_ok=True)
+    active_plan = plan if plan is not None else DEFAULT_PLAN
     seen_md5 = _existing_md5s(paths.FOOTAGE)
     print(f"Indexed {len(seen_md5)} existing footage MD5s for deduplication.", flush=True)
 
@@ -177,111 +226,161 @@ def fetch_batch(max_total: int = 22, delay_s: float = DEFAULT_DELAY_S, dry_run: 
     skipped_dup = 0
     skipped_size = 0
     skipped_ext = 0
+    skipped_blocked = 0
     errors = []
 
-    for series, tag_quotas in DEFAULT_PLAN:
-        if series in BLOCKED_SHOWS:
-            continue
+    for bucket, q_tags, quota in active_plan:
         if len(downloaded) >= max_total:
             break
-        series_dir = out_root / series
-        series_dir.mkdir(parents=True, exist_ok=True)
-        for motion_tag, quota in tag_quotas:
-            if len(downloaded) >= max_total:
+        bucket_dir = out_root if flat_dest else (out_root / bucket)
+        bucket_dir.mkdir(parents=True, exist_ok=True)
+        print(f"Querying '{q_tags}' -> {bucket_dir.name}/ (quota={quota})...", flush=True)
+        try:
+            posts = query_posts(q_tags, limit=40, delay_s=delay_s)
+        except Exception as exc:
+            msg = _redact(exc)
+            print(f"  WARN query failed: {msg}", flush=True)
+            errors.append({"query": q_tags, "error": msg})
+            continue
+
+        got_for_q = 0
+        for post in posts:
+            if got_for_q >= quota or len(downloaded) >= max_total:
                 break
-            q_tags = f"{series} {motion_tag}"
-            print(f"Querying '{q_tags}' (quota={quota})...", flush=True)
+            tags_str = str(post.get("tags") or "")
+            if _is_blocked_post(tags_str):
+                skipped_blocked += 1
+                continue
+            file_ext = str(post.get("file_ext") or "").lower()
+            if file_ext != "mp4":
+                skipped_ext += 1
+                continue
+            fsize = int(post.get("file_size") or 0)
+            if fsize <= 0 or fsize > MAX_FILE_BYTES:
+                skipped_size += 1
+                continue
+            md5 = str(post.get("md5") or "").strip().lower()
+            if not md5 or md5 in seen_md5:
+                skipped_dup += 1
+                continue
+            file_url = str(post.get("file_url") or "")
+            post_id = int(post.get("id") or 0)
+            if not file_url or not post_id:
+                continue
+            dest_mp4 = bucket_dir / f"{post_id}.mp4"
+            dest_json = bucket_dir / f"{post_id}.json"
+            if dest_mp4.is_file():
+                seen_md5.add(md5)
+                skipped_dup += 1
+                continue
+            if dry_run:
+                print(f"  [DRY] would fetch {bucket}/{post_id}.mp4 ({fsize/1e6:.1f} MB, score={post.get('score')})", flush=True)
+                seen_md5.add(md5)
+                got_for_q += 1
+                downloaded.append({"post_id": post_id, "bucket": bucket, "query_tag": q_tags, "bytes": fsize, "dry": True})
+                continue
             try:
-                posts = query_posts(q_tags, limit=40, delay_s=delay_s)
+                n_bytes = _http_get(file_url, timeout=90, dest=dest_mp4)
+                sidecar = {
+                    "post_id": post_id,
+                    "md5": md5,
+                    "series": bucket,
+                    "query_tag": q_tags,
+                    "score": int(post.get("score") or 0),
+                    "width": int(post.get("width") or 0),
+                    "height": int(post.get("height") or 0),
+                    "file_size": n_bytes,
+                    "source": str(post.get("source") or ""),
+                    "tags": tags_str,
+                    "note": "Weak file-level prior ONLY — NEVER use as sub-clip ground truth.",
+                }
+                dest_json.write_text(json.dumps(sidecar, indent=2), encoding="utf-8")
+                seen_md5.add(md5)
+                got_for_q += 1
+                downloaded.append({
+                    "post_id": post_id, "bucket": bucket, "query_tag": q_tags,
+                    "score": sidecar["score"], "bytes": n_bytes, "path": str(dest_mp4),
+                })
+                print(f"  Saved {bucket}/{post_id}.mp4 ({n_bytes/1e6:.1f} MB, score={sidecar['score']})", flush=True)
+                time.sleep(max(MIN_DELAY_S, float(delay_s)))
             except Exception as exc:
                 msg = _redact(exc)
-                print(f"  WARN query failed: {msg}", flush=True)
-                errors.append({"query": q_tags, "error": msg})
-                continue
+                print(f"  WARN download failed for {post_id}: {msg}", flush=True)
+                errors.append({"post_id": post_id, "error": msg})
 
-            got_for_q = 0
-            for post in posts:
-                if got_for_q >= quota or len(downloaded) >= max_total:
-                    break
-                tags_str = str(post.get("tags") or "")
-                if any(b in tags_str.split() for b in BLOCKED_SHOWS):
-                    continue
-                file_ext = str(post.get("file_ext") or "").lower()
-                if file_ext != "mp4":
-                    skipped_ext += 1
-                    continue
-                fsize = int(post.get("file_size") or 0)
-                if fsize <= 0 or fsize > MAX_FILE_BYTES:
-                    skipped_size += 1
-                    continue
-                md5 = str(post.get("md5") or "").strip().lower()
-                if not md5 or md5 in seen_md5:
-                    skipped_dup += 1
-                    continue
-                file_url = str(post.get("file_url") or "")
-                post_id = int(post.get("id") or 0)
-                if not file_url or not post_id:
-                    continue
-                dest_mp4 = series_dir / f"{post_id}.mp4"
-                dest_json = series_dir / f"{post_id}.json"
-                if dest_mp4.is_file():
-                    seen_md5.add(md5)
-                    skipped_dup += 1
-                    continue
-                if dry_run:
-                    print(f"  [DRY] would fetch {series}/{post_id}.mp4 ({fsize/1e6:.1f} MB, score={post.get('score')})", flush=True)
-                    seen_md5.add(md5)
-                    got_for_q += 1
-                    downloaded.append({"post_id": post_id, "series": series, "query_tag": motion_tag, "bytes": fsize, "dry": True})
-                    continue
-                try:
-                    n_bytes = _http_get(file_url, timeout=90, dest=dest_mp4)
-                    sidecar = {
-                        "post_id": post_id,
-                        "md5": md5,
-                        "series": series,
-                        "query_tag": motion_tag,
-                        "score": int(post.get("score") or 0),
-                        "width": int(post.get("width") or 0),
-                        "height": int(post.get("height") or 0),
-                        "file_size": n_bytes,
-                        "source": str(post.get("source") or ""),
-                        "tags": tags_str,
-                        "note": "Weak file-level prior ONLY — NEVER use as sub-clip ground truth.",
-                    }
-                    dest_json.write_text(json.dumps(sidecar, indent=2), encoding="utf-8")
-                    seen_md5.add(md5)
-                    got_for_q += 1
-                    downloaded.append({
-                        "post_id": post_id, "series": series, "query_tag": motion_tag,
-                        "score": sidecar["score"], "bytes": n_bytes, "path": str(dest_mp4),
-                    })
-                    print(f"  Saved {series}/{post_id}.mp4 ({n_bytes/1e6:.1f} MB, score={sidecar['score']})", flush=True)
-                    time.sleep(max(1.0, float(delay_s)))
-                except Exception as exc:
-                    msg = _redact(exc)
-                    print(f"  WARN download failed for {post_id}: {msg}", flush=True)
-                    errors.append({"post_id": post_id, "error": msg})
+    index_result = None
+    if index_v3 and not dry_run:
+        new_paths = [d["path"] for d in downloaded if d.get("path")]
+        if new_paths:
+            print(f"Indexing {len(new_paths)} new clip(s) into ShotGraph V3...", flush=True)
+            index_result = _run_index_v3(new_paths)
 
     summary = {
         "downloaded_count": len(downloaded),
         "skipped_dup": skipped_dup,
         "skipped_size": skipped_size,
         "skipped_ext": skipped_ext,
+        "skipped_blocked": skipped_blocked,
         "errors": errors,
         "downloaded": downloaded,
+        "index_v3": index_result,
         "auth_mode": "key+login" if _auth_params() else "anonymous",
     }
     return summary
 
 
+def _parse_plan_arg(tags_arg: str | None, plan_json: str | None, default_quota: int = 5) -> list[tuple[str, str, int]] | None:
+    if plan_json:
+        p = Path(plan_json)
+        raw = p.read_text(encoding="utf-8") if p.is_file() else plan_json
+        items = json.loads(raw)
+        out = []
+        for entry in items:
+            if isinstance(entry, dict):
+                q = str(entry["tags"]).strip()
+                b = str(entry.get("bucket") or q.replace(" ", "_"))
+                quota = int(entry.get("quota") or default_quota)
+            else:
+                b, q, quota = str(entry[0]), str(entry[1]), int(entry[2])
+            if len([t for t in q.split() if t]) > 4:
+                raise ValueError(f"Query exceeds 4 tags (Moebooru HTTP 500 guard): {q}")
+            out.append((b, q, quota))
+        return out
+    if tags_arg:
+        out = []
+        for part in tags_arg.split(","):
+            q = " ".join(part.split()).strip()
+            if not q:
+                continue
+            if len(q.split()) > 4:
+                raise ValueError(f"Query exceeds 4 tags (Moebooru HTTP 500 guard): {q}")
+            out.append((q.replace(" ", "_"), q, int(default_quota)))
+        return out
+    return None
+
+
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--max-total", type=int, default=22)
+    parser.add_argument("--max-total", type=int, default=20)
     parser.add_argument("--delay", type=float, default=DEFAULT_DELAY_S)
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--index-v3", action="store_true", help="Append newly fetched clips to library/shots_v3/.")
+    parser.add_argument("--dest-dir", default=None, help="Optional output directory override.")
+    parser.add_argument("--flat-dest", action="store_true", help="Save directly into --dest-dir without bucket subdirs.")
+    parser.add_argument("--tags", default=None, help="Comma-separated Moebooru queries (<=4 tags each).")
+    parser.add_argument("--plan-json", default=None, help="JSON string or file of [[bucket, tags, quota], ...].")
+    parser.add_argument("--per-query-quota", type=int, default=5, help="Default quota per --tags query.")
     args = parser.parse_args()
-    res = fetch_batch(max_total=args.max_total, delay_s=args.delay, dry_run=args.dry_run)
+    custom_plan = _parse_plan_arg(args.tags, args.plan_json, default_quota=args.per_query_quota)
+    res = fetch_batch(
+        max_total=args.max_total,
+        delay_s=args.delay,
+        dry_run=args.dry_run,
+        index_v3=args.index_v3,
+        dest_dir=args.dest_dir,
+        plan=custom_plan,
+        flat_dest=args.flat_dest,
+    )
     print(json.dumps({k: v for k, v in res.items() if k != "downloaded"}, indent=2))
     out_log = paths.LIBRARY / "sakugabooru_fetch_log.json"
     out_log.parent.mkdir(parents=True, exist_ok=True)

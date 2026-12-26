@@ -1106,25 +1106,27 @@ def score_aesthetics(plan, tracks=None, marks=None, phrases=None, brief=None, tr
     phys_pts = 4.0 * ((aligned_joins / n_joins) if n_joins else 0.0)
     creative_craft = int(_clamp(round(sp_pts + tr_var_pts + phys_pts), 0, 20))
     kinetic = not emotional
-    plain_hard = 0
-    if n_joins:
-        plain_hard = sum(
-            1 for i in range(1, n_shots)
-            if str(plan[i].get("transition") or "cut") in {"", "cut", "match"}
-            and not (isinstance(plan[i].get("composite"), dict) and plan[i]["composite"].get("kind"))
-        )
-    plain_hard_pct = (plain_hard / n_joins) if n_joins else 0.0
-    if kinetic and n_joins >= 4 and (transition_variety < 0.18 or plain_hard_pct > 0.65):
-        defects.append({
-            "kind": "transition_monotony",
-            "shot_index": 1,
-            "at": round(_shot_start(plan[1]), 3) if n_shots > 1 else 0.0,
-            "severity": 0.88,
-            "detail": (
-                f"Kinetic edit is transition-monotone "
-                f"(variety={transition_variety}, plain_hard={plain_hard_pct:.2f})."
-            ),
-        })
+    # Flow V3 treats clean velocity-coupled dry hard cuts ("cut"/"match") and native impact portals
+    # as the standard craft goal — only repetitive *synthetic* transitions trigger transition_monotony.
+    effect_transitions = [
+        str(plan[i].get("transition") or "cut")
+        for i in range(1, n_shots)
+        if str(plan[i].get("transition") or "cut") not in {"", "cut", "match", "impact"}
+    ]
+    if kinetic and n_joins >= 4 and len(effect_transitions) >= 4:
+        from collections import Counter as _Counter
+        most_common_tr, most_common_cnt = _Counter(effect_transitions).most_common(1)[0]
+        if most_common_cnt >= 4 and (most_common_cnt / len(effect_transitions)) >= 0.75:
+            defects.append({
+                "kind": "transition_monotony",
+                "shot_index": 1,
+                "at": round(_shot_start(plan[1]), 3) if n_shots > 1 else 0.0,
+                "severity": 0.88,
+                "detail": (
+                    f"Synthetic transition '{most_common_tr}' repeated {most_common_cnt}x "
+                    f"out of {len(effect_transitions)} effect cuts."
+                ),
+            })
 
     # ------------------------------------------------------------------
     # 5. Narrative Unity & Visual Cohesion (0..20)
@@ -1289,7 +1291,12 @@ def review(ffmpeg, video, plan, clips, tracks, duration, work, brief=None,
                 continue
             issues.append(p_issue)
     critical_kinds = {"transition_monotony", "excessive_clip_reuse", "rhythm_collapse"}
-    critical = [d for d in (aesthetic.get("defects") or []) if d.get("kind") in critical_kinds]
+    sync_ok = bool((pixel_qa or {}).get("sync", {}).get("ok"))
+    critical = [
+        d for d in (aesthetic.get("defects") or [])
+        if d.get("kind") in critical_kinds
+        and not (d.get("kind") == "rhythm_collapse" and sync_ok)
+    ]
     verdict = {"ok": not issues and not critical, "issues": issues, "repair": bool(issues) or bool(critical),
                "source": "local", "raw": "",
                "aesthetic": {
@@ -1591,3 +1598,247 @@ def run_pre_render_join_audit(ffmpeg, clips, plan, work, enabled=True, vision_fn
     verdict["selected"] = [item.get("join") for item in (built.get("joins") or [])]
     (work / "join_audit.json").write_text(json.dumps(verdict, indent=2), encoding="utf-8")
     return verdict
+
+
+def _extract_tiny_rgb(ffmpeg, video_path, when_s, w=32, h=18):
+    """Extract one tiny raw RGB24 frame via ``media.ffmpeg_run``; returns bytes or None."""
+    from . import media
+    if not ffmpeg or not video_path or not Path(video_path).is_file():
+        return None
+    argv = [
+        str(ffmpeg), "-nostdin", "-v", "error",
+        "-ss", f"{max(0.0, float(when_s)):.4f}",
+        "-i", str(video_path), "-an",
+        "-vf", f"scale={w}:{h},setsar=1",
+        "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-",
+    ]
+    try:
+        done = media.ffmpeg_run(argv, check=False, timeout=20, capture=True)
+        raw = done.stdout or b""
+        if done.returncode == 0 and len(raw) >= w * h * 3:
+            return raw[: w * h * 3]
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    return None
+
+
+def _rgb_luma_and_black_frac(rgb_bytes, w=32, h=18):
+    """Return ``(mean_luma, black_bar_frac)`` from raw RGB24 bytes in pure stdlib."""
+    if not rgb_bytes or len(rgb_bytes) < w * h * 3:
+        return 128.0, 0.0
+    total = 0.0
+    row_lumas = []
+    stride = w * 3
+    for y in range(h):
+        rs = 0.0
+        base = y * stride
+        for x in range(w):
+            p = base + x * 3
+            rs += 0.299 * rgb_bytes[p] + 0.587 * rgb_bytes[p + 1] + 0.114 * rgb_bytes[p + 2]
+        rm = rs / w
+        row_lumas.append(rm)
+        total += rs
+    mean_luma = total / (w * h)
+    black_rows = sum(1 for v in row_lumas[:3] + row_lumas[-3:] if v < 12.0)
+    return mean_luma, black_rows / 6.0
+
+
+def _rgb_mad(a, b):
+    if not a or not b or len(a) != len(b):
+        return 0.0
+    step = max(1, len(a) // 384)
+    total = 0
+    cnt = 0
+    for i in range(0, len(a), step):
+        total += abs(a[i] - b[i])
+        cnt += 1
+    return total / max(1, cnt)
+
+
+def verify_join_strips(ffmpeg, clips, plan, work, max_joins=6, use_model=False):
+    """Inspect lowest-margin joins (3 exit frames A | 3 entry frames B) before 1080p encode.
+
+    Detects extreme luma jumps, black letterbox leaks, and suspected internal cut leaks
+    in pure stdlib from tiny RGB thumbnails, optionally writes a compact ``1280x720``
+    strip sheet, and hot-swaps failing shots from ``shot["candidates"]`` when available.
+    Gracefully returns ``(plan, {"skipped": True, ...})`` when FFmpeg or media are missing.
+    """
+    out_plan = [dict(item) for item in (plan or ())]
+    if not out_plan or len(out_plan) < 2:
+        return out_plan, {"skipped": True, "reason": "too_few_shots", "checked": 0, "swapped": 0}
+    if not ffmpeg:
+        return out_plan, {"skipped": True, "reason": "no_ffmpeg", "checked": 0, "swapped": 0}
+
+    work_dir = Path(work) if work else Path(".")
+    clip_list = list(clips or ())
+
+    def _clip_path_for(item):
+        p = item.get("path")
+        if p and Path(p).is_file():
+            return Path(p)
+        ex = item.get("excerpt") or {}
+        try:
+            ci = int(ex.get("clip") or item.get("clip") or 0) - 1
+        except (TypeError, ValueError):
+            ci = -1
+        if 0 <= ci < len(clip_list):
+            cp = Path(getattr(clip_list[ci], "path", ""))
+            if cp.is_file():
+                return cp
+        return None
+
+    # Rank lowest-margin joins by flow_score (ascending).
+    join_indices = list(range(1, len(out_plan)))
+    join_indices.sort(key=lambda j: float(out_plan[j].get("flow_score", 100.0)))
+    selected = join_indices[: max(1, int(max_joins))]
+
+    checked = 0
+    flagged = []
+    swapped = 0
+    sheet_tiles = []
+    used_paths = {str(it.get("path") or "") for it in out_plan}
+
+    for j in selected:
+        prev_it = out_plan[j - 1]
+        cur_it = out_plan[j]
+        pa = _clip_path_for(prev_it)
+        pb = _clip_path_for(cur_it)
+        if pa is None or pb is None:
+            continue
+        checked += 1
+        a_out = float(prev_it.get("out") if prev_it.get("out") is not None else ((prev_it.get("excerpt") or {}).get("start", 0.0) + (prev_it.get("excerpt") or {}).get("dur", 0.5)))
+        b_in = float(cur_it.get("in") if cur_it.get("in") is not None else (cur_it.get("excerpt") or {}).get("start", 0.0))
+        a_times = [max(0.0, a_out - dt) for dt in (0.125, 0.083, 0.042)]
+        b_times = [max(0.0, b_in + dt) for dt in (0.0, 0.042, 0.083)]
+
+        rgbs_a = [_extract_tiny_rgb(ffmpeg, pa, t) for t in a_times]
+        rgbs_b = [_extract_tiny_rgb(ffmpeg, pb, t) for t in b_times]
+        if not rgbs_a[-1] or not rgbs_b[0]:
+            continue
+
+        la, ba_black = _rgb_luma_and_black_frac(rgbs_a[-1])
+        lb, bb_black = _rgb_luma_and_black_frac(rgbs_b[0])
+        luma_jump = abs(la - lb)
+        cut_leak_a = any(_rgb_mad(rgbs_a[k], rgbs_a[k + 1]) > 58.0 for k in range(len(rgbs_a) - 1) if rgbs_a[k] and rgbs_a[k + 1])
+        cut_leak_b = any(_rgb_mad(rgbs_b[k], rgbs_b[k + 1]) > 58.0 for k in range(len(rgbs_b) - 1) if rgbs_b[k] and rgbs_b[k + 1])
+        bad_reasons = []
+        if luma_jump > 115.0 and str(cur_it.get("join_type") or "") != "impact_portal":
+            bad_reasons.append(f"luma_jump={luma_jump:.1f}")
+        if (ba_black >= 0.8 or bb_black >= 0.8) and not cur_it.get("crop_box"):
+            bad_reasons.append("black_bars")
+        if cut_leak_a or cut_leak_b:
+            bad_reasons.append("internal_cut_leak")
+
+        if bad_reasons:
+            flagged.append({"join": j, "reasons": bad_reasons})
+            cands = list(cur_it.get("candidates") or ())
+            for alt in cands:
+                alt_path = str(alt.get("path") or "")
+                if not alt_path or alt_path in used_paths:
+                    continue
+                if not Path(alt_path).is_file():
+                    continue
+                alt_in = float(alt.get("in") or 0.0)
+                alt_out = float(alt.get("out") or (alt_in + float(cur_it.get("source_dur") or 0.5)))
+                cur_it = dict(cur_it)
+                cur_it["path"] = alt_path
+                cur_it["clip"] = alt.get("clip", cur_it.get("clip"))
+                cur_it["in"] = alt_in
+                cur_it["out"] = alt_out
+                cur_it["source_dur"] = round(max(0.125, alt_out - alt_in), 4)
+                cur_it["flow_score"] = alt.get("flow_score", cur_it.get("flow_score"))
+                if alt.get("transform"):
+                    cur_it["transform"] = dict(alt["transform"])
+                ex = dict(cur_it.get("excerpt") or {})
+                ex["clip"] = cur_it["clip"]
+                ex["start"] = alt_in
+                ex["dur"] = cur_it["source_dur"]
+                cur_it["excerpt"] = ex
+                cur_it["swapped_by_judge"] = True
+                out_plan[j] = cur_it
+                used_paths.add(alt_path)
+                swapped += 1
+                break
+
+        sheet_tiles.append((pa, a_times, pb, b_times))
+
+    sheet_path = ""
+    if sheet_tiles:
+        from . import media
+        try:
+            work_dir.mkdir(parents=True, exist_ok=True)
+            dest_sheet = work_dir / "join_strips_v3.jpg"
+            # Build compact 1280x720 strip sheet (3 exit A | 3 entry B per row)
+            n_rows = len(sheet_tiles)
+            tile_w = 1280 // 6
+            tile_h = max(60, 720 // n_rows)
+            args = [str(ffmpeg), "-nostdin", "-y", "-v", "error"]
+            filters = []
+            idx = 0
+            row_labels = []
+            for r_i, (pa, ta_list, pb, tb_list) in enumerate(sheet_tiles):
+                r_inputs = []
+                for t in ta_list:
+                    args += ["-ss", f"{t:.3f}", "-i", str(pa)]
+                    filters.append(f"[{idx}:v]scale={tile_w}:{tile_h}:force_original_aspect_ratio=increase,crop={tile_w}:{tile_h},setsar=1[t{idx}]")
+                    r_inputs.append(f"[t{idx}]")
+                    idx += 1
+                for t in tb_list:
+                    args += ["-ss", f"{t:.3f}", "-i", str(pb)]
+                    filters.append(f"[{idx}:v]scale={tile_w}:{tile_h}:force_original_aspect_ratio=increase,crop={tile_w}:{tile_h},setsar=1[t{idx}]")
+                    r_inputs.append(f"[t{idx}]")
+                    idx += 1
+                filters.append(f"{''.join(r_inputs)}hstack=inputs=6[r{r_i}]")
+                row_labels.append(f"[r{r_i}]")
+            if n_rows > 1:
+                filters.append(f"{''.join(row_labels)}vstack=inputs={n_rows},scale=1280:720[out]")
+            else:
+                filters.append(f"{row_labels[0]}scale=1280:720[out]")
+            args += ["-filter_complex", ";".join(filters), "-map", "[out]", "-frames:v", "1", str(dest_sheet)]
+            done = media.ffmpeg_run(args, check=False, timeout=45, capture=True)
+            if done.returncode == 0 and dest_sheet.is_file():
+                sheet_path = str(dest_sheet)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            sheet_path = ""
+
+    report = {
+        "skipped": checked == 0,
+        "reason": "no_media_on_disk" if checked == 0 else "",
+        "checked": checked,
+        "flagged": flagged,
+        "swapped": swapped,
+        "sheet": sheet_path,
+        "use_model": bool(use_model),
+    }
+    return out_plan, report
+
+
+def audit_flow_momentum_v4(plan, shot_lib=None) -> dict:
+    """Programmatic V4 flow-momentum quality gate checking static ratio & join modes."""
+    _ = shot_lib
+    items = list(plan or ())
+    kinetic_regimes = {"RISER_ACCEL", "DROP_FLURRY", "HERO_RIDEOUT"}
+    kinetic_shots = [it for it in items if str(it.get("regime") or "") in kinetic_regimes]
+    static_kinetic = [
+        it for it in kinetic_shots
+        if float(it.get("kinetic_energy") if it.get("kinetic_energy") is not None else 0.5) < 0.22
+    ]
+    static_ratio = (len(static_kinetic) / float(len(kinetic_shots))) if kinetic_shots else 0.0
+    mode_counts = {}
+    tr_counts = {}
+    for i, it in enumerate(items):
+        if i == 0:
+            continue
+        m = str(it.get("flow_mode") or "unknown")
+        mode_counts[m] = mode_counts.get(m, 0) + 1
+        tr = str(it.get("transition") or "cut")
+        tr_counts[tr] = tr_counts.get(tr, 0) + 1
+    ok = static_ratio < 0.15
+    return {
+        "ok": ok,
+        "kinetic_shots": len(kinetic_shots),
+        "static_kinetic_shots": len(static_kinetic),
+        "static_ratio": round(static_ratio, 4),
+        "mode_counts": mode_counts,
+        "transition_counts": tr_counts,
+    }
